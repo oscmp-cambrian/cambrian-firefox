@@ -135,3 +135,7 @@ Run the SOCKS acceptance matrix with the normal
 `privacy.partition.network_state.connection_with_proxy` default. Do not turn
 that preference on to make the HSTS assertion pass: mapped SOCKS connections
 must retain the correct HSTS partition through the implementation itself.
+
+## Directory picker
+
+Run `python3 cambrian/tests/test_directory_picker.py` for inventory validation, session transitions, credential expiry, and local control authorization. On Linux with Python 3.9+, OpenSSL and NSS certutil, run `python3 cambrian/tests/directory_browser.py --firefox /path/to/cambrian-firefox/app/firefox` from the source checkout. Use a disposable network namespace where both loopback addresses can bind port 443. The test starts its own CA, directory feed, two TLS sites and SOCKS5 listener. Expected results include two numeric destinations, unchanged TLS/HTTP hostname, distinct cookies, retired removed apps and no direct request during proxy failure.

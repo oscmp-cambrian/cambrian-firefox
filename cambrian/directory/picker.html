@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cambrian Lab Directory</title>
+<link rel="stylesheet" href="/picker.css">
+<main>
+<h1>Lab Directory</h1>
+<p id="message" role="status"></p>
+<form id="login">
+<label for="token">Directory reader token</label>
+<input id="token" type="password" required autocomplete="off" spellcheck="false" aria-describedby="help">
+<button>Connect</button>
+<p id="help">Generate a read-only token on your Directory Account page.</p>
+</form>
+<section id="inventory" hidden>
+<label for="labs">Lab</label> <select id="labs"></select>
+<button id="refresh">Refresh</button> <button id="disconnect">Disconnect</button>
+<h2>Applications</h2>
+<p id="summary"></p>
+<ul id="apps"></ul>
+</section>
+</main>
+<script src="/picker.js"></script>
+</html>

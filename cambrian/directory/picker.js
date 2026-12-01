@@ -1,0 +1,88 @@
+"use strict";
+const key = location.hash.slice(1) || sessionStorage.getItem("picker");
+if (key) sessionStorage.setItem("picker", key);
+history.replaceState(null, "", "/");
+const el = id => document.getElementById(id);
+let labs = [];
+let selected = "";
+let pending = false;
+
+function showApplications() {
+  const lab = labs.find(item => item.id === selected);
+  const list = el("apps");
+  list.replaceChildren();
+  if (!lab) {
+    el("summary").textContent = labs.length ? "Choose a lab." : "No labs registered.";
+    return;
+  }
+  const names = Object.entries(lab.apps);
+  if (lab.status !== "current" || !names.length) {
+    el("summary").textContent = {
+      stale: "This lab’s inventory is stale. Waiting for its next sync.",
+      awaiting: "This lab has not published an inventory yet.",
+      current: "This lab has no applications."
+    }[lab.status];
+    return;
+  }
+  el("summary").textContent = lab.address;
+  for (const [host, name] of names) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = name + " · " + host;
+    button.onclick = () => run("open", {lab: lab.id, host});
+    const li = document.createElement("li");
+    li.append(button);
+    list.append(li);
+  }
+}
+
+async function run(action, fields = {}) {
+  if (pending) return;
+  pending = true;
+  const panel = el("inventory");
+  panel.inert = true;
+  el("login").inert = true;
+  try {
+    const response = await fetch("/session", {
+      method: "POST", cache: "no-store", redirect: "error",
+      headers: {Authorization: key, "Content-Type": "application/json"},
+      body: JSON.stringify({action, ...fields})
+    });
+    if (response.status === 403) throw Error("Reopen the picker from the launcher to reconnect.");
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || "Request failed.");
+    labs = result.labs;
+    panel.hidden = !result.connected;
+    el("login").hidden = result.connected;
+    if (!labs.some(lab => lab.id === selected)) selected = "";
+    const select = el("labs");
+    select.replaceChildren(new Option("Choose a lab", ""));
+    for (const lab of labs) {
+      select.add(new Option(lab.name + " · " + (lab.address || "awaiting sync") + " · " + lab.id, lab.id));
+    }
+    select.value = selected;
+    el("message").textContent = result.message || (action === "open" ? "Opened in an isolated Firefox window." : "");
+    showApplications();
+  } catch (error) {
+    el("message").textContent = error.message;
+  } finally {
+    pending = false;
+    panel.inert = false;
+    el("login").inert = false;
+  }
+}
+
+el("login").onsubmit = event => {
+  event.preventDefault();
+  const token = el("token").value.trim();
+  el("token").value = "";
+  run("connect", {token});
+};
+el("labs").onchange = event => {
+  selected = event.target.value;
+  run("select");
+};
+el("refresh").onclick = () => run("refresh");
+el("disconnect").onclick = () => run("disconnect");
+setInterval(() => run("status"), 15000);
+run("status");

@@ -115,6 +115,8 @@ def main() -> int:
         (bundle / "tests").mkdir()
         for name in fixture_files:
             shutil.copy2(tests / name, bundle / "tests" / name)
+    shutil.copytree(source_root / "cambrian" / "directory", bundle / "directory",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     launcher = source_root / "cambrian" / "firefox"
     for name in ("firefox", "cambrian-firefox"):
         target = bundle / name
