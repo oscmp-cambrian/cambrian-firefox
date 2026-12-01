@@ -115,11 +115,14 @@ def run(binary):
         rows[1]["applications"] = []
         session.refresh()
         assert session.child is None
-        proxy.close()
+        proxy.allowed_ports.clear()
         before = len(received)
+        previous = len(proxy.records)
         session.action({"action":"open", "lab":keys[0], "host":host})
-        time.sleep(8)
-        assert len(received) == before, "Proxy outage allowed a direct request"
+        wait(lambda: any(r.get("rejected") and r["host"] == rows[0]["address"]
+                         for r in proxy.records[previous:]))
+        time.sleep(2)
+        assert len(received) == before, "Proxy refusal allowed a direct request"
         session.action({"action":"disconnect"})
     print("Passed TLS hostname, SOCKS5 numeric destinations, isolated cookies, app removal and proxy outage.")
 

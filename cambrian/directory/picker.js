@@ -51,6 +51,7 @@ async function run(action, fields = {}) {
     if (response.status === 403) throw Error("Reopen the picker from the launcher to reconnect.");
     const result = await response.json();
     if (!response.ok) throw Error(result.error || "Request failed.");
+    el("endpoint").textContent = result.origin + " · SOCKS5 " + result.proxy;
     labs = result.labs;
     panel.hidden = !result.connected;
     el("login").hidden = result.connected;

@@ -199,7 +199,8 @@ class Session:
                 except (OSError, subprocess.CalledProcessError):
                     self.stop()
                     raise PickerError("Firefox could not open the application.")
-            return dict(connected=bool(self.token), message=self.message, labs=list(self.labs.values()))
+            return dict(connected=bool(self.token), message=self.message, labs=list(self.labs.values()),
+                        origin=self.origin.geturl(), proxy=self.proxy)
 
     def monitor(self, done):
         next_update = time.monotonic() + 30
