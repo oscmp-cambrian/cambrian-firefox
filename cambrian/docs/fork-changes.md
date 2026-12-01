@@ -190,3 +190,5 @@ proxy-partitioning preference is changed.
 
 `cambrian/stage_package.py` includes `socks_proxy.py` in the portable test fixture
 so both source-checkout and extracted-bundle test commands remain usable.
+
+The [Directory picker](lab-directory.md) extends the portable desktop launcher and uses the existing secure host overrides and SOCKS5 route in an isolated application profile. Its read-only API client, control window and browser acceptance fixture live in `cambrian/directory` and `cambrian/tests`.

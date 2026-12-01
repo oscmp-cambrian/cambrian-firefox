@@ -1,0 +1,16 @@
+# Directory lab picker
+
+Start the portable desktop package with `./firefox --lab-directory`. The picker uses Python 3.9 or later and opens in Firefox. Start your SOCKS5 proxy first. The default endpoint is `127.0.0.1:1080`. In the Directory website, sign in and generate a **reader token** under Account. Paste it into the picker, connect, select a lab and open an application. Closing the picker or disconnecting closes the managed application window.
+
+For a private installation, pass an explicit HTTPS origin and the SOCKS5 endpoint reachable on your desktop. If your lab has a private CA, supply its public PEM certificate and install NSS `certutil` on the desktop:
+
+```sh
+./firefox --lab-directory --directory-origin https://directory.example.test \
+  --socks5 127.0.0.1:1080 --lab-ca /path/to/lab-public-ca.pem
+```
+
+The picker reads only `GET /api/v1/labs` at the configured origin. The session holds the token in memory, refuses redirects and discards it after an authentication rejection. A private loopback control endpoint accepts commands only from its own origin with a per-launch capability. The startup file and runtime profiles are private to the desktop user. The picker lists awaiting and stale labs; a current, nonempty inventory is required to open an app. It refreshes before each launch and periodically while open. A short Directory outage closes an active session; use Refresh to retry.
+
+Each launch creates a fresh, separate Firefox process and profile. The selected Directory UUID, VM address and advertised hostnames determine its routes. Opening another app or changing labs closes the previous application window and discards its cookies, storage and cache. A changed address, changed set of hosts, expired inventory or removed lab also retires the window. Ordinary portable Firefox continues to use its own existing profile and proxy settings.
+
+The managed profile uses the fork's exact `network.host_overrides` entries with normal certificate verification and a local PAC that selects the configured SOCKS5 proxy for advertised HTTPS names. Other names are refused. There is no direct route in the PAC. The SOCKS5 implementation from PR #6 sends the advertised numeric IPv4 address while retaining the application hostname for TLS and HTTP. The default secure mapping contains no certificate exception. An optional private CA is added only to the temporary lab trust configuration. This desktop launcher supports the packaged Linux fork and a SOCKS5 endpoint that accepts unauthenticated client connections, such as a local SSH dynamic forward.

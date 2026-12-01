@@ -102,3 +102,7 @@ Every implementation change must update this README and the relevant documents
 under `cambrian/docs/`, including behavior, limitations and validation. Test changes
 must also update `cambrian/tests/README.md`. See the standing instructions in the
 repository's `AGENTS.md` and the [implementation map](docs/fork-changes.md).
+
+## Browse a registered Cambrian lab
+
+Run `./firefox --lab-directory` in the extracted package. Connect with a Directory reader token, select a registered lab, and open an application through your SOCKS5 proxy. See the [lab picker guide](docs/lab-directory.md) for proxy, private CA and profile settings.
