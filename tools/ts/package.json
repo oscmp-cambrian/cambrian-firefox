@@ -11,7 +11,9 @@
     "print-diff": "2.0.0"
   },
   "overrides": {
-    "globals": "13.24.0"
+    "globals": "13.24.0",
+    "minimatch@>=7 <11.0.8": "11.0.10",
+    "glob@>=9 <14": "14.0.7"
   },
   "scripts": {
     "postinstall": "npm explore @typescript/dom-lib-generator -- tsc --noEmit false --rootDir ./src --types node",
