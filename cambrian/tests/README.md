@@ -135,3 +135,13 @@ Run the SOCKS acceptance matrix with the normal
 `privacy.partition.network_state.connection_with_proxy` default. Do not turn
 that preference on to make the HSTS assertion pass: mapped SOCKS connections
 must retain the correct HSTS partition through the implementation itself.
+
+## Node tooling
+
+With the repository's supported Node version, run `npm ci` at the repository
+root, then `node cambrian/tests/test_node_tooling.cjs`. The test walks a
+synthetic directory through every installed modern glob in that lockfile. It
+checks discovery and exclusion after a dependency update. Pass a tooling
+directory as an argument to check its independent install, for example
+`node cambrian/tests/test_node_tooling.cjs browser/components/storybook` after
+running `npm ci` there.
