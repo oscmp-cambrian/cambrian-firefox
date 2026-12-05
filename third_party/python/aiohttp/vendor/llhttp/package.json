@@ -53,5 +53,8 @@
   },
   "dependencies": {
     "llparse": "^7.3.0"
+  },
+  "overrides": {
+    "minimatch@>=7 <11.0.8": "11.0.10"
   }
 }

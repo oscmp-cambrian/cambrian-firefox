@@ -108,3 +108,10 @@ Every implementation change must update this README and the relevant documents
 under `cambrian/docs/`, including behavior, limitations and validation. Test changes
 must also update `cambrian/tests/README.md`. See the standing instructions in the
 repository's `AGENTS.md` and the [implementation map](docs/fork-changes.md).
+
+## Node tooling dependencies
+
+The fork tracks the dependency locks used by the Firefox build, lint and test tools.
+When updating Mozilla sources, retain the glob compatibility check and regenerate
+the offline Node package snapshot from its matching pnpm lock. See the
+[dependency update notes](docs/fork-changes.md#node-tooling-dependency-updates).

@@ -172,3 +172,18 @@ been reproduced, and instantaneous cross-process revocation is not promised.
 The native package's `manifest.json` records its precise source revision and
 build configuration. Later documentation commits do not change the already
 published milestone archive.
+
+## Node tooling dependency updates
+
+Firefox tooling uses independent npm and Yarn projects. The offline webpack build
+also consumes the package files committed under `third_party/node`. Update the
+locks used by each tool and check the offline package against an install of the
+pinned pnpm lock. The vendoring inputs and their recorded hash must agree.
+The pnpm release-age exception covers only the patched cross-spawn release.
+
+Older glob releases interpret minimatch's internal representation of wildcards.
+An incompatible pair can install successfully and then silently omit source files.
+The tooling that formerly combined glob 9–13 with minimatch 7–10 now resolves
+a compatible glob 14 and minimatch 11. Older consumers of the callable minimatch
+API stay on their patched major. See the [tooling check](../tests/README.md#node-tooling)
+when refreshing these pins or importing a new upstream lockfile.

@@ -65,6 +65,9 @@
     },
     "airbnb-prop-types": {
       "react": "$react"
+    },
+    "mocha": {
+      "minimatch": "4.2.6"
     }
   },
   "engines": {

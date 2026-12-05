@@ -11,5 +11,10 @@
     "usb-power-profiling": "1.6.0"
   },
   "notes(private)": "We don't want to publish to npm, so this is marked as private",
-  "private": true
+  "private": true,
+  "overrides": {
+    "serve-handler": {
+      "minimatch": "3.1.5"
+    }
+  }
 }

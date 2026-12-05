@@ -101,3 +101,13 @@ this change affects certificate exceptions and resumed sessions. Record command
 exit status, test summaries, source revision and JSON/log evidence. An optional
 human/owner GUI check can confirm label layout and interactive navigation; it is
 not an integration gate once the automated browser checks pass.
+
+## Node tooling
+
+With the repository's supported Node version, run `npm ci` at the repository
+root, then `node cambrian/tests/test_node_tooling.cjs`. The test walks a
+synthetic directory through every installed modern glob in that lockfile. It
+checks discovery and exclusion after a dependency update. Pass a tooling
+directory as an argument to check its independent install, for example
+`node cambrian/tests/test_node_tooling.cjs browser/components/storybook` after
+running `npm ci` there.
