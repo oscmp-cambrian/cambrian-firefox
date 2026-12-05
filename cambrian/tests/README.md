@@ -139,3 +139,13 @@ must retain the correct HSTS partition through the implementation itself.
 ## Directory picker
 
 Run `python3 cambrian/tests/test_directory_picker.py` for inventory validation, session transitions, credential expiry, and local control authorization. On Linux with Python 3.9+, OpenSSL and NSS certutil, run `python3 cambrian/tests/directory_browser.py --firefox /path/to/cambrian-firefox/app/firefox` from the source checkout. Use a disposable network namespace where both loopback addresses can bind port 443. The test starts its own CA, directory feed, two TLS sites and SOCKS5 listener. Expected results include two numeric destinations, unchanged TLS/HTTP hostname, distinct cookies, retired removed apps and no direct request during proxy failure.
+
+## Node tooling
+
+With the repository's supported Node version, run `npm ci` at the repository
+root, then `node cambrian/tests/test_node_tooling.cjs`. The test walks a
+synthetic directory through every installed modern glob in that lockfile. It
+checks discovery and exclusion after a dependency update. Pass a tooling
+directory as an argument to check its independent install, for example
+`node cambrian/tests/test_node_tooling.cjs browser/components/storybook` after
+running `npm ci` there.

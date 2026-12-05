@@ -43,5 +43,9 @@
     "prepare": "ts-patch install -s"
   },
   "notes(private)": "We don't want to publish to npm, so this is marked as private",
-  "private": true
+  "private": true,
+  "overrides": {
+    "minimatch@>=7 <11.0.8": "11.0.10",
+    "glob@>=9 <14": "14.0.7"
+  }
 }

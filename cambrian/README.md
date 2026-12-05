@@ -106,3 +106,10 @@ repository's `AGENTS.md` and the [implementation map](docs/fork-changes.md).
 ## Browse a registered Cambrian lab
 
 Run `./firefox --lab-directory` in the extracted package. Connect with a Directory reader token, select a registered lab, and open an application through your SOCKS5 proxy. See the [lab picker guide](docs/lab-directory.md) for proxy, private CA and profile settings.
+
+## Node tooling dependencies
+
+The fork tracks the dependency locks used by the Firefox build, lint and test tools.
+When updating Mozilla sources, retain the glob compatibility check and regenerate
+the offline Node package snapshot from its matching pnpm lock. See the
+[dependency update notes](docs/fork-changes.md#node-tooling-dependency-updates).
