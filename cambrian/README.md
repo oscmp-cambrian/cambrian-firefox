@@ -91,3 +91,10 @@ then inspect the screenshot and exit status. GUI execution is optional and
 requires a desktop session; native Linux GTK and related shared libraries are
 required because the archive is not fully static. No CI or build result is
 implied by this source document.
+
+## Node tooling dependencies
+
+The fork tracks the dependency locks used by the Firefox build, lint and test tools.
+When updating Mozilla sources, retain the glob compatibility check and regenerate
+the offline Node package snapshot from its matching pnpm lock. See the
+[dependency update notes](docs/fork-changes.md#node-tooling-dependency-updates).
