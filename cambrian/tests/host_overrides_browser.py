@@ -277,6 +277,7 @@ def main():
             results["setup"]["socketProcessRequested"] = args.socket_process
             log = temp / "firefox.log"
             env = os.environ.copy()
+            env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"
             env["MOZ_LOG"] = "nsHostResolver:5,nsHttp:3"
             env["MOZ_LOG_FILE"] = str(log)
             browser = subprocess.Popen([args.firefox, "--headless", "--marionette", "--marionette-port", str(marionette_port), "--remote-allow-system-access", "--profile", str(profile), "about:blank"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

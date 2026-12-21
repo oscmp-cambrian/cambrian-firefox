@@ -547,7 +547,8 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
         return NS_ERROR_NOT_INITIALIZED;
       }
     }
-    callback->OnResolveHostComplete(this, overrideResult, overrideStatus);
+    callback->OnResolveHostComplete(this, overrideResult, overrideStatus,
+                                    /* aFromStaleCache = */ false);
     return NS_OK;
   }
 
