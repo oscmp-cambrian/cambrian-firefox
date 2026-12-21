@@ -111,29 +111,13 @@ Not intended for user configuration, but is programmatically updated. Used for t
   ```
   - `api_key_pref` (string): The name of a variable containing the key for the Pocket API.
   - `collapsible` (boolean): Controls whether the sections in new tab can be collapsed.
-  - `enabled` (boolean): Controls whether DS is turned on and is programmatically set based on a user's locale. DS enablement is a logical `AND` of this and the value of `browser.newtabpage.activity-stream.discoverystream.enabled`.
+  - `enabled` (boolean): Controls whether DS is turned on and is programmatically set based on a user's locale.
   - `unused_key` (string): This is not set by default and is unused by this codebase. It's a standardized way to differentiate configurations to prevent experiment participants from being unenrolled.
-
-### `browser.newtabpage.activity-stream.discoverystream.enabled`
-
-- Type: `boolean`
-- Default: `true`
-- Pref Type: Firefox
-
-When this is set to `true` the Discovery Stream experience will show up if `enabled` is also `true` on `browser.newtabpage.activity-stream.discoverystream.config`. Otherwise the old Activity Stream experience will be shown.
-
-### `browser.newtabpage.activity-stream.discoverystream.endpointSpocsClear`
-
-- Type: `string (URL)`
-- Default: `https://spocs.getpocket.com/user`
-- Pref Type: AS
-
-Endpoint for when a user opts-out of sponsored content to delete the corresponding data from the ad server.
 
 ### `browser.newtabpage.activity-stream.discoverystream.endpoints`
 
 - Type: `string (URLs, CSV)`
-- Default: `https://getpocket.cdn.mozilla.net/,https://spocs.getpocket.com/`
+- Default: `https://getpocket.cdn.mozilla.net/,https://firefox-api-proxy.cdn.mozilla.net/,https://merino.services.mozilla.com/,https://ads.mozilla.org/`
 - Pref Type: AS
 
 A list of endpoints that are allowed to be used by Discovery Stream for remote content (eg: story metadata) and configuration (eg: remote layout definitions for experimentation).
@@ -145,14 +129,6 @@ A list of endpoints that are allowed to be used by Discovery Stream for remote c
 - Pref Type: Firefox
 
 If this is `false` the default hardcoded layout is used, and if it's `true` then an alternate hardcoded layout (that currently simulates the older AS experience) is used.
-
-### `browser.newtabpage.activity-stream.discoverystream.rec.impressions`
-
-- Type: `string (JSON)`
-- Default: `{}`
-- Pref Type: AS
-
-Programmatically generated hash table where the keys are recommendation IDs and the values are timestamps representing the first impression.
 
 ### `browser.newtabpage.activity-stream.discoverystream.spoc.impressions`
 

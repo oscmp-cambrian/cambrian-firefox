@@ -38,7 +38,7 @@ inline void EmitBaselineTailCallVM(TrampolinePtr target, MacroAssembler& masm,
   // ICTailCallReg (ra) already contains the return address (as we keep
   // it there through the stub calls).
 
-  masm.jump(target);
+  masm.tailJump(target);
 }
 
 inline void EmitBaselineCallVM(TrampolinePtr target, MacroAssembler& masm) {
@@ -63,11 +63,9 @@ inline void EmitBaselineEnterStubFrame(MacroAssembler& masm, Register scratch) {
   // BaselineStubFrame if needed.
 
   // Push frame descriptor and return address.
+  // Save old frame pointer, stack pointer, and stub reg.
   masm.Push(FrameDescriptor(FrameType::BaselineJS));
-  masm.Push(ICTailCallReg);
-
-  // Save old frame pointer, stack pointer and stub reg.
-  masm.Push(FramePointer);
+  masm.PushRegs(ICTailCallReg, FramePointer);
   masm.movePtr(StackPointer, FramePointer);
   masm.Push(ICStubReg);
 

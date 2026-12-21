@@ -715,38 +715,6 @@ browser.engagement:
     record_in_processes:
       - 'main'
 
-  session_time_including_suspend:
-    bug_numbers:
-      - 1205985
-    description: >
-      The duration of the session in milliseconds, including the time the device
-      was suspended.
-    expires: never
-    kind: uint
-    notification_emails:
-      - padenot@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
-  session_time_excluding_suspend:
-    bug_numbers:
-      - 1205985
-    description: >
-      The duration of the session in milliseconds, excluding the time the device
-      was suspended.
-    expires: never
-    kind: uint
-    notification_emails:
-      - padenot@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
 
 # The following section contains the browser engagement scalars.
 browser.engagement.navigation:
@@ -754,7 +722,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from the urlbar (awesomebar),
+      The count of URI loads triggered in a subsession from the urlbar (awesomebar),
       broken down by the originating action.
     expires: never
     kind: uint
@@ -773,7 +741,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -809,7 +777,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1654680
     description: >
-      The count URI loads triggered in a subsession from the urlbar's search
+      The count of URI loads triggered in a subsession from the urlbar's search
       mode, broken down by the originating action.
     expires: never
     kind: uint
@@ -827,7 +795,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from the searchbar,
+      The count of URI loads triggered in a subsession from the searchbar,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -846,7 +814,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from about:home,
+      The count of URI loads triggered in a subsession from about:home,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -865,7 +833,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from about:newtab,
+      The count of URI loads triggered in a subsession from about:newtab,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -884,7 +852,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1271313
     description: >
-      The count URI loads triggered in a subsession from the contextmenu,
+      The count of URI loads triggered in a subsession from the contextmenu,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -903,7 +871,7 @@ browser.engagement.navigation:
     bug_numbers:
       - 1492233
     description: >
-      The count URI loads triggered in a subsession from a webextension.
+      The count of URI loads triggered in a subsession from a webextension.
     expires: never
     kind: uint
     keyed: true
@@ -1429,92 +1397,6 @@ browser.ui.interaction:
       - 'firefox'
     record_in_processes:
       - 'main'
-
-pwmgr:
-  potentially_breached_passwords:
-    bug_numbers:
-      - 1577808
-    description: >
-      The number of potentially breached passwords, as determined by
-      LoginBreaches.getPotentialBreachesByLoginGUID.
-    expires: never
-    kind: uint
-    notification_emails:
-      - seceng-telemetry@mozilla.com
-      - passwords-dev@mozilla.org
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
-
-contentblocking:
-  cryptomining_blocking_enabled:
-    bug_numbers:
-      - 1522919
-    description: >
-      True if cryptominer blocking is enabled globally at startup.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - aedelstein@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - main
-  fingerprinting_blocking_enabled:
-    bug_numbers:
-      - 1522919
-    description: >
-      True if fingerprinter blocking is enabled globally at startup.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - aedelstein@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - main
-  category:
-    bug_numbers:
-      - 1529425
-    description: >
-      This scalar reports the value of the content blocking category pref (0 = "standard", 1 = "strict", 2 = "custom", 3 = some other value, this is not supported).
-    expires: never
-    kind: uint
-    notification_emails:
-      - aedelstein@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - main
-  trackers_blocked_count:
-    bug_numbers:
-      - 1577030
-      - 1610894
-      - 1645088
-      - 1678209
-    description: >
-      A count of the number of tracking events blocked.
-    expires: never
-    kind: uint
-    notification_emails:
-      - ewright@mozilla.com
-      - seceng-telemetry@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - main
 
 datasanitization:
   privacy_sanitize_sanitizeOnShutdown:
@@ -2331,77 +2213,6 @@ telemetry.discarded:
     record_in_processes:
       - 'all_childs'
 
-# The following section contains graphics-related scalars.
-gfx.hdr:
-  windows_display_colorspace_bitfield:
-    bug_numbers:
-      - 1514840
-      - 1690597
-    description: >
-      A bitfield representation of the available DXGI color spaces of the connected displays on Windows.
-      See (https://docs.microsoft.com/en-us/windows/desktop/api/dxgicommon/ne-dxgicommon-dxgi_color_space_type)
-      for definitions of color spaces. Each N'th bit of this scalar indicates whether the DXGI color space with
-      index 'N' is available on at least one connected monitor.
-    keyed: false
-    kind: uint
-    expires: never
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - jmuizelaaar@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
-gfx:
-  os_compositor:
-    bug_numbers:
-      - 1623492
-    description: >
-      Boolean indicating whether the os compositor is being used by WebRender.
-      Only collected in the first subsession.
-    expires: never
-    kind: boolean
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - jmuizelaar@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-  linux_window_protocol:
-    bug_numbers:
-      - 1645732
-    description: >
-      Windowing protocol on Linux. Can be Wayland, WaylandDRM, XWayland, or X11
-    expires: never
-    kind: string
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - aosmond@mozilla.com
-      - mkaply@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-  supports_hdr:
-    bug_numbers:
-      - 1798067
-    description: >
-      Does the hardware support accurate display of HDR content
-    expires: never
-    kind: boolean
-    notification_emails:
-      - gfx-telemetry-alerts@mozilla.com
-      - bwerth@mozilla.com
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-    release_channel_collection: opt-out
-
 # The following section contains scalars for printing.
 printing:
   dialog_opened_via_preview_tm:
@@ -2578,44 +2389,6 @@ printing:
       - 'main'
 
 widget:
-  ime_name_on_windows:
-    bug_numbers:
-      - 1215818
-    description: >
-      Locale ID and name of IME which was selected by users on Windows.  This
-      does NOT collect legacy IMM-IME names since we cannot get readable names
-      and we do not support IMM-IME so aggressively because IME vendors
-      should've already released TIP for TSF for supporting Windows 8 or later
-      completely.
-    keyed: true
-    expires: never
-    kind: boolean
-    notification_emails:
-      - mnakano.birchill@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-
-  ime_name_on_windows_inserted_crlf:
-    bug_numbers:
-      - 1865256
-    description:
-      Same data as ime_name_on_windows, but only collecting IME names which
-      inserted CRLF to check whether the feature works.
-    keyed: true
-    expires: never
-    kind: boolean
-    notification_emails:
-      - mnakano.birchill@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-    record_in_processes:
-      - 'main'
-
   dark_mode:
     bug_numbers:
       - 1601846
@@ -2715,7 +2488,7 @@ browser.search.content:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -2982,7 +2755,7 @@ browser.search.withads:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -3217,7 +2990,7 @@ browser.search.adclicks:
     bug_numbers:
       - 1732429
     description: >
-      The count URI loads triggered in a subsession from the urlbar via handoff,
+      The count of URI loads triggered in a subsession from the urlbar via handoff,
       broken down by the originating action.
     expires: never
     kind: uint
@@ -3579,32 +3352,6 @@ startup:
       - 'firefox'
     record_in_processes:
       - 'main'
-
-script.preloader:
-  mainthread_recompile:
-    bug_numbers:
-      - 1364235
-      - 1590385
-      - 1623098
-      - 1649954
-      - 1689257
-      - 1754639
-    description:
-      How many times we ended up recompiling a script from the script preloader
-      on the main thread.
-    expires: "never"
-    keyed: false
-    kind: uint
-    notification_emails:
-      - dothayer@mozilla.com
-      - plawless@mozilla.com
-    release_channel_collection: opt-out
-    products:
-      - 'firefox'
-      - 'fennec'
-    record_in_processes:
-      - 'main'
-      - 'content'
 
 # The following section is for the "deletion-request" ping (bug 1585410). All the
 # extra identifiers other than `client_id` could be added here.
@@ -4470,21 +4217,6 @@ telemetry.test:
       - 'thunderbird'
     record_in_processes:
       - 'rdd'
-
-  socket_only_uint:
-    bug_numbers:
-      - 1486033
-    description: A testing uint scalar; not meant to be touched.
-    expires: never
-    kind: uint
-    notification_emails:
-      - telemetry-client-dev@mozilla.com
-    products:
-      - 'firefox'
-      - 'fennec'
-      - 'thunderbird'
-    record_in_processes:
-      - 'socket'
 
   utility_only_uint:
     bug_numbers:

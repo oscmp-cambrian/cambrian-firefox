@@ -19,8 +19,8 @@ use crate::values::computed::{self, CSSPixelLength, Context, FontSize};
 use crate::values::generics::NonNegative;
 use crate::values::generics::length as generics;
 use crate::values::generics::length::{
-    GenericAnchorSizeFunction, GenericLengthOrNumber, GenericLengthPercentageOrNormal,
-    GenericMargin, GenericMaxSize, GenericSize,
+    GenericAnchorSizeFunction, GenericFitTolerance, GenericLengthOrNumber,
+    GenericLengthPercentageOrNormal, GenericMargin, GenericMaxSize, GenericSize,
 };
 use crate::values::specified::NonNegativeNumber;
 use crate::values::specified::calc::{
@@ -403,12 +403,12 @@ impl FontBaseSize {
     pub fn resolve(&self, context: &Context) -> computed::FontSize {
         let style = context.style();
         match *self {
-            Self::CurrentStyle => style.get_font().clone_font_size(),
+            Self::CurrentStyle => style.get_font().slow_clone_font_size(),
             Self::InheritedStyle => {
                 // If we're using the size from our inherited style, we still need to apply our
                 // own zoom.
                 let zoom = style.effective_zoom_for_inheritance;
-                style.get_parent_font().clone_font_size().zoom(zoom)
+                style.get_parent_font().slow_clone_font_size().zoom(zoom)
             },
         }
     }
@@ -1022,7 +1022,11 @@ impl NoCalcLength {
         }
         debug_assert_eq!(unit, LengthUnit::ServoCharacterWidth);
         self.servo_character_width_to_computed_value(
-            context.style().get_font().clone_font_size().computed_size(),
+            context
+                .style()
+                .get_font()
+                .slow_clone_font_size()
+                .computed_size(),
         )
     }
 }
@@ -1228,14 +1232,16 @@ impl Length {
         Self::new(NoCalcLength::from_px(px_value))
     }
 
-    /// Get a px value without context.
+    /// Get a px value without context, clamped to a finite value like the
+    /// computed value with a context would be.
     pub fn to_computed_pixel_length_without_context(&self) -> Result<CSSFloat, ()> {
-        match self.0.unpack() {
+        let px = match self.0.unpack() {
             Unpacked::Inline(unit, value) => {
                 NoCalcLength::new(unit, value).to_computed_pixel_length_without_context()
             },
             Unpacked::Boxed(calc) => calc.to_computed_pixel_length_without_context(),
-        }
+        }?;
+        Ok(CSSPixelLength::new(px).finite().px())
     }
 
     /// Get a px value, with an optional GeckoFontMetrics getter to resolve font-relative units.
@@ -1677,6 +1683,9 @@ pub type NonNegativeLengthPercentage = NonNegative<LengthPercentage>;
 pub type NonNegativeLengthPercentageOrNormal =
     GenericLengthPercentageOrNormal<NonNegativeLengthPercentage>;
 
+/// A specified `fit-tolerance` value.
+pub type FitTolerance = GenericFitTolerance<NonNegativeLengthPercentage>;
+
 impl From<NoCalcLength> for NonNegativeLengthPercentage {
     #[inline]
     fn from(len: NoCalcLength) -> Self {
@@ -1867,7 +1876,8 @@ impl Size {
                                "auto" => Auto);
         parse_fit_content_function!(Size, input, context, allow_quirks);
 
-        let allow_anchor = allow_anchor_functions == ParseAnchorFunctions::Yes;
+        let allow_anchor = allow_anchor_functions == ParseAnchorFunctions::Yes
+            && crate::pref!("layout.css.anchor-positioning.enabled", gecko = true);
         match input
             .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))
         {
@@ -1956,11 +1966,15 @@ impl MaxSize {
                                "none" => None);
         parse_fit_content_function!(MaxSize, input, context, allow_quirks);
 
-        if let Ok(length) =
-            input.try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))
+        match input
+            .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))
         {
-            return Ok(GenericMaxSize::LengthPercentage(length));
-        }
+            Ok(length) => return Ok(GenericMaxSize::LengthPercentage(length)),
+            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => {
+                return Err(e.into())
+            },
+            Err(_) => (),
+        };
         if let Ok(length) = input.try_parse(|i| {
             NonNegativeLengthPercentage::parse_non_negative_with_anchor_size(
                 context,
@@ -1995,9 +2009,13 @@ impl Margin {
         {
             return Ok(Self::LengthPercentage(l));
         }
-        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
-            return Ok(Self::Auto);
-        }
+        match input.try_parse(|i| i.expect_ident_matching("auto")) {
+            Ok(_) => return Ok(Self::Auto),
+            Err(e) if !crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => {
+                return Err(e.into())
+            },
+            Err(_) => (),
+        };
         if let Ok(l) = input.try_parse(|i| {
             LengthPercentage::parse_quirky_with_anchor_size_function(context, i, allow_quirks)
         }) {

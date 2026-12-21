@@ -16,7 +16,6 @@
 #include "mozilla/Logging.h"
 #include "mozilla/MiscEvents.h"
 #include "mozilla/MouseEvents.h"
-#include "mozilla/RefPtr.h"
 #include "mozilla/StaticPrefs_ui.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/TextEvents.h"
@@ -2142,7 +2141,7 @@ nsEventStatus NativeKey::InitKeyEvent(
 }
 
 bool NativeKey::DispatchCommandEvent(uint32_t aEventCommand) const {
-  RefPtr<nsAtom> command;
+  nsStaticAtom* command = nullptr;
   switch (aEventCommand) {
     case APPCOMMAND_BROWSER_BACKWARD:
       command = nsGkAtoms::Back;
@@ -2214,6 +2213,12 @@ bool NativeKey::DispatchCommandEvent(uint32_t aEventCommand) const {
            "event",
            this));
       return false;
+  }
+  // If this command is the result of an X1/X2 button press,
+  // we need to wait to see if the content calls preventDefault()
+  // on the event before doing the command.
+  if (IsMouseButton() && mWidget->DispatchPendingMouseUpEvent(command)) {
+    return true;
   }
   WidgetCommandEvent appCommandEvent(true, command, mWidget);
 
@@ -2346,6 +2351,9 @@ bool NativeKey::HandleAppCommandMessage() const {
         // We shouldn't consume the message always because if we don't handle
         // the message, the sender (typically, utility of keyboard or mouse)
         // may send other key messages which indicate well known shortcut key.
+        // XXX AppCommand event might be required to be dispatched via
+        // TextEventDispatcher if we start using the batch event dispatching of
+        // TextEventDispatcher on Windows.
         consumed = DispatchCommandEvent(appCommand);
         break;
 
@@ -2368,14 +2376,20 @@ bool NativeKey::HandleAppCommandMessage() const {
     }
 
     if (contentCommandMessage) {
+      // If this command is the result of an X1/X2 button press,
+      // we need to wait to see if the content calls preventDefault()
+      // on the event before doing the command.
+      if (IsMouseButton() &&
+          mWidget->DispatchPendingMouseUpEvent(contentCommandMessage)) {
+        return true;
+      }
+
       MOZ_ASSERT(!mWidget->Destroyed());
-      WidgetContentCommandEvent contentCommandEvent(true, contentCommandMessage,
-                                                    mWidget);
       MOZ_LOG(
           gKeyLog, LogLevel::Info,
           ("%p   NativeKey::HandleAppCommandMessage(), dispatching %s event...",
            this, ToChar(contentCommandMessage)));
-      mWidget->DispatchWindowEvent(contentCommandEvent);
+      (void)mDispatcher->DispatchContentCommandEvent(contentCommandMessage);
       MOZ_LOG(gKeyLog, LogLevel::Info,
               ("%p   NativeKey::HandleAppCommandMessage(), dispatched %s event",
                this, ToChar(contentCommandMessage)));

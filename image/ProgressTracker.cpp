@@ -21,7 +21,7 @@ using mozilla::WeakPtr;
 namespace mozilla {
 namespace image {
 
-static void CheckProgressConsistency(Progress aOldProgress,
+static void CheckProgressConsistency(Progress /*aOldProgress*/,
                                      Progress aNewProgress, bool aIsMultipart) {
   // Check preconditions for every progress bit.
 
@@ -69,6 +69,12 @@ ProgressTracker::ProgressTracker()
       mObservers(new ObserverTable),
       mProgress(NoProgress),
       mIsMultipart(false) {}
+
+already_AddRefed<Image> ProgressTracker::GetImage() const {
+  MutexAutoLock lock(mMutex);
+  RefPtr<Image> image = mImage;
+  return image.forget();
+}
 
 void ProgressTracker::SetImage(Image* aImage) {
   MutexAutoLock lock(mMutex);
@@ -420,7 +426,8 @@ void ProgressTracker::AddObserver(IProgressObserver* aObserver) {
   });
 }
 
-bool ProgressTracker::RemoveObserver(IProgressObserver* aObserver) {
+bool ProgressTracker::RemoveObserver(IProgressObserver* aObserver,
+                                     bool aEmulateRequestFinished) {
   MOZ_ASSERT(NS_IsMainThread());
   RefPtr<IProgressObserver> observer = aObserver;
 
@@ -430,7 +437,8 @@ bool ProgressTracker::RemoveObserver(IProgressObserver* aObserver) {
 
   // Observers can get confused if they don't get all the proper teardown
   // notifications. Part ways on good terms.
-  if (removed && !aObserver->NotificationsDeferred()) {
+  if (removed && aEmulateRequestFinished &&
+      !aObserver->NotificationsDeferred()) {
     EmulateRequestFinished(aObserver);
   }
 

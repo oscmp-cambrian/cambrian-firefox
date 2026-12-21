@@ -170,13 +170,8 @@ nsresult WorkerModuleLoader::CompileJavaScriptOrWasmModule(
 #ifdef NIGHTLY_BUILD
   if (aRequest->HasWasmMimeTypeEssence()) {
     MOZ_ASSERT(aRequest->IsWasmBytes());
-    JSObject* wasmModule;
-    if (aRequest->IsSourcePhaseRequest(aCx)) {
-      wasmModule =
-          JS::CompileWasmModuleAsSource(aCx, aOptions, aRequest->WasmBytes());
-    } else {
-      wasmModule = JS::CompileWasmModule(aCx, aOptions, aRequest->WasmBytes());
-    }
+    JSObject* wasmModule =
+        JS::CompileWasmModule(aCx, aOptions, aRequest->WasmBytes());
     if (!wasmModule) {
       return NS_ERROR_FAILURE;
     }
@@ -244,7 +239,7 @@ nsresult WorkerModuleLoader::CreateTextModule(
                                           aRequest->mLoadContext.get());
   NS_ENSURE_SUCCESS(rv, rv);
 
-  auto compile = [&](auto& source) {
+  auto compile = [&](auto& source) -> JSObject* {
     using T = decltype(source);
     static_assert(std::is_same_v<T, JS::SourceText<char16_t>&> ||
                   std::is_same_v<T, JS::SourceText<Utf8Unit>&>);
@@ -255,6 +250,9 @@ nsresult WorkerModuleLoader::CreateTextModule(
                                   JS::UTF8Chars(source.get(), source.length()));
     } else {
       str = JS_NewUCStringCopyN(aCx, source.get(), source.length());
+    }
+    if (!str) {
+      return nullptr;
     }
 
     JS::Rooted<JS::Value> defaultExport(aCx, JS::StringValue(str));

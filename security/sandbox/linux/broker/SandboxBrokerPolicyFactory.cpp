@@ -46,6 +46,7 @@
 #include "mozilla/UniquePtrExtensions.h"
 #include "mozilla/ipc/SharedMemoryHandle.h"
 #include "nsAppDirectoryServiceDefs.h"
+#include "nsCharSeparatedTokenizer.h"
 #include "nsComponentManagerUtils.h"
 #include "nsDirectoryServiceDefs.h"
 #include "nsIFile.h"
@@ -64,6 +65,8 @@
 #ifdef ANDROID
 #  include "cutils/properties.h"
 #endif
+
+#include <memory>
 
 namespace mozilla {
 
@@ -844,8 +847,7 @@ UniquePtr<SandboxBroker::Policy> SandboxBrokerPolicyFactory::GetContentPolicy(
 
   std::call_once(mContentInited, [this] { InitContentPolicy(); });
   MOZ_ASSERT(mCommonContentPolicy);
-  UniquePtr<SandboxBroker::Policy> policy(
-      new SandboxBroker::Policy(*mCommonContentPolicy));
+  auto policy = std::make_unique<SandboxBroker::Policy>(*mCommonContentPolicy);
 
   // No read blocking at level 2 and below.
   // file:// processes also get global read permissions
@@ -936,7 +938,7 @@ static void AddV4l2Dependencies(SandboxBroker::Policy* policy) {
 
 #ifdef MOZ_ENABLE_VULKAN_VIDEO
 
-static void AddVulkanDependencies(SandboxBroker::Policy* policy) {
+static void AddVulkanDependencies(SandboxBroker::Policy* policy, int aPid) {
   // RDD Vulkan Video decode: ICD manifests (paths beyond AddGLDependencies).
   policy->AddTree(rdonly, "/usr/share/vulkan/icd.d");
   policy->AddTree(rdonly, "/usr/local/share/vulkan/icd.d");
@@ -974,6 +976,9 @@ static void AddVulkanDependencies(SandboxBroker::Policy* policy) {
 
   policy->AddPath(rdwr, "/dev/nvidiactl", SandboxBroker::Policy::AddAlways);
   policy->AddPath(rdwr, "/dev/nvidia-uvm", SandboxBroker::Policy::AddAlways);
+  // NVIDIA 570+ opens this during UVM init (alongside /dev/nvidia-uvm).
+  policy->AddPath(rdwr, "/dev/nvidia-uvm-tools",
+                  SandboxBroker::Policy::AddAlways);
   policy->AddPath(rdwr, "/dev/nvidia-modeset",
                   SandboxBroker::Policy::AddAlways);
   // Read by InitVulkanDecoder to skip Vulkan when nvidia_drm modeset is off.
@@ -988,12 +993,15 @@ static void AddVulkanDependencies(SandboxBroker::Policy* policy) {
   // AddAlways because the udmabuf misc device only exists while its module is
   // loaded, which may happen after this policy is built.
   policy->AddPath(rdwr, "/dev/udmabuf", SandboxBroker::Policy::AddAlways);
+
+  // NVIDIA CUDA (pulled in by VK_NV_optical_flow during vkCreateDevice).
+  policy->AddPath(rdonly, nsPrintfCString("/proc/%d/maps", aPid).get());
 }
 #endif  // MOZ_ENABLE_VULKAN_VIDEO
 
 /* static */ UniquePtr<SandboxBroker::Policy>
 SandboxBrokerPolicyFactory::GetRDDPolicy(int aPid) {
-  auto policy = MakeUnique<SandboxBroker::Policy>();
+  auto policy = std::make_unique<SandboxBroker::Policy>();
 
   AddSharedMemoryPaths(policy.get(), aPid);
 
@@ -1058,7 +1066,7 @@ SandboxBrokerPolicyFactory::GetRDDPolicy(int aPid) {
   // enabled and supported on this GPU, to avoid granting display-server
   // access when the feature is blocked or disabled.
   if (gfx::gfxVars::CanUseVulkanHardwareVideoDecoding()) {
-    AddVulkanDependencies(policy.get());
+    AddVulkanDependencies(policy.get(), aPid);
 #  if defined(MOZ_WIDGET_GTK)
     // EGL needs display server sockets for EGL_MESA_image_dma_buf_export
     // (bug 2021722).
@@ -1110,67 +1118,8 @@ SandboxBrokerPolicyFactory::GetRDDPolicy(int aPid) {
 }
 
 /* static */ UniquePtr<SandboxBroker::Policy>
-SandboxBrokerPolicyFactory::GetSocketProcessPolicy(int aPid) {
-  auto policy = MakeUnique<SandboxBroker::Policy>();
-
-  policy->AddPath(rdonly, "/dev/urandom");
-  policy->AddPath(rdonly, "/dev/random");
-  policy->AddPath(rdonly, "/proc/sys/crypto/fips_enabled");
-  policy->AddPath(rdonly, "/proc/cpuinfo");
-  policy->AddPath(rdonly, "/proc/meminfo");
-  policy->AddTree(rdonly, "/sys/devices/cpu");
-  policy->AddTree(rdonly, "/sys/devices/system/cpu");
-  policy->AddTree(rdonly, "/lib");
-  policy->AddTree(rdonly, "/lib64");
-  policy->AddTree(rdonly, "/usr/lib");
-  policy->AddTree(rdonly, "/usr/lib32");
-  policy->AddTree(rdonly, "/usr/lib64");
-  policy->AddTree(rdonly, "/usr/share");
-  policy->AddTree(rdonly, "/usr/local/share");
-  policy->AddTree(rdonly, "/etc");
-
-  // glibc will try to stat64("/") while populating nsswitch database
-  // https://sourceware.org/git/?p=glibc.git;a=blob;f=nss/nss_database.c;h=cf0306adc47f12d9bc761ab1b013629f4482b7e6;hb=9826b03b747b841f5fc6de2054bf1ef3f5c4bdf3#l396
-  // denying will make getaddrinfo() return ENONAME
-  policy->AddPath(access, "/");
-
-  AddLdconfigPaths(policy.get());
-
-  // Socket process sandbox needs to allow shmem in order to support
-  // profiling.  See Bug 1626385.
-  AddSharedMemoryPaths(policy.get(), aPid);
-
-  // Bug 1647957: memory reporting.
-  AddMemoryReporting(policy.get(), aPid);
-
-  // Firefox binary dir.
-  // Note that unlike the previous cases, we use NS_GetSpecialDirectory
-  // instead of GetSpecialSystemDirectory. The former requires a working XPCOM
-  // system, which may not be the case for some tests. For querying for the
-  // location of XPCOM things, we can use it anyway.
-  nsCOMPtr<nsIFile> ffDir;
-  nsresult rv = NS_GetSpecialDirectory(NS_GRE_DIR, getter_AddRefs(ffDir));
-  if (NS_SUCCEEDED(rv)) {
-    nsAutoCString tmpPath;
-    rv = ffDir->GetNativePath(tmpPath);
-    if (NS_SUCCEEDED(rv)) {
-      policy->AddTree(rdonly, tmpPath.get());
-    }
-  }
-
-#if defined(MOZ_PROFILE_GENERATE)
-  AddLLVMProfilePathDirectory(policy.get());
-#endif
-
-  if (policy->IsEmpty()) {
-    policy = nullptr;
-  }
-  return policy;
-}
-
-/* static */ UniquePtr<SandboxBroker::Policy>
 SandboxBrokerPolicyFactory::GetUtilityProcessPolicy(int aPid) {
-  auto policy = MakeUnique<SandboxBroker::Policy>();
+  auto policy = std::make_unique<SandboxBroker::Policy>();
 
   policy->AddPath(rdonly, "/dev/urandom");
   policy->AddPath(rdonly, "/proc/cpuinfo");
@@ -1234,7 +1183,7 @@ SandboxBrokerPolicyFactory::GetUtilityProcessPolicy(int aPid) {
 /* static */
 UniquePtr<SandboxBroker::Policy>
 SandboxBrokerPolicyFactory::GetHWInferencePolicy(int aPid) {
-  auto policy = MakeUnique<SandboxBroker::Policy>();
+  auto policy = std::make_unique<SandboxBroker::Policy>();
 
   AddSharedMemoryPaths(policy.get(), aPid);
 

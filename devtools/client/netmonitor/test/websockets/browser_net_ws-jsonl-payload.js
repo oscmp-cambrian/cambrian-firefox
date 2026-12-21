@@ -83,14 +83,14 @@ async function sendAndSelectFrame(payload) {
   const requests = document.querySelectorAll(".request-list-item");
   is(requests.length, 1, "There should be one request");
 
-  const wait = waitForDOM(
+  const onDomUpdated = waitForDOM(
     document,
     "#messages-view .message-list-table .message-list-item",
     2
   );
-  EventUtils.sendMouseEvent({ type: "mousedown" }, requests[0]);
+  clickOnRequestRow(requests[0]);
   await clickOnSidebarTab(document, "response");
-  await wait;
+  await onDomUpdated;
 
   const frames = document.querySelectorAll(
     "#messages-view .message-list-table .message-list-item"
@@ -99,7 +99,7 @@ async function sendAndSelectFrame(payload) {
 
   // The MessagePayload component parses the payload asynchronously.
   await waitForTick();
-  EventUtils.sendMouseEvent({ type: "mousedown" }, frames[0]);
+  clickInView(frames[0]);
 
   return { monitor, messagesView: document.querySelector("#messages-view") };
 }

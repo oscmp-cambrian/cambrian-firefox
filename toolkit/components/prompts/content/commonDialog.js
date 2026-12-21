@@ -14,7 +14,8 @@ const { AppConstants } = ChromeUtils.importESModule(
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  ContentAnalysisUtils: "resource://gre/modules/ContentAnalysisUtils.sys.mjs",
+  ContentAnalysisUtils:
+    "moz-src:///toolkit/components/contentanalysis/ContentAnalysisUtils.sys.mjs",
 });
 
 // imported by adjustableTitle.js loaded in the same context:
@@ -156,6 +157,16 @@ function commonDialogOnLoad() {
   if (args.owningBrowsingContext?.isContent) {
     lazy.ContentAnalysisUtils.setupContentAnalysisEventsForTextElement(
       ui.loginTextbox,
+      args.owningBrowsingContext
+    );
+    // The message text comes from the page and is selectable, so copying out of
+    // alert()/confirm()/prompt() needs to be analyzed as well.
+    // This is registered on the root rather than on #infoBody because the
+    // copy event is dispatched at the element holding the
+    // start of the selection, so a selection spanning #infoTitle into
+    // #infoBody would otherwise slip past unanalyzed.
+    lazy.ContentAnalysisUtils.setupContentAnalysisEventsForCopyFromElement(
+      document.documentElement,
       args.owningBrowsingContext
     );
   }

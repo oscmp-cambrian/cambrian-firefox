@@ -439,19 +439,14 @@ nsresult PuppetWidget::SynthesizeNativeTouchpadPan(
   return NS_OK;
 }
 
-void PuppetWidget::LockNativePointer(
-    NativePointerLockMode aNativePointerLockMode) {
-  if (!mBrowserChild) {
-    return;
-  }
-  mBrowserChild->SendLockNativePointer(aNativePointerLockMode);
+void PuppetWidget::LockNativePointer(NativePointerLockMode) {
+  MOZ_ASSERT_UNREACHABLE(
+      "The native pointer should be locked by the parent process");
 }
 
 void PuppetWidget::UnlockNativePointer() {
-  if (!mBrowserChild) {
-    return;
-  }
-  mBrowserChild->SendUnlockNativePointer();
+  MOZ_ASSERT_UNREACHABLE(
+      "The native pointer should be unlocked by the parent process");
 }
 
 void PuppetWidget::SetNativePointerLockMode(
@@ -938,9 +933,9 @@ LayoutDeviceIntPoint PuppetWidget::GetWindowPosition() {
   }
 
   int32_t winX, winY, winW, winH;
-  NS_ENSURE_SUCCESS(GetOwningBrowserChild()->GetDimensions(
-                        DimensionKind::Outer, &winX, &winY, &winW, &winH),
-                    LayoutDeviceIntPoint());
+  NS_ENSURE_SUCCESS(
+      GetOwningBrowserChild()->GetDimensions(&winX, &winY, &winW, &winH),
+      LayoutDeviceIntPoint());
   return LayoutDeviceIntPoint(winX, winY) +
          GetOwningBrowserChild()->GetClientOffset();
 }

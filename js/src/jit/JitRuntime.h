@@ -26,6 +26,7 @@
 #include "jit/shared/Assembler-shared.h"
 #include "jit/TrampolineNatives.h"
 #include "js/AllocPolicy.h"
+#include "js/GCVector.h"
 #include "js/ProfilingFrameIterator.h"
 #include "js/TypeDecls.h"
 #include "js/UniquePtr.h"
@@ -44,6 +45,7 @@ enum class ArraySortKind;
 
 namespace jit {
 
+class BaselineCompileTask;
 class FrameSizeClass;
 class Label;
 class MacroAssembler;
@@ -78,12 +80,11 @@ class BaselineICFallbackCode {
                                size_t(BaselineICFallbackKind::Count)>;
   OffsetArray offsets_ = {};
 
-  // Keep track of offset into various baseline stubs' code at return
-  // point from called script.
-  using BailoutReturnArray =
+  // Keep track of offset into various baseline stubs' bailout stub code.
+  using BailoutStubArray =
       mozilla::EnumeratedArray<BailoutReturnKind, uint32_t,
                                size_t(BailoutReturnKind::Count)>;
-  BailoutReturnArray bailoutReturnOffsets_ = {};
+  BailoutStubArray bailoutStubOffsets_ = {};
 
  public:
   BaselineICFallbackCode() = default;
@@ -94,14 +95,14 @@ class BaselineICFallbackCode {
     offsets_[kind] = offset;
   }
   void initCode(JitCode* code) { code_ = code; }
-  void initBailoutReturnOffset(BailoutReturnKind kind, uint32_t offset) {
-    bailoutReturnOffsets_[kind] = offset;
+  void initBailoutStubOffset(BailoutReturnKind kind, uint32_t offset) {
+    bailoutStubOffsets_[kind] = offset;
   }
   TrampolinePtr addr(BaselineICFallbackKind kind) const {
     return TrampolinePtr(code_->raw() + offsets_[kind]);
   }
-  uint8_t* bailoutReturnAddr(BailoutReturnKind kind) const {
-    return code_->raw() + bailoutReturnOffsets_[kind];
+  uint8_t* bailoutStubAddr(BailoutReturnKind kind) const {
+    return code_->raw() + bailoutStubOffsets_[kind];
   }
 };
 
@@ -148,6 +149,9 @@ class JitRuntime {
   // Thunk that invalides an (Ion compiled) caller on the Ion stack.
   WriteOnceData<uint32_t> invalidatorOffset_{0};
 
+  // Shared handler for Baseline debug-mode OSR.
+  WriteOnceData<uint32_t> baselineDebugModeOSRHandlerOffset_{0};
+
   // Thunk that calls the GC pre barrier.
   WriteOnceData<uint32_t> valuePreBarrierOffset_{0};
   WriteOnceData<uint32_t> stringPreBarrierOffset_{0};
@@ -181,6 +185,11 @@ class JitRuntime {
   mozilla::EnumeratedArray<DebugTrapHandlerKind, WriteOnceData<JitCode*>,
                            size_t(DebugTrapHandlerKind::Count)>
       debugTrapHandlers_;
+
+  // Return sites in JitCode belonging to recompiled baseline scripts that have
+  // pending live frames.
+  MainThreadData<JS::GCVector<DebugModeOSRReturnSite, 0, SystemAllocPolicy>>
+      debugModeOSRReturnSites_;
 
   // BaselineInterpreter state.
   BaselineInterpreter baselineInterpreter_;
@@ -223,10 +232,29 @@ class JitRuntime {
       mozilla::Atomic<size_t, mozilla::SequentiallyConsistent>;
   NumFinishedOffThreadTasksType numFinishedOffThreadTasks_{0};
 
-  // List of Ion compilation waiting to get linked.
+  // Off-thread Ion compilations that are queued, running on a helper thread, or
+  // in the finished list. Tasks stay in this list until the main thread moves
+  // them to ionLazyLinkList_ or cancels them.
+  //
+  // The list itself must only be used and mutated on the main thread. The tasks
+  // can also be accessed by helper threads, so the main thread must ensure
+  // concurrent accesses are safe.
   using IonCompileTaskList = mozilla::LinkedList<js::jit::IonCompileTask>;
+  MainThreadData<IonCompileTaskList> ionOffThreadList_;
+
+  // List of Ion compilation waiting to get linked.
   MainThreadData<IonCompileTaskList> ionLazyLinkList_;
   MainThreadData<size_t> ionLazyLinkListSize_{0};
+
+  // Off-thread Baseline compilations that are queued, running on a helper
+  // thread, or in the finished list. Tasks stay in this list until the main
+  // thread finishes or cancels them.
+  //
+  // Like ionOffThreadList_, the list itself must only be used and mutated on
+  // the main thread.
+  using BaselineCompileTaskList =
+      mozilla::LinkedList<js::jit::BaselineCompileTask>;
+  MainThreadData<BaselineCompileTaskList> baselineOffThreadList_;
 
   // Pointer to trampoline code for each TrampolineNative. The JSFunction has
   // a JitEntry pointer that points to an item in this array.
@@ -240,6 +268,11 @@ class JitRuntime {
   // arbitrary JS code in a particular region. This is checked in RunScript.
   MainThreadData<uint32_t> disallowArbitraryCode_{false};
 #endif
+
+  // Flag that can be set from JIT code to indicate that we're calling
+  // a function whose alias set does not include stores to ObjectFields.
+  // See handleGrowSlotsForPureCall.
+  MainThreadData<uint32_t> inPureCall_{false};
 
   bool generateTrampolines(JSContext* cx);
   bool generateBaselineICFallbackCode(JSContext* cx);
@@ -265,6 +298,7 @@ class JitRuntime {
 
   void generateBailoutHandler(MacroAssembler& masm, Label* bailoutTail);
   void generateInvalidator(MacroAssembler& masm, Label* bailoutTail);
+  void generateBaselineDebugModeOSRHandler(MacroAssembler& masm);
   uint32_t generatePreBarrier(JSContext* cx, MacroAssembler& masm,
                               MIRType type);
   void generateIonGenericCallStub(MacroAssembler& masm,
@@ -294,7 +328,8 @@ class JitRuntime {
   bool generateVMWrappers(JSContext* cx, MacroAssembler& masm,
                           PerfSpewerRangeRecorder& rangeRecorder);
 
-  uint32_t startTrampolineCode(MacroAssembler& masm);
+  uint32_t startTrampolineCode(MacroAssembler& masm,
+                               TargetKind kind = TargetKind::None);
 
   TrampolinePtr trampolineCode(uint32_t offset) const {
     MOZ_ASSERT(offset > 0);
@@ -362,6 +397,9 @@ class JitRuntime {
   }
 #endif
 
+  bool inPureCall() const { return inPureCall_; }
+  const void* addressOfInPureCall() const { return &inPureCall_.refNoCheck(); }
+
   uint8_t* allocateIonOsrTempData(size_t size);
   void freeIonOsrTempData();
 
@@ -400,6 +438,10 @@ class JitRuntime {
 
   TrampolinePtr getInvalidationThunk() const {
     return trampolineCode(invalidatorOffset_);
+  }
+
+  TrampolinePtr getBaselineDebugModeOSRHandler() const {
+    return trampolineCode(baselineDebugModeOSRHandlerOffset_);
   }
 
   EnterJitCode enterJit() const {
@@ -510,12 +552,28 @@ class JitRuntime {
     return numFinishedOffThreadTasks_;
   }
 
+  IonCompileTaskList& ionOffThreadList(JSRuntime* rt);
   IonCompileTaskList& ionLazyLinkList(JSRuntime* rt);
+  BaselineCompileTaskList& baselineOffThreadList(JSRuntime* rt);
 
   size_t ionLazyLinkListSize() const { return ionLazyLinkListSize_; }
 
   void ionLazyLinkListRemove(JSRuntime* rt, js::jit::IonCompileTask* task);
   void ionLazyLinkListAdd(JSRuntime* rt, js::jit::IonCompileTask* task);
+
+  void traceOffThreadCompilations(JSTracer* trc);
+
+  void handleGrowSlotsForPureCall(JSContext* cx);
+
+  [[nodiscard]] bool reserveDebugModeOSRReturnSites(JSContext* cx,
+                                                    size_t count);
+  void addDebugModeOSRReturnSite(BaselineScript* baselineScript,
+                                 const RetAddrEntry& retAddrEntry);
+  void releaseDebugModeOSRReturnSite(DebugModeOSRReturnSite* site);
+  DebugModeOSRReturnSite* lookupDebugModeOSRReturnSite(
+      const uint8_t* returnAddress);
+
+  static void TraceDebugModeOSRReturnSites(JSTracer* trc);
 };
 
 }  // namespace jit

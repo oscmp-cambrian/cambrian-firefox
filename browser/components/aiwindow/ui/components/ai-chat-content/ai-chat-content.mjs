@@ -2,32 +2,44 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { html, nothing } from "chrome://global/content/vendor/lit.all.mjs";
+import {
+  html,
+  nothing,
+  repeat,
+} from "chrome://global/content/vendor/lit.all.mjs";
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+import { isTabGroupMember } from "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/assistant-message-footer.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/chat-assistant-error.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/chat-assistant-loader.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/chat-assistant-citations.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/website-chip-container.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/ai-website-confirmation.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
+import "chrome://browser/content/aiwindow/components/ai-chat-message.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/ai-action-confirmation.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/kit-mention.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/agent-monitor-item.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// TODO: Bug 2088699 - Render this as a tool UI in the research flow.
+// eslint-disable-next-line import-x/no-unassigned-import
+import "chrome://browser/content/aiwindow/components/ai-clarifying-question.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://global/content/elements/moz-textarea.mjs";
 import {
   dispatchClientError,
   installClientErrorListeners,
 } from "chrome://browser/content/aiwindow/modules/ClientErrorTelemetry.mjs";
+import { STATE_CHOOSE } from "chrome://browser/content/aiwindow/components/aitab-tool-ui.mjs";
+import { isBareAgentCommand } from "chrome://browser/content/aiwindow/modules/AgentCommands.mjs";
 
 /**
  * @typedef {import("chrome://browser/content/aiwindow/components/ai-action-confirmation.mjs").TabSelectionData} TabSelectionData
@@ -42,6 +54,7 @@ const INVALID_MESSAGE_DATA = {};
  * UI labels for tool results and follow-ups.
  */
 const UI_TYPES = {
+  AITAB: "aitab",
   WEBSITE_CONFIRMATION: "website-confirmation",
   TAB_GROUP_CONFIRMATION: "tab-group-confirmation",
   AI_ACTION_RESULT: "ai-action-result",
@@ -54,11 +67,13 @@ const UI_TYPES = {
  * UI update types for communicating user interactions with tool UIs back to the actor.
  */
 const UI_UPDATE_TYPES = {
+  OPEN_AITAB: "open-aitab",
   CONFIRMATION_TAB_SELECTION: "confirmation-tab-selection",
   CANCEL_TAB_SELECTION: "cancel-tab-selection",
   CONFIRM_TAB_GROUP_SELECTION: "confirm-tab-group-selection",
   CONFIRM_OPEN_AND_GROUP_TABS_SELECTION:
     "confirm-open-and-group-tabs-selection",
+  TOGGLE_ALL_TAB_SELECTION: "toggle-all-tab-selection",
   UNDO_TAB_CLOSE: "undo-tab-close",
   UNDO_TAB_GROUP: "undo-tab-group",
   RETRY_PROMPT: "retry-prompt",
@@ -140,6 +155,7 @@ export class AIChatContent extends MozLitElement {
 
   #lastScrollReq = null;
   #overflowObserver = null;
+  #overflowRafId = null;
   #scrollHandler = null;
   #jumpClickHandler = null;
   #scrollRafId = null;
@@ -150,6 +166,8 @@ export class AIChatContent extends MozLitElement {
   #uiRenderMap = null;
   // English fallback until connectedCallback()'s l10n lookup resolves.
   #defaultTabGroupLabel = "Tab Group";
+  // Identity of the agent-monitor "create" card we have already auto-focused
+  #focusedMonitorCardId = null;
 
   constructor() {
     super();
@@ -162,6 +180,7 @@ export class AIChatContent extends MozLitElement {
 
     // Initialize UI render map
     this.#uiRenderMap = {
+      [UI_TYPES.AITAB]: msg => this.#renderAITab(msg),
       [UI_TYPES.TAB_GROUP_CONFIRMATION]: msg =>
         this.#renderTabGroupConfirmation(msg),
       [UI_TYPES.WEBSITE_CONFIRMATION]: msg =>
@@ -219,6 +238,10 @@ export class AIChatContent extends MozLitElement {
     super.disconnectedCallback();
     this.#overflowObserver?.disconnect();
     this.#overflowObserver = null;
+    if (this.#overflowRafId) {
+      cancelAnimationFrame(this.#overflowRafId);
+      this.#overflowRafId = null;
+    }
     this.#teardownScrollListener();
     this.#removeClientErrorListeners?.();
     this.#removeClientErrorListeners = null;
@@ -226,11 +249,42 @@ export class AIChatContent extends MozLitElement {
 
   updated(changedProperties) {
     super.updated(changedProperties);
-    // When the conversation is replaced (e.g. switching to a tab with an empty
-    // sidebar) no scroll event fires, so recompute the jump-to-bottom button
-    // here to avoid it lingering from the previous conversation.
-    if (changedProperties.has("conversationState")) {
-      this.#updateJumpButtonState();
+    this.#maybeFocusAgentMonitorCard();
+  }
+
+  /**
+   * Give keyboard users an immediate focus target when a new agent-monitor
+   * "create" card is seeded into the chat (e.g. from a /watch command)
+   */
+  #maybeFocusAgentMonitorCard() {
+    const card = this.conversationState.findLast(
+      msg =>
+        msg?.toolUIData?.uiType === UI_TYPES.AGENT_MONITOR &&
+        (msg.toolUIData.properties?.mode ?? "create") === "create" &&
+        !msg.isRestored
+    );
+    if (!card) {
+      return;
+    }
+    const cardId = card.toolUIData.toolCallId ?? card.messageId;
+    if (cardId == null || this.#focusedMonitorCardId === cardId) {
+      return;
+    }
+    this.#focusedMonitorCardId = cardId;
+    this.#focusMonitorNameInput(cardId);
+  }
+
+  async #focusMonitorNameInput(cardId) {
+    const item = this.shadowRoot?.querySelector(
+      `agent-monitor-item[data-tool-call-id="${CSS.escape(cardId)}"]`
+    );
+    if (!item) {
+      return;
+    }
+    await item.updateComplete;
+    // The card can be submitted or cancelled while it renders.
+    if (item.isConnected && item.getAttribute("mode") === "create") {
+      item.focusName();
     }
   }
 
@@ -332,7 +386,7 @@ export class AIChatContent extends MozLitElement {
   #initFooterActionListeners() {
     this.addEventListener("copy-message", event => {
       const { messageId } = event.detail ?? {};
-      const text = this.#getAssistantMessageBody(messageId);
+      const text = this.#getAssistantMessageCopyText(messageId);
       this.#dispatchAction("copy", { messageId, text });
     });
 
@@ -377,37 +431,79 @@ export class AIChatContent extends MozLitElement {
     this.addEventListener("thumbs-down", event => {
       this.#dispatchAction("thumbs-down", event.detail);
     });
+
+    this.addEventListener("shown", this.#onPanelShown);
+  }
+
+  // panel-list positions itself against the viewport and is unaware of the
+  // chrome chat header. If it opens into the header area, it can be covered and
+  // intercept header clicks, so shift it below the header.
+  #onPanelShown = event => {
+    const panel = event.composedPath()[0];
+    if (panel?.localName !== "panel-list") {
+      return;
+    }
+
+    const bounds = panel.getBoundingClientRect();
+    const overlap = this.#topSpacing() - bounds.top;
+    if (overlap <= 0) {
+      return;
+    }
+
+    panel.style.top = `${(parseFloat(panel.style.top) || 0) + overlap}px`;
+    const height =
+      panel.getAttribute("valign") === "top"
+        ? bounds.height - overlap
+        : window.innerHeight - (bounds.top + overlap);
+    panel.style.maxHeight = `${Math.max(0, height)}px`;
+  };
+
+  // How much of the viewport's top edge the floating chat header covers, read
+  // off the space the chat list already reserves for it.
+  #topSpacing() {
+    const innerWrapper = this.shadowRoot?.querySelector(".chat-inner-wrapper");
+    if (!innerWrapper) {
+      return 0;
+    }
+    return parseFloat(getComputedStyle(innerWrapper).paddingBlockStart) || 0;
   }
 
   #initOverflowObserver() {
-    this.#overflowObserver = new ResizeObserver(() => {
-      const wrapper = this.shadowRoot.querySelector(".chat-content-wrapper");
-      const innerWrapper = this.shadowRoot.querySelector(".chat-inner-wrapper");
-
-      if (!wrapper || !innerWrapper) {
-        return;
-      }
-
-      const hasContent = innerWrapper.children.length;
-      // Use a 10px threshold to avoid false positives from layout differences
-      const thresholdPadding = 10;
-
-      wrapper.toggleAttribute(
-        "overflowing",
-        hasContent &&
-          wrapper.scrollHeight > wrapper.clientHeight + thresholdPadding
-      );
-
-      // Recompute the jump-to-bottom button after content resizes (e.g.
-      // switching to an empty/short conversation) since no scroll event
-      // fires in that case and the button would otherwise stay visible.
-      this.#updateJumpButtonState();
-    });
+    this.#overflowObserver = new ResizeObserver(() =>
+      this.#updateOverflowState()
+    );
     this.updateComplete.then(() => {
       this.#overflowObserver.observe(
         this.shadowRoot.querySelector(".chat-inner-wrapper")
       );
     });
+  }
+
+  /**
+   * Toggle the scroll container's `overflowing` attribute (which drives the
+   * scroll fades) to match whether it actually scrolls, and recompute the
+   * jump-to-bottom button, which no scroll event covers when the change came
+   * from content rather than from scrolling.
+   */
+  #updateOverflowState() {
+    const wrapper = this.#wrapper;
+    const innerWrapper = this.shadowRoot?.querySelector(".chat-inner-wrapper");
+
+    if (!wrapper || !innerWrapper) {
+      return;
+    }
+
+    const hasContent = innerWrapper.children.length;
+    // Use a 10px threshold to avoid false positives from layout differences
+    const thresholdPadding = 10;
+
+    wrapper.toggleAttribute(
+      "overflowing",
+      hasContent &&
+        wrapper.scrollHeight > wrapper.clientHeight + thresholdPadding
+    );
+
+    this.#updateJumpButtonState();
   }
 
   get #wrapper() {
@@ -485,11 +581,35 @@ export class AIChatContent extends MozLitElement {
       return "";
     }
 
-    const msg = this.conversationState.find(m => {
-      return m?.role === "assistant" && m?.messageId === messageId;
-    });
+    const item = this.#buildTurnRenderItems().find(
+      ({ type, msg }) =>
+        type === "message" &&
+        msg.role === "assistant" &&
+        msg.messageId === messageId
+    );
 
-    return msg?.body ?? "";
+    return item?.msg.body ?? "";
+  }
+
+  /**
+   * The text the copy button copies for an assistant message. A localized
+   * message copies the text the user sees, since its body holds text meant
+   * only for the model.
+   *
+   * @param {string} messageId - Id of the assistant message
+   * @returns {string}
+   */
+  #getAssistantMessageCopyText(messageId) {
+    const msg = this.conversationState.find(
+      m => m?.role === "assistant" && m?.messageId === messageId
+    );
+    if (!msg?.messageL10n) {
+      return this.#getAssistantMessageBody(messageId);
+    }
+    const messageEl = this.shadowRoot?.querySelector(
+      `ai-chat-message[data-message-id="${CSS.escape(messageId)}"]`
+    );
+    return messageEl?.localizedText ?? "";
   }
 
   #onFollowUpSelected(event) {
@@ -840,7 +960,7 @@ export class AIChatContent extends MozLitElement {
   }
 
   handleLoadingEvent(event) {
-    const { isSearching } = event.detail;
+    const { isSearching = this.isSearching } = event.detail;
     this.#clearAssistantResponseAnnouncement();
     this.isSearching = !!isSearching;
     this.requestUpdate();
@@ -858,7 +978,8 @@ export class AIChatContent extends MozLitElement {
    * @param {CustomEvent} event
    */
   handleToolMessageEvent(event) {
-    const { convId, ordinal, content, actionLog } = event.detail ?? {};
+    const { convId, ordinal, turnIndex, content, actionLog } =
+      event.detail ?? {};
 
     if (!content?.name || !actionLog?.uiType) {
       return;
@@ -874,11 +995,13 @@ export class AIChatContent extends MozLitElement {
       role: "tool",
       uiType: actionLog.uiType,
       convId,
+      turnIndex,
       ordinal,
       toolCallId: content.tool_call_id,
       toolName: content.name,
       pendingLabel: actionLog.pendingLabel,
       row: actionLog.row,
+      modelName: actionLog.modelName,
     };
 
     this.requestUpdate();
@@ -960,9 +1083,21 @@ export class AIChatContent extends MozLitElement {
       isRestored,
       historyResults = [],
       citations = [],
+      modelName,
     } = event.detail;
 
-    if (!this.#isAIResponseValid(content, toolUIData)) {
+    const hasRenderableResponse = this.#isAIResponseValid(content, toolUIData);
+    const isToolUICleared = toolUIData === null;
+
+    if (!hasRenderableResponse) {
+      if (isToolUICleared) {
+        this.conversationState = this.conversationState.filter(message => {
+          const isMatchingMessage = message.messageId === messageId;
+          const hasToolUI = !!message.toolUIData;
+          const shouldRemoveMessage = isMatchingMessage && hasToolUI;
+          return !shouldRemoveMessage;
+        });
+      }
       return;
     }
 
@@ -983,6 +1118,7 @@ export class AIChatContent extends MozLitElement {
     this.conversationState[ordinal] = {
       role: "assistant",
       convId,
+      ordinal,
       messageId,
       body: content.body,
       messageL10n: content.l10nId
@@ -996,6 +1132,7 @@ export class AIChatContent extends MozLitElement {
       historyResultsMap,
       citations,
       isRestored,
+      modelName,
     };
 
     if (citations.length) {
@@ -1051,7 +1188,11 @@ export class AIChatContent extends MozLitElement {
       return;
     }
 
-    this.conversationState = this.conversationState.slice(0, idx);
+    const turnStart =
+      this.conversationState.findLastIndex(
+        (m, i) => i < idx && m?.role === "user"
+      ) + 1;
+    this.conversationState = this.conversationState.slice(0, turnStart);
     this.requestUpdate();
   }
 
@@ -1076,8 +1217,9 @@ export class AIChatContent extends MozLitElement {
   }
 
   /**
-   * Returns the chips to display for a message, suppressing the current-tab
-   * chip when the page context hasn't changed since the previous user message.
+   * Returns the chips to display for a message, hiding the tabs expanded from
+   * a tab group and suppressing the current-tab chip when the page context
+   * hasn't changed since the previous user message.
    *
    * @param {object} msg - A conversationState entry.
    * @param {string|null} lastContextPageUrl - The page URL of the preceding
@@ -1090,15 +1232,14 @@ export class AIChatContent extends MozLitElement {
     if (!msg || msg.role !== "user" || !msg.contextMentions?.length) {
       return [];
     }
+    const chips = msg.contextMentions.filter(chip => !isTabGroupMember(chip));
     const currentPageUrl = msg.pageUrl;
     const shouldHideDuplicatePageChip =
       currentPageUrl && currentPageUrl === lastContextPageUrl;
     if (shouldHideDuplicatePageChip) {
-      return msg.contextMentions.filter(
-        chip => URL.parse(chip.url)?.href !== currentPageUrl
-      );
+      return chips.filter(chip => URL.parse(chip.url)?.href !== currentPageUrl);
     }
-    return msg.contextMentions;
+    return chips;
   }
 
   openAccountSignInAfterError() {
@@ -1166,8 +1307,10 @@ export class AIChatContent extends MozLitElement {
 
   #getGroupTabsData(confirmedData) {
     const selectedTabs = confirmedData.selectedTabs || [];
-    const tabCount = selectedTabs.length;
     const group = confirmedData.group || {};
+    // The group can also hold the chat tab, which the user never picked, so
+    // report the size of the group rather than the size of their selection.
+    const tabCount = group.tabCount ?? selectedTabs.length;
 
     const rows = this.#buildTabsRow(
       "smart-window-grouped-tabs-row-label",
@@ -1288,27 +1431,32 @@ export class AIChatContent extends MozLitElement {
   }
 
   /**
-   * Render a turn's tool calls as a single grouped action log container
+   * Render a turn’s steps as a single grouped action log container
    *
-   * @param {Array<object>} toolMsgs - one entry per tool call this turn
-   * @param {boolean} isComplete - whether the turn has finished
-   * @param {number} groupIndex - this group's index in the render items
+   * @param {object} item - An action-log render item
+   * @param {string} item.key
+   * @param {Array<object>} item.msgs - The turn’s tool messages
+   * @param {?string} item.modelName - The model shown as the first step
+   * @param {boolean} item.isComplete
    */
-  #renderActionLogGroup(toolMsgs, isComplete, groupIndex) {
-    const finalMessage = {
-      l10nId: "action-log-completed-steps",
-      l10nArgs: { count: toolMsgs.length },
-    };
-    const summary = isComplete
-      ? finalMessage
-      : toolMsgs[toolMsgs.length - 1]?.pendingLabel;
-    const key = `action-log:${toolMsgs[0]?.id ?? toolMsgs[0]?.messageId ?? groupIndex}`;
+  #renderActionLogGroup({ key, msgs: toolMsgs, modelName, isComplete }) {
+    let summary;
+    if (isComplete) {
+      summary = {
+        l10nId: "action-log-completed-steps",
+        l10nArgs: { count: toolMsgs.length + (modelName ? 1 : 0) },
+      };
+    } else {
+      summary = toolMsgs.at(-1).pendingLabel;
+    }
     return html`
       <ai-action-result
+        .conversationId=${toolMsgs[0]?.convId}
+        .turnIndex=${toolMsgs[0]?.turnIndex}
         .labelL10nId=${summary?.l10nId}
         .labelL10nArgs=${summary?.l10nArgs}
         .labelLink=${summary?.link ?? null}
-        .rows=${this.#buildGroupedActionLogRows(toolMsgs)}
+        .rows=${this.#buildGroupedActionLogRows(toolMsgs, modelName)}
         .isLoading=${!isComplete}
         .isExpanded=${this.#actionResultExpandState.get(key) ?? false}
         @action-result-toggle=${e =>
@@ -1344,6 +1492,21 @@ export class AIChatContent extends MozLitElement {
     return renderFn ? renderFn(msg) : nothing;
   }
 
+  #renderAITab(msg) {
+    return html`<aitab-tool-ui
+      .state=${msg.toolUIData.properties?.state ?? STATE_CHOOSE}
+      .title=${msg.toolUIData.properties?.title ?? ""}
+      .viewerURL=${msg.toolUIData.properties?.viewerURL ?? ""}
+      @aitab-open-request=${event =>
+        this.#dispatchToolUIUpdate({
+          messageId: msg.messageId,
+          toolCallId: msg.toolUIData.toolCallId,
+          updateType: UI_UPDATE_TYPES.OPEN_AITAB,
+          updateData: { openTarget: event.detail.openTarget },
+        })}
+    ></aitab-tool-ui>`;
+  }
+
   #handleConfirmationSubmit = (event, messageId, toolCallId) => {
     this.#dispatchToolUIUpdate({
       messageId,
@@ -1358,6 +1521,15 @@ export class AIChatContent extends MozLitElement {
       messageId,
       toolCallId,
       updateType: UI_UPDATE_TYPES.CANCEL_TAB_SELECTION,
+      updateData: event.detail,
+    });
+  };
+
+  #handleConfirmationToggleAll = (event, messageId, toolCallId) => {
+    this.#dispatchToolUIUpdate({
+      messageId,
+      toolCallId,
+      updateType: UI_UPDATE_TYPES.TOGGLE_ALL_TAB_SELECTION,
       updateData: event.detail,
     });
   };
@@ -1395,13 +1567,33 @@ export class AIChatContent extends MozLitElement {
     });
   };
 
+  /**
+   * Whether the conversation has chat a monitor suggestion can draw on.
+   * Matches what formatChatHistoryForSuggestion keeps.
+   *
+   * @returns {boolean}
+   */
+  #hasChatForMonitorSuggestion() {
+    return this.conversationState.some(
+      msg =>
+        (msg?.role === "user" || msg?.role === "assistant") &&
+        typeof msg.body === "string" &&
+        !!msg.body.trim() &&
+        !msg.messageL10n &&
+        msg.toolUIData?.uiType !== UI_TYPES.AGENT_MONITOR &&
+        !(msg.role === "user" && isBareAgentCommand(msg.body))
+    );
+  }
+
   #renderAgentMonitorComponent(msg) {
     const { messageId, toolUIData, toolUIDraft } = msg;
     const toolCallId = toolUIData.toolCallId;
     return html`<agent-monitor-item
+      data-tool-call-id=${toolCallId ?? messageId}
       mode=${toolUIData.properties?.mode ?? "create"}
       .agent=${toolUIData.properties?.agent}
       .draft=${toolUIDraft}
+      .hasChatContext=${this.#hasChatForMonitorSuggestion()}
       @agent-monitor-item:draft-change=${event =>
         this.#handleMonitorAction(
           event,
@@ -1471,6 +1663,12 @@ export class AIChatContent extends MozLitElement {
             msg.messageId,
             toolUIData.toolCallId
           )}
+        @ai-website-confirmation:toggle-all=${event =>
+          this.#handleConfirmationToggleAll(
+            event,
+            msg.messageId,
+            toolUIData.toolCallId
+          )}
       ></ai-website-confirmation>
     `;
   }
@@ -1494,6 +1692,12 @@ export class AIChatContent extends MozLitElement {
           )}
         @ai-website-confirmation:close=${event =>
           this.#handleConfirmationClose(
+            event,
+            msg.messageId,
+            toolUIData.toolCallId
+          )}
+        @ai-website-confirmation:toggle-all=${event =>
+          this.#handleConfirmationToggleAll(
             event,
             msg.messageId,
             toolUIData.toolCallId
@@ -1635,9 +1839,11 @@ export class AIChatContent extends MozLitElement {
       return nothing;
     }
 
-    // Check if this is a retry component that should be rendered at the top
-    const isRetryComponent =
-      msg.toolUIData?.uiType === UI_TYPES.RETRY_COMPONENT;
+    const isAssistant = msg.role === "assistant";
+    const parts = msg.parts ?? [msg];
+    // Retry components render at the top, other tool UI below the message
+    const isRetryComponent = part =>
+      part.toolUIData?.uiType === UI_TYPES.RETRY_COMPONENT;
 
     return html`<div class=${`chat-bubble chat-bubble-${msg.role}`}>
       ${chips?.length
@@ -1648,8 +1854,8 @@ export class AIChatContent extends MozLitElement {
           ></website-chip-container>`
         : nothing}
       <div class="chat-bubble-inner">
-        ${msg.role === "assistant" && isRetryComponent
-          ? this.#renderToolUI(msg)
+        ${isAssistant
+          ? parts.filter(isRetryComponent).map(part => this.#renderToolUI(part))
           : nothing}
         <ai-chat-message
           .message=${msg.body}
@@ -1661,8 +1867,10 @@ export class AIChatContent extends MozLitElement {
           .seenUrls=${this.seenUrls}
           .historyResults=${msg.historyResultsMap}
         ></ai-chat-message>
-        ${msg.role === "assistant" && msg.toolUIData && !isRetryComponent
-          ? this.#renderToolUI(msg)
+        ${isAssistant
+          ? parts
+              .filter(part => part.toolUIData && !isRetryComponent(part))
+              .map(part => this.#renderToolUI(part))
           : nothing}
         ${msg.role === "assistant" && msg.isLastChunk && msg.citations?.length
           ? html`<chat-assistant-citations
@@ -1677,7 +1885,9 @@ export class AIChatContent extends MozLitElement {
                 .messageId=${msg.messageId}
                 .appliedMemories=${msg.appliedMemories}
                 .showCallout=${msg.showCallout}
-                .hideRetry=${!!msg.toolUIData?.isResumeActivity}
+                .hideRetry=${parts.some(
+                  part => part.toolUIData?.isResumeActivity
+                )}
               ></assistant-message-footer>
             `
           : nothing}
@@ -1723,10 +1933,10 @@ export class AIChatContent extends MozLitElement {
   /**
    * Build the render list one turn at a time.
    *
-   * The model creates an empty assistant placeholder before tools run so by
-   * ordinal the assistant has a lower index than the toolcall messages it produces.
-   * We buffer per turn so action log UI render above the assistant reply,
-   * flipping that ordinal order for display
+   * A turn's assistant text can be split around its tool calls (a preamble
+   * before, the reply after) and older conversations stored the reply before
+   * its tool calls. We buffer per turn so the action log renders above
+   * a single assistant bubble holding all of the text for the turn.
    *
    * @return {Array<{ type: string, msg: object, contextPageUrl?: string }>}
    */
@@ -1734,40 +1944,58 @@ export class AIChatContent extends MozLitElement {
     const items = [];
     let lastContextPageUrl;
     let pendingActionLogs = [];
-    let pendingAssistantMessage = null;
+    let pendingAssistantParts = [];
     let pendingAssistantContextUrl;
+    // Whether an assistant response has streamed since the turn’s last action
+    // log. Resets on every action log and turn.
+    let replyStarted = false;
+    // Key the action log on the item above it, so it keeps its element from
+    // pending to complete.
+    const pushActionLog = item => {
+      const above = items.length
+        ? this.#renderItemKey(items.at(-1), items.length - 1)
+        : "";
+      items.push({ type: "action-log", key: `action-log:${above}`, ...item });
+    };
 
     // Commit the current turn's buffered action logs and assistant reply into
     // items. Action log render above the assistant message
     //
     // isComplete marks whether the turn has finished
     const appendPendingAssistantTurn = isComplete => {
-      if (!pendingActionLogs.length && !pendingAssistantMessage) {
+      if (!pendingActionLogs.length && !pendingAssistantParts.length) {
         return;
       }
 
       // Emit one grouped action-log item per turn carrying all the tool
       // messages of that turn. The renderer collapses them into a single
-      // <ai-action-result> with one row per tool.
-      if (pendingActionLogs.length) {
-        items.push({
-          type: "action-log",
+      // <ai-action-result> with one row per tool. Auto model replies get one
+      // without tool calls too, complete since the reply is showing.
+      const modelName =
+        pendingActionLogs[0]?.modelName ??
+        pendingAssistantParts.find(
+          part => !this.#isStandaloneAssistantMessage(part)
+        )?.modelName;
+      if (pendingActionLogs.length || modelName) {
+        pushActionLog({
           msgs: pendingActionLogs,
-          isComplete,
+          modelName,
+          isComplete: isComplete || !pendingActionLogs.length,
         });
       }
 
-      if (pendingAssistantMessage) {
+      if (pendingAssistantParts.length) {
         items.push({
           type: "message",
-          msg: pendingAssistantMessage,
+          msg: this.#mergeAssistantParts(pendingAssistantParts),
           contextPageUrl: pendingAssistantContextUrl,
         });
       }
 
       pendingActionLogs = [];
-      pendingAssistantMessage = null;
+      pendingAssistantParts = [];
       pendingAssistantContextUrl = undefined;
+      replyStarted = false;
     };
 
     for (const msg of this.conversationState) {
@@ -1778,18 +2006,30 @@ export class AIChatContent extends MozLitElement {
       // Hold tool UI messages for the current turn
       if (msg.uiType === UI_TYPES.ACTION_LOG) {
         pendingActionLogs.push(msg);
+        replyStarted = false;
         continue;
       }
 
-      // Hold the assistant reply
-      // If a previous assistant is still pending, commit it first, so it isn't dropped
+      // Hold the turn's assistant text. Localized and monitor messages can
+      // follow a reply without a user message in between, so they keep their
+      // own dedicated bubble.
       if (msg.role === "assistant") {
-        if (pendingAssistantMessage) {
+        const previousMessage = pendingAssistantParts.at(-1);
+        const startsNewBubble =
+          previousMessage &&
+          (this.#isStandaloneAssistantMessage(msg) ||
+            this.#isStandaloneAssistantMessage(previousMessage));
+        if (startsNewBubble) {
           appendPendingAssistantTurn(true);
         }
 
-        pendingAssistantMessage = msg;
-        pendingAssistantContextUrl = lastContextPageUrl;
+        if (!pendingAssistantParts.length) {
+          pendingAssistantContextUrl = lastContextPageUrl;
+        }
+        pendingAssistantParts.push(msg);
+        if (msg.body && pendingActionLogs.length) {
+          replyStarted = true;
+        }
         continue;
       }
 
@@ -1811,35 +2051,87 @@ export class AIChatContent extends MozLitElement {
     }
 
     // Commit anything still pending at end of loop. The action log is finished
-    // once the turn's reply starts streaming (its tools are done by then) or the
-    // whole turn completes, so it doesn't keep shimmering through response
-    // generation.
-    const replyStarted = !!pendingAssistantMessage?.body;
+    // once text streams after the turn's last tool (its tools are done by then)
+    // or the whole turn completes, so it doesn't keep shimmering through
+    // response generation.
     appendPendingAssistantTurn(!this.assistantIsLoading || replyStarted);
 
     return items;
+  }
+
+  #isStandaloneAssistantMessage(msg) {
+    return (
+      !!msg.messageL10n || msg.toolUIData?.uiType === UI_TYPES.AGENT_MONITOR
+    );
+  }
+
+  /**
+   * Combine a turn's assistant messages into the rendered bubble.
+   * The footer, completion state and assets belong to the last message, while
+   * tool UI is rendered for each message from `parts`.
+   *
+   * @param {Array<object>} parts - The turn's assistant `conversationState` entries.
+   * @returns {object}
+   */
+  #mergeAssistantParts(parts) {
+    if (parts.length === 1) {
+      return parts[0];
+    }
+    return {
+      ...parts.at(-1),
+      body: parts
+        .map(part => part.body)
+        .filter(Boolean)
+        .join("\n\n"),
+      parts,
+    };
   }
 
   /**
    * Collect the per-tool rows for the grouped action log card
    *
    * @param {Array<object>} toolMsgs
+   * @param {?string} modelName
    * @returns {Array<{ labelL10nId?: string, labelL10nArgs?: object, label?: string, items: Array }>}
    */
-  #buildGroupedActionLogRows(toolMsgs) {
-    return toolMsgs.map(msg => msg.row).filter(Boolean);
+  #buildGroupedActionLogRows(toolMsgs, modelName) {
+    const rows = toolMsgs.map(msg => msg.row).filter(Boolean);
+    if (!modelName) {
+      return rows;
+    }
+    return [
+      {
+        labelL10nId: "action-log-picked-model",
+        labelL10nArgs: { model: modelName },
+      },
+      ...rows,
+    ];
   }
 
   #renderMessages(items) {
-    return items.map((item, i) => {
-      const { type, msgs, msg, isComplete, contextPageUrl } = item;
-      if (type === "action-log") {
-        return this.#renderActionLogGroup(msgs, isComplete, i);
-      }
+    return repeat(
+      items,
+      (item, i) => this.#renderItemKey(item, i),
+      item => {
+        const { type, msg, contextPageUrl } = item;
+        if (type === "action-log") {
+          return this.#renderActionLogGroup(item);
+        }
 
-      const chips = this.#getVisibleChips(msg, contextPageUrl);
-      return this.#renderMessage(msg, chips);
-    });
+        const chips = this.#getVisibleChips(msg, contextPageUrl);
+        return this.#renderMessage(msg, chips);
+      }
+    );
+  }
+
+  #renderItemKey(item, i) {
+    if (item.type === "action-log") {
+      return item.key;
+    }
+    const { msg } = item;
+    // Key on the first part so the bubble survives the rest of its turn.
+    const { ordinal } = msg.parts?.[0] ?? msg;
+    return `message:${msg.convId ?? ""}:${ordinal ?? i}`;
   }
 
   render() {
@@ -1868,8 +2160,7 @@ export class AIChatContent extends MozLitElement {
           ${this.#renderError()}
         </div>
       </div>
-      <div class="fullpage-top-blur"></div>
-      <div class="fullpage-top-scrim"></div>
+      <div class="fullpage-top-box-shadow"></div>
       <kit-mention variant="sidebar"></kit-mention>
       <div
         class="assistant-response-announcer"

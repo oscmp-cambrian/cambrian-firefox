@@ -13,6 +13,10 @@ const { FirstStartup } = ChromeUtils.importESModule(
   "resource://gre/modules/FirstStartup.sys.mjs"
 );
 
+const { IndexedDB } = ChromeUtils.importESModule(
+  "resource://gre/modules/IndexedDB.sys.mjs"
+);
+
 const { NimbusTelemetry } = ChromeUtils.importESModule(
   "resource://nimbus/lib/Telemetry.sys.mjs"
 );
@@ -890,7 +894,7 @@ add_task(async function test_migration_firefoxLabsEnrollments_idempotent() {
   const recipes = mockLabsRecipes("true");
 
   const { manager, cleanup } = await setupTest({
-    storePath: await NimbusTestUtils.createStoreWith(store => {
+    populateStore: store => {
       // Get the store into a partially migrated state (i.e., we have enrolled in at least one
       // experiment but the migration pref has not updated).
       NimbusTestUtils.addEnrollmentForRecipe(recipes[0], {
@@ -908,7 +912,7 @@ add_task(async function test_migration_firefoxLabsEnrollments_idempotent() {
           ],
         },
       });
-    }),
+    },
     experiments: recipes,
     migrationState: NimbusTestUtils.migrationState.UNMIGRATED,
     migrations: {
@@ -1069,132 +1073,101 @@ add_task(async function testMigrateEnrollmentsToSql() {
     [...experiments, ...secureExperiments].map(recipe => [recipe.slug, recipe])
   );
 
-  const storePath = await NimbusTestUtils.createStoreWith(store => {
-    store.set(
-      "inactive-1",
-      NimbusTestUtils.factories.enrollment(
-        NimbusTestUtils.factories.recipe.withFeatureConfig("inactive-1", {
-          featureId: "no-feature-firefox-desktop",
-        }),
-        {
-          extra: {
-            active: false,
-            unenrollReason: "reason-1",
-          },
-        }
-      )
-    );
-    store.set(
-      "inactive-2",
-      NimbusTestUtils.factories.enrollment(
-        NimbusTestUtils.factories.recipe.withFeatureConfig("inactive-2", {
-          branchSlug: "treatment-a",
-          featureId: "no-feature-firefox-desktop",
-        }),
-        {
-          extra: {
-            active: false,
-            unenrollReason: "reason-2",
-          },
-        }
-      )
-    );
-    store.set(
-      "expired-but-active",
-      NimbusTestUtils.factories.enrollment(
-        NimbusTestUtils.factories.recipe.withFeatureConfig(
-          "expired-but-active",
-          { featureId: "no-feature-firefox-desktop" }
-        ),
-        { extra: { source: NimbusTelemetry.EnrollmentSource.RS_LOADER } }
-      )
-    );
-    store.set(
-      "experiment-1",
-      NimbusTestUtils.factories.enrollment(recipesBySlug["experiment-1"])
-    );
-    store.set(
-      "rollout-1",
-      NimbusTestUtils.factories.enrollment(recipesBySlug["rollout-1"])
-    );
-    store.set(
-      "prefFlips-experiment",
-      NimbusTestUtils.factories.enrollment(
-        recipesBySlug["prefFlips-experiment"],
-        {
-          extra: {
-            prefFlips: {
-              originalValues: {
-                "foo.bar.baz": "original-value",
-              },
+  const legacyStorePath = await NimbusTestUtils.createLegacyStore([
+    NimbusTestUtils.factories.enrollment(
+      NimbusTestUtils.factories.recipe.withFeatureConfig("inactive-1", {
+        featureId: "no-feature-firefox-desktop",
+      }),
+      {
+        extra: {
+          active: false,
+          unenrollReason: "reason-1",
+        },
+      }
+    ),
+    NimbusTestUtils.factories.enrollment(
+      NimbusTestUtils.factories.recipe.withFeatureConfig("inactive-2", {
+        branchSlug: "treatment-a",
+        featureId: "no-feature-firefox-desktop",
+      }),
+      {
+        extra: {
+          active: false,
+          unenrollReason: "reason-2",
+        },
+      }
+    ),
+    NimbusTestUtils.factories.enrollment(
+      NimbusTestUtils.factories.recipe.withFeatureConfig("expired-but-active", {
+        featureId: "no-feature-firefox-desktop",
+      }),
+      { extra: { source: NimbusTelemetry.EnrollmentSource.RS_LOADER } }
+    ),
+    NimbusTestUtils.factories.enrollment(recipesBySlug["experiment-1"]),
+    NimbusTestUtils.factories.enrollment(recipesBySlug["rollout-1"]),
+    NimbusTestUtils.factories.enrollment(
+      recipesBySlug["prefFlips-experiment"],
+      {
+        extra: {
+          prefFlips: {
+            originalValues: {
+              "foo.bar.baz": "original-value",
             },
           },
-        }
-      )
-    );
-    store.set(
-      "setPref-experiment",
-      NimbusTestUtils.factories.enrollment(
-        recipesBySlug["setPref-experiment"],
+        },
+      }
+    ),
+    NimbusTestUtils.factories.enrollment(recipesBySlug["setPref-experiment"], {
+      extra: {
+        prefs: [
+          {
+            name: "nimbus.qa.pref-1",
+            branch: "default",
+            featureId: "nimbus-qa-1",
+            variable: "value",
+            originalValue: "original-value",
+          },
+        ],
+      },
+    }),
+    NimbusTestUtils.factories.enrollment(
+      NimbusTestUtils.factories.recipe.withFeatureConfig(
+        "devtools",
         {
-          extra: {
-            prefs: [
-              {
-                name: "nimbus.qa.pref-1",
-                branch: "default",
-                featureId: "nimbus-qa-1",
-                variable: "value",
-                originalValue: "original-value",
-              },
-            ],
-          },
+          branchSlug: "devtools",
+          featureId: "no-feature-firefox-desktop",
+        },
+        {
+          userFacingName: "devtools",
+          userFacingDescription: "devtools-description",
         }
-      )
-    );
-    store.set(
-      "devtools",
-      NimbusTestUtils.factories.enrollment(
-        NimbusTestUtils.factories.recipe.withFeatureConfig(
-          "devtools",
-          {
-            branchSlug: "devtools",
-            featureId: "no-feature-firefox-desktop",
-          },
-          {
-            userFacingName: "devtools",
-            userFacingDescription: "devtools-description",
-          }
-        ),
-        { extra: { source: "nimbus-devtools" } }
-      )
-    );
-    store.set(
-      "optin",
-      NimbusTestUtils.factories.enrollment(
-        NimbusTestUtils.factories.recipe.withFeatureConfig(
-          "optin",
-          {
-            branchSlug: "force-enroll",
-            featureId: "no-feature-firefox-desktop",
-          },
-          {
-            localizations: {
-              "en-US": {
-                foo: "foo",
-              },
+      ),
+      { extra: { source: "nimbus-devtools" } }
+    ),
+    NimbusTestUtils.factories.enrollment(
+      NimbusTestUtils.factories.recipe.withFeatureConfig(
+        "optin",
+        {
+          branchSlug: "force-enroll",
+          featureId: "no-feature-firefox-desktop",
+        },
+        {
+          localizations: {
+            "en-US": {
+              foo: "foo",
             },
-            userFacingName: "optin",
-            userFacingDescription: "optin-description",
-          }
-        ),
-        {
-          extra: {
-            source: NimbusTelemetry.EnrollmentSource.FORCE_ENROLLMENT,
           },
+          userFacingName: "optin",
+          userFacingDescription: "optin-description",
         }
-      )
-    );
-  });
+      ),
+      {
+        extra: {
+          source: NimbusTelemetry.EnrollmentSource.FORCE_ENROLLMENT,
+        },
+      }
+    ),
+  ]);
 
   let importMigrationError = null;
 
@@ -1543,7 +1516,7 @@ add_task(async function testMigrateEnrollmentsToSql() {
   }
 
   const { cleanup } = await setupTest({
-    storePath,
+    legacyStorePath,
     experiments,
     secureExperiments,
     migrationState: NimbusTestUtils.migrationState.UNMIGRATED,
@@ -1559,22 +1532,6 @@ add_task(async function testMigrateEnrollmentsToSql() {
   if (importMigrationError) {
     throw importMigrationError;
   }
-
-  Assert.deepEqual(
-    Glean.nimbusEvents.startupDatabaseConsistency
-      .testGetValue("events")
-      .map(ev => ev.extra),
-    [
-      {
-        total_db_count: "9",
-        total_store_count: "9",
-        db_active_count: "7",
-        store_active_count: "7",
-        trigger: "migration",
-        primary: "database",
-      },
-    ]
-  );
 
   await NimbusTestUtils.cleanupManager([
     "experiment-1",
@@ -1631,7 +1588,7 @@ add_task(async function testGraduateFirefoxLabsAutoPip() {
   const { cleanup, manager } = await NimbusTestUtils.setupTest({
     clearTelemetry: true,
     init: false,
-    storePath: await NimbusTestUtils.createStoreWith(store => {
+    populateStore: store => {
       NimbusTestUtils.addEnrollmentForRecipe(recipe, {
         store,
         extra: {
@@ -1646,7 +1603,7 @@ add_task(async function testGraduateFirefoxLabsAutoPip() {
           ],
         },
       });
-    }),
+    },
     migrationState: NimbusTestUtils.migrationState.IMPORTED_ENROLLMENTS_TO_SQL,
   });
 
@@ -1689,6 +1646,11 @@ add_task(async function testGraduateFirefoxLabsAutoPip() {
       is_first_startup: "false",
     },
     {
+      migration_id: "remove-normandy-databases",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
       migration_id: "graduate-firefox-labs-auto-pip",
       success: "true",
       is_first_startup: "false",
@@ -1700,6 +1662,16 @@ add_task(async function testGraduateFirefoxLabsAutoPip() {
     },
     {
       migration_id: "bug-2054546-mitigation",
+      is_first_startup: "false",
+      success: "true",
+    },
+    {
+      migration_id: "graduate-firefox-labs-jpeg-xl-all-channels",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
+      migration_id: "remove-legacy-store",
       is_first_startup: "false",
       success: "true",
     },
@@ -1756,12 +1728,27 @@ add_task(async function testSeparateRolloutOptOut() {
           is_first_startup: "false",
         },
         {
+          migration_id: "remove-normandy-databases",
+          success: "true",
+          is_first_startup: "false",
+        },
+        {
           migration_id: "graduate-firefox-labs-jpeg-xl",
           success: "true",
           is_first_startup: "false",
         },
         {
           migration_id: "bug-2054546-mitigation",
+          is_first_startup: "false",
+          success: "true",
+        },
+        {
+          migration_id: "graduate-firefox-labs-jpeg-xl-all-channels",
+          success: "true",
+          is_first_startup: "false",
+        },
+        {
+          migration_id: "remove-legacy-store",
           is_first_startup: "false",
           success: "true",
         },
@@ -1829,7 +1816,7 @@ add_task(async function testGraduateFirefoxLabsJPEGXL() {
   const { cleanup, manager } = await NimbusTestUtils.setupTest({
     clearTelemetry: true,
     init: false,
-    storePath: await NimbusTestUtils.createStoreWith(store => {
+    populateStore: store => {
       NimbusTestUtils.addEnrollmentForRecipe(recipe, {
         store,
         extra: {
@@ -1844,7 +1831,7 @@ add_task(async function testGraduateFirefoxLabsJPEGXL() {
           ],
         },
       });
-    }),
+    },
     migrationState: NimbusTestUtils.migrationState.SEPARATE_ROLLOUT_OPT_OUT,
   });
 
@@ -1882,12 +1869,27 @@ add_task(async function testGraduateFirefoxLabsJPEGXL() {
 
   Assert.deepEqual(getMigrationEvents(), [
     {
+      migration_id: "remove-normandy-databases",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
       migration_id: "graduate-firefox-labs-jpeg-xl",
       success: "true",
       is_first_startup: "false",
     },
     {
       migration_id: "bug-2054546-mitigation",
+      is_first_startup: "false",
+      success: "true",
+    },
+    {
+      migration_id: "graduate-firefox-labs-jpeg-xl-all-channels",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
+      migration_id: "remove-legacy-store",
       is_first_startup: "false",
       success: "true",
     },
@@ -1906,8 +1908,121 @@ add_task(async function testGraduateFirefoxLabsJPEGXL() {
     ]
   );
 
-  Services.prefs.setBoolPref(ENABLED_PREF, false);
   await cleanup();
+
+  Services.prefs.clearUserPref(ENABLED_PREF);
+});
+
+add_task(async function testGraduateFirefoxLabsAllChannelsJPEGXL() {
+  const slugs = [
+    "firefox-labs-jpeg-xl-beta",
+    "firefox-labs-jpeg-xl-deved",
+    "firefox-labs-jpeg-xl-release",
+  ];
+
+  const ENABLED_PREF = getEnabledPrefForFeature("jpeg-xl");
+  Services.prefs.setBoolPref(ENABLED_PREF, true);
+
+  for (const slug of slugs) {
+    const recipe = NimbusTestUtils.factories.recipe.withFeatureConfig(
+      slug,
+      {
+        featureId: "jpeg-xl",
+        value: { enabled: true },
+      },
+      {
+        isFirefoxLabsOptIn: true,
+        isRollout: true,
+      }
+    );
+    const { cleanup, manager } = await NimbusTestUtils.setupTest({
+      clearTelemetry: true,
+      init: false,
+      populateStore: store => {
+        NimbusTestUtils.addEnrollmentForRecipe(recipe, {
+          store,
+          extra: {
+            prefs: [
+              {
+                name: ENABLED_PREF,
+                featureId: "jpeg-xl",
+                variable: "enabled",
+                branch: "user",
+                originalValue: false,
+              },
+            ],
+          },
+        });
+      },
+      migrationState: NimbusTestUtils.migrationState.PREFFLIPS_RESTORED,
+    });
+
+    await GleanPings.nimbusTargetingContext.testSubmission(
+      () => {
+        Assert.deepEqual(
+          Glean.nimbusEvents.enrollmentStatus
+            .testGetValue("nimbus-targeting-context")
+            .map(event => event.extra),
+          [
+            {
+              slug,
+              branch: "control",
+              status: "WasEnrolled",
+              reason: "Migration",
+              migration: "graduate-firefox-labs-jpeg-xl-all-channels",
+            },
+          ]
+        );
+      },
+      () => ExperimentAPI.init()
+    );
+    const enrollment = manager.store.get(slug);
+
+    Assert.ok(!enrollment.active, "Enrollment is not active");
+    Assert.deepEqual(enrollment.featureIds, ["jpeg-xl"]);
+    Assert.equal(enrollment.unenrollReason, "migration");
+
+    Assert.equal(
+      Services.prefs.getBoolPref(ENABLED_PREF),
+      true,
+      "Pref is still set"
+    );
+
+    Assert.deepEqual(getMigrationEvents(), [
+      {
+        migration_id: "remove-normandy-databases",
+        success: "true",
+        is_first_startup: "false",
+      },
+      {
+        migration_id: "graduate-firefox-labs-jpeg-xl-all-channels",
+        success: "true",
+        is_first_startup: "false",
+      },
+      {
+        migration_id: "remove-legacy-store",
+        success: "true",
+        is_first_startup: "false",
+      },
+    ]);
+    Assert.deepEqual(
+      Glean.nimbusEvents.unenrollment
+        .testGetValue("events")
+        .map(event => event.extra),
+      [
+        {
+          experiment: slug,
+          branch: "control",
+          reason: "migration",
+          migration: "graduate-firefox-labs-jpeg-xl-all-channels",
+        },
+      ]
+    );
+
+    await cleanup();
+  }
+
+  Services.prefs.clearUserPref(ENABLED_PREF);
 });
 
 add_task(async function testFirstStartup() {
@@ -1950,4 +2065,323 @@ add_task(async function testFirstStartup() {
   await cleanup();
 
   FirstStartup.resetForTesting();
+});
+
+const NORMANDY_DATABASES = [
+  "shield",
+  "normandy-addon-rollout",
+  "normandy-preference-rollout",
+];
+const NORMANDY_STARTUP_PREF =
+  "app.normandy.startupRolloutPrefs.test.rollout-pref";
+const NORMANDY_EXPERIMENT_STARTUP_PREF =
+  "app.normandy.startupExperimentPrefs.test.experiment-pref";
+const NORMANDY_FILES = [
+  "shield-preference-experiments.json",
+  "shield-recipe-client.json",
+];
+
+async function normandyDatabaseNames() {
+  const names = (await indexedDB.databases()).map(db => db.name);
+  return NORMANDY_DATABASES.filter(name => names.includes(name));
+}
+
+add_task(async function testRemoveNormandyDatabases() {
+  for (const name of NORMANDY_DATABASES) {
+    const db = await IndexedDB.open(name, 1, database =>
+      database.createObjectStore("test-store", { keyPath: "slug" })
+    );
+    await db
+      .objectStore("test-store", "readwrite")
+      .add({ slug: "test-rollout" });
+    db.close();
+  }
+
+  for (const name of NORMANDY_FILES) {
+    await IOUtils.writeJSON(PathUtils.join(PathUtils.profileDir, name), {});
+  }
+
+  Services.prefs.setBoolPref(NORMANDY_STARTUP_PREF, true);
+  Services.prefs.setBoolPref(NORMANDY_EXPERIMENT_STARTUP_PREF, true);
+
+  Assert.deepEqual(
+    await normandyDatabaseNames(),
+    NORMANDY_DATABASES,
+    "The Normandy databases exist before the migration runs"
+  );
+
+  const { cleanup } = await NimbusTestUtils.setupTest({
+    clearTelemetry: true,
+    migrationState:
+      NimbusTestUtils.migrationState
+        .GRADUATED_FIREFOX_LABS_JPEG_XL_ALL_CHANNELS,
+  });
+
+  Assert.deepEqual(getMigrationEvents(), [
+    {
+      migration_id: "remove-normandy-databases",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
+      is_first_startup: "false",
+      migration_id: "remove-legacy-store",
+      success: "true",
+    },
+  ]);
+
+  Assert.deepEqual(
+    await normandyDatabaseNames(),
+    [],
+    "The migration deleted the Normandy databases"
+  );
+  Assert.ok(
+    !Services.prefs.prefHasUserValue(NORMANDY_STARTUP_PREF),
+    "The migration cleared the preference rollout startup prefs"
+  );
+  Assert.ok(
+    !Services.prefs.prefHasUserValue(NORMANDY_EXPERIMENT_STARTUP_PREF),
+    "The migration cleared the preference experiment startup prefs"
+  );
+  for (const name of NORMANDY_FILES) {
+    Assert.ok(
+      !(await IOUtils.exists(PathUtils.join(PathUtils.profileDir, name))),
+      `The migration deleted ${name}`
+    );
+  }
+
+  await cleanup();
+});
+
+add_task(async function testRemoveNormandyDatabasesNoDatabases() {
+  Assert.deepEqual(
+    await normandyDatabaseNames(),
+    [],
+    "The Normandy databases do not exist"
+  );
+
+  const { cleanup } = await NimbusTestUtils.setupTest({
+    clearTelemetry: true,
+    migrationState:
+      NimbusTestUtils.migrationState
+        .GRADUATED_FIREFOX_LABS_JPEG_XL_ALL_CHANNELS,
+  });
+
+  Assert.deepEqual(getMigrationEvents(), [
+    {
+      migration_id: "remove-normandy-databases",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
+      is_first_startup: "false",
+      migration_id: "remove-legacy-store",
+      success: "true",
+    },
+  ]);
+
+  await cleanup();
+});
+
+add_task(async function testRemoveNormandyDatabasesBlocked() {
+  for (const name of NORMANDY_DATABASES) {
+    const db = await IndexedDB.open(name, 1, database =>
+      database.createObjectStore("test-store")
+    );
+    db.close();
+  }
+
+  const shield = await IndexedDB.open("shield", 1);
+
+  const { cleanup } = await NimbusTestUtils.setupTest({
+    clearTelemetry: true,
+    migrationState:
+      NimbusTestUtils.migrationState
+        .GRADUATED_FIREFOX_LABS_JPEG_XL_ALL_CHANNELS,
+  });
+
+  Assert.deepEqual(getMigrationEvents(), [
+    {
+      migration_id: "remove-normandy-databases",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
+      is_first_startup: "false",
+      migration_id: "remove-legacy-store",
+      success: "true",
+    },
+  ]);
+
+  Assert.deepEqual(
+    await normandyDatabaseNames(),
+    ["shield"],
+    "The migration deleted the Normandy databases that were not blocked"
+  );
+
+  shield.close();
+
+  await cleanup();
+});
+
+add_task(async function testRemoveLegacyStoreUnmigrated() {
+  const recipe = NimbusTestUtils.factories.recipe.withFeatureConfig("foo", {
+    featureId: "no-feature-firefox-desktop",
+  });
+  const legacyStorePath = await NimbusTestUtils.createLegacyStore([
+    NimbusTestUtils.factories.enrollment(recipe),
+    NimbusTestUtils.factories.enrollment(
+      NimbusTestUtils.factories.recipe.withFeatureConfig("bar", {
+        featureId: "no-feature-firefox-desktop",
+      })
+    ),
+  ]);
+
+  Assert.ok(await IOUtils.exists(legacyStorePath), "legacy store created");
+
+  const { manager, store, cleanup } = await setupTest({
+    legacyStorePath,
+    migrationState: NimbusTestUtils.migrationState.UNMIGRATED,
+    experiments: [recipe],
+  });
+
+  Assert.ok(
+    !(await IOUtils.exists(legacyStorePath)),
+    "legacy store is deleted by the migration"
+  );
+
+  Assert.ok(!!store.get("foo"), "Enrollment foo exists");
+  Assert.ok(store.get("foo").active, "Enrollment foo active");
+
+  Assert.ok(!!store.get("bar"), "Enrollment bar exists");
+  Assert.ok(!store.get("bar").active, "Enrollment bar inactive");
+  Assert.equal(
+    store.get("bar").unenrollReason,
+    "recipe-not-seen",
+    "Unenroll reason correct"
+  );
+
+  manager.unenroll("foo", "test");
+
+  Assert.deepEqual(getMigrationEvents(), [
+    {
+      success: "true",
+      migration_id: "multi-phase-migrations",
+      is_first_startup: "false",
+    },
+    {
+      migration_id: "separate-rollout-opt-out",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
+      migration_id: "remove-normandy-databases",
+      success: "true",
+      is_first_startup: "false",
+    },
+    { migration_id: "noop", is_first_startup: "false", success: "true" },
+    { migration_id: "noop", success: "true", is_first_startup: "false" },
+    {
+      is_first_startup: "false",
+      success: "true",
+      migration_id: "import-enrollments-to-sql",
+    },
+    {
+      is_first_startup: "false",
+      migration_id: "graduate-firefox-labs-auto-pip",
+      success: "true",
+    },
+    {
+      success: "true",
+      is_first_startup: "false",
+      migration_id: "graduate-firefox-labs-jpeg-xl",
+    },
+    {
+      migration_id: "bug-2054546-mitigation",
+      is_first_startup: "false",
+      success: "true",
+    },
+    {
+      success: "true",
+      is_first_startup: "false",
+      migration_id: "graduate-firefox-labs-jpeg-xl-all-channels",
+    },
+    {
+      is_first_startup: "false",
+      migration_id: "remove-legacy-store",
+      success: "true",
+    },
+    {
+      migration_id: "firefox-labs-enrollments",
+      is_first_startup: "false",
+      success: "true",
+    },
+  ]);
+
+  await cleanup();
+});
+
+add_task(async function testRemoveLegacyStoreFirstRun() {
+  const { cleanup } = await setupTest({
+    migrationState: NimbusTestUtils.migrationState.UNMIGRATED,
+  });
+
+  // Nothing to do except assert the migration ran successfully.
+
+  Assert.deepEqual(getMigrationEvents(), [
+    {
+      success: "true",
+      migration_id: "multi-phase-migrations",
+      is_first_startup: "false",
+    },
+    {
+      migration_id: "separate-rollout-opt-out",
+      success: "true",
+      is_first_startup: "false",
+    },
+    {
+      migration_id: "remove-normandy-databases",
+      success: "true",
+      is_first_startup: "false",
+    },
+    { migration_id: "noop", is_first_startup: "false", success: "true" },
+    { migration_id: "noop", success: "true", is_first_startup: "false" },
+    {
+      is_first_startup: "false",
+      success: "true",
+      migration_id: "import-enrollments-to-sql",
+    },
+    {
+      is_first_startup: "false",
+      migration_id: "graduate-firefox-labs-auto-pip",
+      success: "true",
+    },
+    {
+      success: "true",
+      is_first_startup: "false",
+      migration_id: "graduate-firefox-labs-jpeg-xl",
+    },
+    {
+      migration_id: "bug-2054546-mitigation",
+      is_first_startup: "false",
+      success: "true",
+    },
+    {
+      success: "true",
+      is_first_startup: "false",
+      migration_id: "graduate-firefox-labs-jpeg-xl-all-channels",
+    },
+    {
+      is_first_startup: "false",
+      migration_id: "remove-legacy-store",
+      success: "true",
+    },
+    {
+      migration_id: "firefox-labs-enrollments",
+      is_first_startup: "false",
+      success: "true",
+    },
+  ]);
+
+  await cleanup();
 });

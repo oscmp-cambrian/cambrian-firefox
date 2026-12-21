@@ -598,16 +598,11 @@ add_task(async function checkTelemetryClickEvents() {
 
 // This tests that telemetry is sent when saveEvents is called.
 add_task(async function test_save_telemetry() {
-  // Clear all scalar telemetry.
-  Services.telemetry.clearScalars();
+  Services.fog.testResetFOG();
 
   await TrackingDBService.saveEvents(JSON.stringify(LOG));
 
-  const scalars = Services.telemetry.getSnapshotForScalars(
-    "main",
-    false
-  ).parent;
-  is(scalars["contentblocking.trackers_blocked_count"], 6);
+  is(Glean.contentblocking.trackersBlockedCount.testGetValue(), 6);
 
   // Use the TrackingDBService API to delete the data.
   await TrackingDBService.clearAll();
@@ -654,6 +649,20 @@ add_task(async function checkTelemetryLoadEventForEntrypoint() {
     loadEvents.at(-1).extra.value,
     "page",
     "recorded telemetry for showing the report contains correct entrypoint"
+  );
+
+  await BrowserTestUtils.removeTab(tab);
+
+  tab = await BrowserTestUtils.openNewForegroundTab({
+    url: "about:protections",
+    gBrowser,
+  });
+
+  loadEvents = await waitForProtectionsEvents("showProtectionReport", 3);
+  is(
+    loadEvents.at(-1).extra.value,
+    "direct",
+    "a later load without an entrypoint is recorded as 'direct'"
   );
 
   // Clean up.

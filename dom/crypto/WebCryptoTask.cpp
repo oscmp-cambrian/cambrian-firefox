@@ -18,6 +18,7 @@
 #include "mozilla/dom/WorkerRef.h"
 #include "nsNSSComponent.h"
 #include "nsProxyRelease.h"
+#include "nsTHashSet.h"
 #include "pk11pub.h"
 #include "secerr.h"
 
@@ -134,21 +135,17 @@ inline size_t MapHashAlgorithmNameToBlockSize(const nsString& aName) {
 }
 
 inline nsresult GetKeyLengthForAlgorithmIfSpecified(
-    JSContext* aCx, const ObjectOrString& aAlgorithm, Maybe<size_t>& aLength) {
-  // Extract algorithm name
-  nsString algName;
-  if (NS_FAILED(GetAlgorithmName(aCx, aAlgorithm, algName))) {
-    return NS_ERROR_DOM_SYNTAX_ERR;
-  }
-
+    JSContext* aCx, const nsString& aAlgName, const ObjectOrString& aAlgorithm,
+    Maybe<size_t>& aLength) {
   // Read AES key length from given algorithm object.
-  if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW)) {
+  if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
+      aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
+      aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
+      aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW)) {
     RootedDictionary<AesDerivedKeyParams> params(aCx);
-    if (NS_FAILED(Coerce(aCx, params, aAlgorithm))) {
-      return NS_ERROR_DOM_SYNTAX_ERR;
+    nsresult rv = Coerce(aCx, params, aAlgorithm);
+    if (NS_FAILED(rv)) {
+      return rv;
     }
 
     if (params.mLength != 128 && params.mLength != 192 &&
@@ -162,10 +159,11 @@ inline nsresult GetKeyLengthForAlgorithmIfSpecified(
 
   // Read HMAC key length from given algorithm object or
   // determine key length as the block size of the given hash.
-  if (algName.EqualsLiteral(WEBCRYPTO_ALG_HMAC)) {
+  if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_HMAC)) {
     RootedDictionary<HmacDerivedKeyParams> params(aCx);
-    if (NS_FAILED(Coerce(aCx, params, aAlgorithm))) {
-      return NS_ERROR_DOM_SYNTAX_ERR;
+    nsresult rv = Coerce(aCx, params, aAlgorithm);
+    if (NS_FAILED(rv)) {
+      return rv;
     }
 
     // Return the passed length, if any.
@@ -193,10 +191,12 @@ inline nsresult GetKeyLengthForAlgorithmIfSpecified(
 }
 
 inline nsresult GetKeyLengthForAlgorithm(JSContext* aCx,
+                                         const nsString& aAlgName,
                                          const ObjectOrString& aAlgorithm,
                                          size_t& aLength) {
   Maybe<size_t> length;
-  nsresult rv = GetKeyLengthForAlgorithmIfSpecified(aCx, aAlgorithm, length);
+  nsresult rv =
+      GetKeyLengthForAlgorithmIfSpecified(aCx, aAlgName, aAlgorithm, length);
   if (NS_FAILED(rv)) {
     return rv;
   }
@@ -418,33 +418,28 @@ class DeferredData {
 
 class AesTask : public ReturnArrayBufferViewTask, public DeferredData {
  public:
-  AesTask(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
-          bool aEncrypt)
+  AesTask(JSContext* aCx, const nsString& aAlgName,
+          const ObjectOrString& aAlgorithm, CryptoKey& aKey, bool aEncrypt)
       : mMechanism(CKM_INVALID_MECHANISM),
         mTagLength(0),
         mCounterLength(0),
         mEncrypt(aEncrypt) {
-    Init(aCx, aAlgorithm, aKey, aEncrypt);
+    Init(aCx, aAlgName, aAlgorithm, aKey, aEncrypt);
   }
 
-  AesTask(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
+  AesTask(JSContext* aCx, const nsString& aAlgName,
+          const ObjectOrString& aAlgorithm, CryptoKey& aKey,
           const CryptoOperationData& aData, bool aEncrypt)
       : mMechanism(CKM_INVALID_MECHANISM),
         mTagLength(0),
         mCounterLength(0),
         mEncrypt(aEncrypt) {
-    Init(aCx, aAlgorithm, aKey, aEncrypt);
+    Init(aCx, aAlgName, aAlgorithm, aKey, aEncrypt);
     SetData(aData);
   }
 
-  void Init(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
-            bool aEncrypt) {
-    nsString algName;
-    mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, algName);
-    if (NS_FAILED(mEarlyRv)) {
-      return;
-    }
-
+  void Init(JSContext* aCx, const nsString& aAlgName,
+            const ObjectOrString& aAlgorithm, CryptoKey& aKey, bool aEncrypt) {
     if (!mSymKey.Assign(aKey.GetSymKey())) {
       mEarlyRv = NS_ERROR_OUT_OF_MEMORY;
       return;
@@ -458,7 +453,7 @@ class AesTask : public ReturnArrayBufferViewTask, public DeferredData {
     }
 
     // Cache parameters depending on the specific algorithm
-    if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC)) {
+    if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC)) {
       CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_AES_CBC);
 
       mMechanism = CKM_AES_CBC_PAD;
@@ -474,7 +469,7 @@ class AesTask : public ReturnArrayBufferViewTask, public DeferredData {
         mEarlyRv = NS_ERROR_DOM_OPERATION_ERR;
         return;
       }
-    } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR)) {
+    } else if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR)) {
       CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_AES_CTR);
 
       mMechanism = CKM_AES_CTR;
@@ -492,7 +487,7 @@ class AesTask : public ReturnArrayBufferViewTask, public DeferredData {
       }
 
       mCounterLength = params.mLength;
-    } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM)) {
+    } else if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM)) {
       CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_AES_GCM);
 
       mMechanism = CKM_AES_GCM;
@@ -624,28 +619,21 @@ class AesTask : public ReturnArrayBufferViewTask, public DeferredData {
 // but it is only exposed to wrapKey/unwrapKey, not encrypt/decrypt
 class AesKwTask : public ReturnArrayBufferViewTask, public DeferredData {
  public:
-  AesKwTask(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
+  AesKwTask(JSContext*, const nsString&, const ObjectOrString&, CryptoKey& aKey,
             bool aEncrypt)
       : mMechanism(CKM_NSS_AES_KEY_WRAP), mEncrypt(aEncrypt) {
-    Init(aCx, aAlgorithm, aKey, aEncrypt);
+    Init(aKey, aEncrypt);
   }
 
-  AesKwTask(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
+  AesKwTask(JSContext*, const nsString&, const ObjectOrString&, CryptoKey& aKey,
             const CryptoOperationData& aData, bool aEncrypt)
       : mMechanism(CKM_NSS_AES_KEY_WRAP), mEncrypt(aEncrypt) {
-    Init(aCx, aAlgorithm, aKey, aEncrypt);
+    Init(aKey, aEncrypt);
     SetData(aData);
   }
 
-  void Init(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
-            bool aEncrypt) {
+  void Init(CryptoKey& aKey, bool aEncrypt) {
     CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_AES_KW);
-
-    nsString algName;
-    mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, algName);
-    if (NS_FAILED(mEarlyRv)) {
-      return;
-    }
 
     if (!mSymKey.Assign(aKey.GetSymKey())) {
       mEarlyRv = NS_ERROR_OUT_OF_MEMORY;
@@ -746,16 +734,16 @@ class AesKwTask : public ReturnArrayBufferViewTask, public DeferredData {
 
 class RsaOaepTask : public ReturnArrayBufferViewTask, public DeferredData {
  public:
-  RsaOaepTask(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
-              bool aEncrypt)
+  RsaOaepTask(JSContext* aCx, const nsString&, const ObjectOrString& aAlgorithm,
+              CryptoKey& aKey, bool aEncrypt)
       : mPrivKey(aKey.GetPrivateKey()),
         mPubKey(aKey.GetPublicKey()),
         mEncrypt(aEncrypt) {
     Init(aCx, aAlgorithm, aKey, aEncrypt);
   }
 
-  RsaOaepTask(JSContext* aCx, const ObjectOrString& aAlgorithm, CryptoKey& aKey,
-              const CryptoOperationData& aData, bool aEncrypt)
+  RsaOaepTask(JSContext* aCx, const nsString&, const ObjectOrString& aAlgorithm,
+              CryptoKey& aKey, const CryptoOperationData& aData, bool aEncrypt)
       : mPrivKey(aKey.GetPrivateKey()),
         mPubKey(aKey.GetPublicKey()),
         mEncrypt(aEncrypt) {
@@ -966,8 +954,8 @@ class HmacTask : public WebCryptoTask {
 
 class AsymmetricSignVerifyTask : public WebCryptoTask {
  public:
-  AsymmetricSignVerifyTask(JSContext* aCx, const ObjectOrString& aAlgorithm,
-                           CryptoKey& aKey,
+  AsymmetricSignVerifyTask(JSContext* aCx, const nsString& aAlgName,
+                           const ObjectOrString& aAlgorithm, CryptoKey& aKey,
                            const CryptoOperationData& aSignature,
                            const CryptoOperationData& aData, bool aSign)
       : mOidTag(SEC_OID_UNKNOWN),
@@ -984,18 +972,13 @@ class AsymmetricSignVerifyTask : public WebCryptoTask {
       ATTEMPT_BUFFER_INIT(mSignature, aSignature);
     }
 
-    nsString algName;
     nsString hashAlgName;
-    mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, algName);
-    if (NS_FAILED(mEarlyRv)) {
-      return;
-    }
 
-    if (algName.EqualsLiteral(WEBCRYPTO_ALG_RSASSA_PKCS1)) {
+    if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSASSA_PKCS1)) {
       mAlgorithm = Algorithm::RSA_PKCS1;
       CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_RSASSA_PKCS1);
       hashAlgName = aKey.Algorithm().mRsa.mHash.mName;
-    } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_RSA_PSS)) {
+    } else if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSA_PSS)) {
       mAlgorithm = Algorithm::RSA_PSS;
       CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_RSA_PSS);
 
@@ -1019,7 +1002,7 @@ class AsymmetricSignVerifyTask : public WebCryptoTask {
       }
 
       mSaltLength = params.mSaltLength;
-    } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA)) {
+    } else if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA)) {
       mAlgorithm = Algorithm::ECDSA;
       CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_ECDSA);
 
@@ -1036,7 +1019,7 @@ class AsymmetricSignVerifyTask : public WebCryptoTask {
         mEarlyRv = NS_ERROR_DOM_NOT_SUPPORTED_ERR;
         return;
       }
-    } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
+    } else if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
       mAlgorithm = Algorithm::ED25519;
       CHECK_KEY_ALGORITHM(aKey.Algorithm(), WEBCRYPTO_ALG_ED25519);
     } else {
@@ -1219,17 +1202,14 @@ class AsymmetricSignVerifyTask : public WebCryptoTask {
 
 class DigestTask : public ReturnArrayBufferViewTask {
  public:
-  DigestTask(JSContext* aCx, const ObjectOrString& aAlgorithm,
-             const CryptoOperationData& aData) {
+  DigestTask(const nsString& aAlgName, const CryptoOperationData& aData) {
     ATTEMPT_BUFFER_INIT(mData, aData);
 
-    nsString algName;
-    mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, algName);
-    if (NS_FAILED(mEarlyRv)) {
-      mEarlyRv = NS_ERROR_DOM_SYNTAX_ERR;
-      return;
+    mOidTag = MapHashAlgorithmNameToOID(aAlgName);
+    MOZ_ASSERT(mOidTag != SEC_OID_UNKNOWN);
+    if (mOidTag == SEC_OID_UNKNOWN) {
+      mEarlyRv = NS_ERROR_DOM_NOT_SUPPORTED_ERR;
     }
-    mOidTag = MapHashAlgorithmNameToOID(algName);
   }
 
  private:
@@ -1298,10 +1278,19 @@ class ImportKeyTask : public WebCryptoTask {
 
     // Check 'key_ops'
     if (aJwk.mKey_ops.WasPassed()) {
+      const Sequence<nsString>& keyOps = aJwk.mKey_ops.Value();
+      // RFC 7517 section 4.3: duplicate key operation values are invalid.
+      nsTHashSet<nsString> seenOps(keyOps.Length());
+      for (const nsString& op : keyOps) {
+        if (!seenOps.EnsureInserted(op)) {
+          return false;
+        }
+      }
+
       nsTArray<nsString> usages;
       aKey->GetUsages(usages);
       for (size_t i = 0; i < usages.Length(); ++i) {
-        if (!aJwk.mKey_ops.Value().Contains(usages[i])) {
+        if (!keyOps.Contains(usages[i])) {
           return false;
         }
       }
@@ -1951,23 +1940,10 @@ class ImportOKPKeyTask : public ImportKeyTask {
     }
 
     if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW)) {
-      nsString paramsAlgName;
-      mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, paramsAlgName);
-      if (NS_FAILED(mEarlyRv)) {
-        mEarlyRv = NS_ERROR_DOM_SYNTAX_ERR;
-        return;
-      }
-
-      nsString algName;
-      if (!NormalizeToken(paramsAlgName, algName)) {
-        mEarlyRv = NS_ERROR_DOM_NOT_SUPPORTED_ERR;
-        return;
-      }
-
       // Construct an appropriate KeyAlgorithm
-      if (algName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
+      if (mAlgName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
         mNamedCurve.AssignLiteral(WEBCRYPTO_NAMED_CURVE_ED25519);
-      } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_X25519)) {
+      } else if (mAlgName.EqualsLiteral(WEBCRYPTO_ALG_X25519)) {
         mNamedCurve.AssignLiteral(WEBCRYPTO_NAMED_CURVE_CURVE25519);
       } else {
         mEarlyRv = NS_ERROR_DOM_NOT_SUPPORTED_ERR;
@@ -1989,7 +1965,7 @@ class ImportOKPKeyTask : public ImportKeyTask {
         mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_PKCS8)) {
       // Private key import
       if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_JWK)) {
-        privKey = CryptoKey::PrivateKeyFromJwk(mJwk);
+        privKey = CryptoKey::PrivateKeyFromJwk(mJwk, mAlgName);
         if (!privKey) {
           return NS_ERROR_DOM_DATA_ERR;
         }
@@ -2031,7 +2007,7 @@ class ImportOKPKeyTask : public ImportKeyTask {
       } else if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_SPKI)) {
         pubKey = CryptoKey::PublicKeyFromSpki(mKeyData);
       } else if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_JWK)) {
-        pubKey = CryptoKey::PublicKeyFromJwk(mJwk);
+        pubKey = CryptoKey::PublicKeyFromJwk(mJwk, mAlgName);
       } else {
         MOZ_ASSERT(false);
       }
@@ -2162,6 +2138,8 @@ class ImportMLKEMKeyTask : public ImportKeyTask {
       mEarlyRv = NS_ERROR_DOM_NOT_SUPPORTED_ERR;
       return;
     }
+
+    mKey->Algorithm().MakeMlKem(mAlgName);
   }
 
  private:
@@ -2169,6 +2147,13 @@ class ImportMLKEMKeyTask : public ImportKeyTask {
 
   virtual nsresult DoCrypto() override {
     if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_PUBLIC)) {
+      // If usages contains an entry which is not "encapsulateKey" or
+      // "encapsulateBits" then throw a SyntaxError.
+      if (mKey->HasUsageOtherThan(CryptoKey::ENCAPSULATEKEY |
+                                  CryptoKey::ENCAPSULATEBITS)) {
+        return NS_ERROR_DOM_SYNTAX_ERR;
+      }
+
       UniqueSECKEYPublicKey pubKey =
           CryptoKey::PublicMLKEMKeyFromRaw(mKeyData, mMLKEMParams);
       if (!pubKey) {
@@ -2184,6 +2169,13 @@ class ImportMLKEMKeyTask : public ImportKeyTask {
     }
 
     if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_SPKI)) {
+      // If usages contains an entry which is not "encapsulateKey" or
+      // "encapsulateBits" then throw a SyntaxError.
+      if (mKey->HasUsageOtherThan(CryptoKey::ENCAPSULATEKEY |
+                                  CryptoKey::ENCAPSULATEBITS)) {
+        return NS_ERROR_DOM_SYNTAX_ERR;
+      }
+
       UniqueSECKEYPublicKey pubKey = CryptoKey::PublicKeyFromSpki(mKeyData);
       if (!pubKey || pubKey->keyType != kyberKey ||
           pubKey->u.kyber.params != mMLKEMParams.mKyberParams) {
@@ -2199,6 +2191,13 @@ class ImportMLKEMKeyTask : public ImportKeyTask {
     }
 
     if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SEED)) {
+      // If usages contains an entry which is not "decapsulateKey" or
+      // "decapsulateBits" then throw a SyntaxError.
+      if (mKey->HasUsageOtherThan(CryptoKey::DECAPSULATEKEY |
+                                  CryptoKey::DECAPSULATEBITS)) {
+        return NS_ERROR_DOM_SYNTAX_ERR;
+      }
+
       UniqueSECKEYPrivateKey privKey =
           CryptoKey::PrivateMLKEMKeyFromSeed(mKeyData, mMLKEMParams);
       if (!privKey) {
@@ -2210,30 +2209,158 @@ class ImportMLKEMKeyTask : public ImportKeyTask {
       }
 
       mKey->SetType(CryptoKey::PRIVATE);
+
+      // If the [[type]] internal slot of result is "secret" or "private" and
+      // usages is empty, then throw a SyntaxError.
+      if (!mKey->HasAnyUsage()) {
+        return NS_ERROR_DOM_SYNTAX_ERR;
+      }
       return NS_OK;
+    }
+
+    if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_PKCS8)) {
+      // If usages contains an entry which is not "decapsulateKey" or
+      // "decapsulateBits" then throw a SyntaxError.
+      if (mKey->HasUsageOtherThan(CryptoKey::DECAPSULATEKEY |
+                                  CryptoKey::DECAPSULATEBITS)) {
+        return NS_ERROR_DOM_SYNTAX_ERR;
+      }
+
+      UniqueSECKEYPrivateKey privKey = CryptoKey::PrivateKeyFromPkcs8(mKeyData);
+      if (!privKey || !MatchesParameterSet(privKey.get())) {
+        return NS_ERROR_DOM_DATA_ERR;
+      }
+
+      // WebCrypto does not allow the expandedKey form, which has no seed.
+      CryptoBuffer seed;
+      if (NS_FAILED(CryptoKey::PrivateMLKEMKeyToSeed(privKey.get(), seed))) {
+        return NS_ERROR_DOM_NOT_SUPPORTED_ERR;
+      }
+
+      if (NS_FAILED(mKey->SetPrivateKey(privKey.get()))) {
+        return NS_ERROR_DOM_OPERATION_ERR;
+      }
+
+      mKey->SetType(CryptoKey::PRIVATE);
+
+      // If the [[type]] internal slot of result is "secret" or "private" and
+      // usages is empty, then throw a SyntaxError.
+      if (!mKey->HasAnyUsage()) {
+        return NS_ERROR_DOM_SYNTAX_ERR;
+      }
+      return NS_OK;
+    }
+
+    if (mFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_JWK)) {
+      return ImportJwk();
     }
 
     return NS_ERROR_DOM_NOT_SUPPORTED_ERR;
   }
 
-  virtual nsresult AfterCrypto() override {
-    if (mKey->GetKeyType() == CryptoKey::PUBLIC &&
+  bool MatchesParameterSet(SECKEYPrivateKey* aPrivKey) {
+    UniqueSECKEYPublicKey pubKey(SECKEY_ConvertToPublicKey(aPrivKey));
+    return pubKey && pubKey->keyType == kyberKey &&
+           pubKey->u.kyber.params == mMLKEMParams.mKyberParams;
+  }
+
+  nsresult ImportJwk() {
+    // If the priv field of jwk is present and if usages contains an entry
+    // which is not "decapsulateKey" or "decapsulateBits" then throw a
+    // SyntaxError.
+    if (mJwk.mPriv.WasPassed() &&
+        mKey->HasUsageOtherThan(CryptoKey::DECAPSULATEKEY |
+                                CryptoKey::DECAPSULATEBITS)) {
+      return NS_ERROR_DOM_SYNTAX_ERR;
+    }
+
+    // If the priv field of jwk is not present and if usages contains an entry
+    // which is not "encapsulateKey" or "encapsulateBits" then throw a
+    // SyntaxError.
+    if (!mJwk.mPriv.WasPassed() &&
         mKey->HasUsageOtherThan(CryptoKey::ENCAPSULATEKEY |
                                 CryptoKey::ENCAPSULATEBITS)) {
       return NS_ERROR_DOM_SYNTAX_ERR;
     }
 
-    if (mKey->GetKeyType() == CryptoKey::PRIVATE) {
-      if (mKey->HasUsageOtherThan(CryptoKey::DECAPSULATEKEY |
-                                  CryptoKey::DECAPSULATEBITS)) {
-        return NS_ERROR_DOM_SYNTAX_ERR;
+    if (!mJwk.mKty.EqualsLiteral(JWK_TYPE_AKP) || !mJwk.mAlg.WasPassed() ||
+        !mJwk.mAlg.Value().Equals(mAlgName)) {
+      return NS_ERROR_DOM_DATA_ERR;
+    }
+
+    // If usages is non-empty and the use field of jwk is present and is not
+    // equal to "enc", then throw a DataError.
+    if (mKey->HasAnyUsage() && mJwk.mUse.WasPassed() &&
+        !mJwk.mUse.Value().EqualsLiteral(JWK_USE_ENC)) {
+      return NS_ERROR_DOM_DATA_ERR;
+    }
+
+    if (!JwkCompatible(mJwk, mKey)) {
+      return NS_ERROR_DOM_DATA_ERR;
+    }
+
+    if (mJwk.mPriv.WasPassed()) {
+      CryptoBuffer seed;
+      if (NS_FAILED(seed.FromJwkBase64(mJwk.mPriv.Value()))) {
+        return NS_ERROR_DOM_DATA_ERR;
       }
+
+      UniqueSECKEYPrivateKey privKey =
+          CryptoKey::PrivateMLKEMKeyFromSeed(seed, mMLKEMParams);
+      if (!privKey) {
+        return NS_ERROR_DOM_DATA_ERR;
+      }
+
+      // The spec requires "pub" to match the key derived from "priv".
+      UniqueSECKEYPublicKey derived(SECKEY_ConvertToPublicKey(privKey.get()));
+      if (!derived || derived->keyType != kyberKey) {
+        return NS_ERROR_DOM_OPERATION_ERR;
+      }
+
+      CryptoBuffer derivedPub;
+      if (NS_FAILED(
+              CryptoKey::PublicMLKEMKeyToRaw(derived.get(), derivedPub))) {
+        return NS_ERROR_DOM_OPERATION_ERR;
+      }
+
+      CryptoBuffer pub;
+      if (!mJwk.mPub.WasPassed() ||
+          NS_FAILED(pub.FromJwkBase64(mJwk.mPub.Value())) ||
+          derivedPub != pub) {
+        return NS_ERROR_DOM_DATA_ERR;
+      }
+
+      if (NS_FAILED(mKey->SetPrivateKey(privKey.get()))) {
+        return NS_ERROR_DOM_OPERATION_ERR;
+      }
+
+      mKey->SetType(CryptoKey::PRIVATE);
+
+      // If the [[type]] internal slot of result is "secret" or "private" and
+      // usages is empty, then throw a SyntaxError.
       if (!mKey->HasAnyUsage()) {
         return NS_ERROR_DOM_SYNTAX_ERR;
       }
+      return NS_OK;
     }
 
-    mKey->Algorithm().MakeMlKem(mAlgName);
+    CryptoBuffer pub;
+    if (!mJwk.mPub.WasPassed() ||
+        NS_FAILED(pub.FromJwkBase64(mJwk.mPub.Value()))) {
+      return NS_ERROR_DOM_DATA_ERR;
+    }
+
+    UniqueSECKEYPublicKey pubKey =
+        CryptoKey::PublicMLKEMKeyFromRaw(pub, mMLKEMParams);
+    if (!pubKey) {
+      return NS_ERROR_DOM_DATA_ERR;
+    }
+
+    if (NS_FAILED(mKey->SetPublicKey(pubKey.get()))) {
+      return NS_ERROR_DOM_OPERATION_ERR;
+    }
+
+    mKey->SetType(CryptoKey::PUBLIC);
     return NS_OK;
   }
 };
@@ -2301,7 +2428,8 @@ class ExportKeyTask : public WebCryptoTask {
         case rsaKey:
         case edKey:
         case ecKey:
-        case ecMontKey: {
+        case ecMontKey:
+        case kyberKey: {
           nsresult rv =
               CryptoKey::PrivateKeyToPkcs8(mPrivateKey.get(), mResult);
           if (NS_FAILED(rv)) {
@@ -2399,6 +2527,7 @@ class ExportKeyTask : public WebCryptoTask {
 class GenerateSymmetricKeyTask : public WebCryptoTask {
  public:
   GenerateSymmetricKeyTask(nsIGlobalObject* aGlobal, JSContext* aCx,
+                           const nsString& aAlgName,
                            const ObjectOrString& aAlgorithm, bool aExtractable,
                            const Sequence<nsString>& aKeyUsages) {
     // Create an empty key and set easy attributes
@@ -2406,29 +2535,21 @@ class GenerateSymmetricKeyTask : public WebCryptoTask {
     mKey->SetExtractable(aExtractable);
     mKey->SetType(CryptoKey::SECRET);
 
-    // Extract algorithm name
-    nsString algName;
-    mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, algName);
-    if (NS_FAILED(mEarlyRv)) {
-      return;
-    }
-
     // Construct an appropriate KeyAlorithm
-    if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
-        algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
-        algName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
-        algName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW)) {
-      mEarlyRv = GetKeyLengthForAlgorithm(aCx, aAlgorithm, mLength);
+    if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
+        aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
+        aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
+        aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW)) {
+      mEarlyRv = GetKeyLengthForAlgorithm(aCx, aAlgName, aAlgorithm, mLength);
       if (NS_FAILED(mEarlyRv)) {
         return;
       }
-      mKey->Algorithm().MakeAes(algName, mLength);
+      mKey->Algorithm().MakeAes(aAlgName, mLength);
 
-    } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_HMAC)) {
+    } else if (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_HMAC)) {
       RootedDictionary<HmacKeyGenParams> params(aCx);
       mEarlyRv = Coerce(aCx, params, aAlgorithm);
       if (NS_FAILED(mEarlyRv)) {
-        mEarlyRv = NS_ERROR_DOM_SYNTAX_ERR;
         return;
       }
 
@@ -2458,7 +2579,7 @@ class GenerateSymmetricKeyTask : public WebCryptoTask {
     // Add key usages
     mKey->ClearUsages();
     for (uint32_t i = 0; i < aKeyUsages.Length(); ++i) {
-      mEarlyRv = mKey->AddAllowedUsageIntersecting(aKeyUsages[i], algName);
+      mEarlyRv = mKey->AddAllowedUsageIntersecting(aKeyUsages[i], aAlgName);
       if (NS_FAILED(mEarlyRv)) {
         return;
       }
@@ -2521,11 +2642,12 @@ class DeriveX25519BitsTask : public ReturnArrayBufferViewTask {
   }
 
   DeriveX25519BitsTask(JSContext* aCx, const ObjectOrString& aAlgorithm,
-                       CryptoKey& aKey, const ObjectOrString& aTargetAlgorithm)
+                       CryptoKey& aKey, const nsString& aTargetAlgName,
+                       const ObjectOrString& aTargetAlgorithm)
       : mPrivKey(aKey.GetPrivateKey()) {
     Maybe<size_t> lengthInBits;
-    mEarlyRv = GetKeyLengthForAlgorithmIfSpecified(aCx, aTargetAlgorithm,
-                                                   lengthInBits);
+    mEarlyRv = GetKeyLengthForAlgorithmIfSpecified(
+        aCx, aTargetAlgName, aTargetAlgorithm, lengthInBits);
     if (lengthInBits.isNothing()) {
       mLength.SetNull();
     } else {
@@ -2619,13 +2741,41 @@ class DeriveX25519BitsTask : public ReturnArrayBufferViewTask {
 };
 
 GenerateAsymmetricKeyTask::GenerateAsymmetricKeyTask(
-    nsIGlobalObject* aGlobal, JSContext* aCx, const ObjectOrString& aAlgorithm,
-    bool aExtractable, const Sequence<nsString>& aKeyUsages)
-    : mKeyPair(MakeUnique<CryptoKeyPair>()),
+    nsIGlobalObject* aGlobal, JSContext* aCx, const nsString& aAlgName,
+    const ObjectOrString& aAlgorithm, bool aExtractable,
+    const Sequence<nsString>& aKeyUsages)
+    : mKeyPair(std::make_unique<CryptoKeyPair>()),
       mMechanism(CKM_INVALID_MECHANISM),
       mRsaParams(),
       mDhParams(),
       mMLKEMParameterSet() {
+  Init(aGlobal, aCx, aAlgName, aAlgorithm, aExtractable, aKeyUsages);
+}
+
+GenerateAsymmetricKeyTask::GenerateAsymmetricKeyTask(
+    nsIGlobalObject* aGlobal, JSContext* aCx, const ObjectOrString& aAlgorithm,
+    bool aExtractable, const Sequence<nsString>& aKeyUsages)
+    : mKeyPair(std::make_unique<CryptoKeyPair>()),
+      mMechanism(CKM_INVALID_MECHANISM),
+      mRsaParams(),
+      mDhParams(),
+      mMLKEMParameterSet() {
+  nsString algName;
+  mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, algName);
+  if (NS_FAILED(mEarlyRv)) {
+    return;
+  }
+
+  Init(aGlobal, aCx, algName, aAlgorithm, aExtractable, aKeyUsages);
+}
+
+void GenerateAsymmetricKeyTask::Init(nsIGlobalObject* aGlobal, JSContext* aCx,
+                                     const nsString& aAlgName,
+                                     const ObjectOrString& aAlgorithm,
+                                     bool aExtractable,
+                                     const Sequence<nsString>& aKeyUsages) {
+  mAlgName = aAlgName;
+
   mArena = UniquePLArenaPool(PORT_NewArena(DER_DEFAULT_CHUNKSIZE));
   if (!mArena) {
     mEarlyRv = NS_ERROR_DOM_UNKNOWN_ERR;
@@ -2636,12 +2786,6 @@ GenerateAsymmetricKeyTask::GenerateAsymmetricKeyTask(
   mKeyPair->mPrivateKey = MakeRefPtr<CryptoKey>(aGlobal);
   mKeyPair->mPublicKey = MakeRefPtr<CryptoKey>(aGlobal);
 
-  // Extract algorithm name
-  mEarlyRv = GetAlgorithmName(aCx, aAlgorithm, mAlgName);
-  if (NS_FAILED(mEarlyRv)) {
-    return;
-  }
-
   // Construct an appropriate KeyAlorithm
   uint32_t privateAllowedUsages = 0, publicAllowedUsages = 0;
   if (mAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSASSA_PKCS1) ||
@@ -2650,7 +2794,6 @@ GenerateAsymmetricKeyTask::GenerateAsymmetricKeyTask(
     RootedDictionary<RsaHashedKeyGenParams> params(aCx);
     mEarlyRv = Coerce(aCx, params, aAlgorithm);
     if (NS_FAILED(mEarlyRv)) {
-      mEarlyRv = NS_ERROR_DOM_SYNTAX_ERR;
       return;
     }
 
@@ -2856,10 +2999,12 @@ class DeriveHkdfBitsTask : public ReturnArrayBufferViewTask {
   }
 
   DeriveHkdfBitsTask(JSContext* aCx, const ObjectOrString& aAlgorithm,
-                     CryptoKey& aKey, const ObjectOrString& aTargetAlgorithm)
+                     CryptoKey& aKey, const nsString& aTargetAlgName,
+                     const ObjectOrString& aTargetAlgorithm)
       : mLengthInBits(0), mLengthInBytes(0), mMechanism(CKM_INVALID_MECHANISM) {
     size_t length;
-    mEarlyRv = GetKeyLengthForAlgorithm(aCx, aTargetAlgorithm, length);
+    mEarlyRv =
+        GetKeyLengthForAlgorithm(aCx, aTargetAlgName, aTargetAlgorithm, length);
 
     const Nullable<uint32_t> keyLength(length);
     if (NS_SUCCEEDED(mEarlyRv)) {
@@ -3008,10 +3153,12 @@ class DerivePbkdfBitsTask : public ReturnArrayBufferViewTask {
   }
 
   DerivePbkdfBitsTask(JSContext* aCx, const ObjectOrString& aAlgorithm,
-                      CryptoKey& aKey, const ObjectOrString& aTargetAlgorithm)
+                      CryptoKey& aKey, const nsString& aTargetAlgName,
+                      const ObjectOrString& aTargetAlgorithm)
       : mLength(0), mIterations(0), mHashOidTag(SEC_OID_UNKNOWN) {
     size_t length;
-    mEarlyRv = GetKeyLengthForAlgorithm(aCx, aTargetAlgorithm, length);
+    mEarlyRv =
+        GetKeyLengthForAlgorithm(aCx, aTargetAlgName, aTargetAlgorithm, length);
 
     const Nullable<uint32_t> keyLength(length);
     if (NS_SUCCEEDED(mEarlyRv)) {
@@ -3151,9 +3298,11 @@ class DeriveKeyTask : public DeriveBitsTask {
  public:
   DeriveKeyTask(nsIGlobalObject* aGlobal, JSContext* aCx,
                 const ObjectOrString& aAlgorithm, CryptoKey& aBaseKey,
+                const nsString& aDerivedKeyAlgName,
                 const ObjectOrString& aDerivedKeyType, bool aExtractable,
                 const Sequence<nsString>& aKeyUsages)
-      : DeriveBitsTask(aCx, aAlgorithm, aBaseKey, aDerivedKeyType) {
+      : DeriveBitsTask(aCx, aAlgorithm, aBaseKey, aDerivedKeyAlgName,
+                       aDerivedKeyType) {
     if (NS_FAILED(this->mEarlyRv)) {
       return;
     }
@@ -3184,11 +3333,12 @@ class DeriveEcdhBitsTask : public ReturnArrayBufferViewTask {
   }
 
   DeriveEcdhBitsTask(JSContext* aCx, const ObjectOrString& aAlgorithm,
-                     CryptoKey& aKey, const ObjectOrString& aTargetAlgorithm)
+                     CryptoKey& aKey, const nsString& aTargetAlgName,
+                     const ObjectOrString& aTargetAlgorithm)
       : mPrivKey(aKey.GetPrivateKey()) {
     Maybe<size_t> lengthInBits;
-    mEarlyRv = GetKeyLengthForAlgorithmIfSpecified(aCx, aTargetAlgorithm,
-                                                   lengthInBits);
+    mEarlyRv = GetKeyLengthForAlgorithmIfSpecified(
+        aCx, aTargetAlgName, aTargetAlgorithm, lengthInBits);
     if (lengthInBits.isNothing()) {
       mLengthInBits.SetNull();
     } else {
@@ -3573,13 +3723,15 @@ template <class KeyEncryptTask>
 class WrapKeyTask : public ExportKeyTask {
  public:
   WrapKeyTask(JSContext* aCx, const nsAString& aFormat, CryptoKey& aKey,
-              CryptoKey& aWrappingKey, const ObjectOrString& aWrapAlgorithm)
+              CryptoKey& aWrappingKey, const nsString& aWrapAlgName,
+              const ObjectOrString& aWrapAlgorithm)
       : ExportKeyTask(aFormat, aKey) {
     if (NS_FAILED(mEarlyRv)) {
       return;
     }
 
-    mTask = MakeRefPtr<KeyEncryptTask>(aCx, aWrapAlgorithm, aWrappingKey, true);
+    mTask = MakeRefPtr<KeyEncryptTask>(aCx, aWrapAlgName, aWrapAlgorithm,
+                                       aWrappingKey, true);
   }
 
  private:
@@ -3614,11 +3766,11 @@ template <class KeyEncryptTask>
 class UnwrapKeyTask : public KeyEncryptTask {
  public:
   UnwrapKeyTask(JSContext* aCx, const ArrayBufferViewOrArrayBuffer& aWrappedKey,
-                CryptoKey& aUnwrappingKey,
+                CryptoKey& aUnwrappingKey, const nsString& aUnwrapAlgName,
                 const ObjectOrString& aUnwrapAlgorithm,
                 already_AddRefed<ImportKeyTask> aTask)
-      : KeyEncryptTask(aCx, aUnwrapAlgorithm, aUnwrappingKey, aWrappedKey,
-                       false),
+      : KeyEncryptTask(aCx, aUnwrapAlgName, aUnwrapAlgorithm, aUnwrappingKey,
+                       aWrappedKey, false),
         mTask(aTask) {}
 
  private:
@@ -3667,9 +3819,11 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateEncryptDecryptTask(
   if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
       algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
       algName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM)) {
-    return MakeAndAddRef<AesTask>(aCx, aAlgorithm, aKey, aData, aEncrypt);
+    return MakeAndAddRef<AesTask>(aCx, algName, aAlgorithm, aKey, aData,
+                                  aEncrypt);
   } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_RSA_OAEP)) {
-    return MakeAndAddRef<RsaOaepTask>(aCx, aAlgorithm, aKey, aData, aEncrypt);
+    return MakeAndAddRef<RsaOaepTask>(aCx, algName, aAlgorithm, aKey, aData,
+                                      aEncrypt);
   }
 
   return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
@@ -3698,8 +3852,8 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateSignVerifyTask(
              algName.EqualsLiteral(WEBCRYPTO_ALG_RSA_PSS) ||
              algName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA) ||
              algName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
-    return MakeAndAddRef<AsymmetricSignVerifyTask>(aCx, aAlgorithm, aKey,
-                                                   aSignature, aData, aSign);
+    return MakeAndAddRef<AsymmetricSignVerifyTask>(
+        aCx, algName, aAlgorithm, aKey, aSignature, aData, aSign);
   }
 
   return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
@@ -3718,10 +3872,41 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateDigestTask(
       algName.EqualsLiteral(WEBCRYPTO_ALG_SHA256) ||
       algName.EqualsLiteral(WEBCRYPTO_ALG_SHA384) ||
       algName.EqualsLiteral(WEBCRYPTO_ALG_SHA512)) {
-    return MakeAndAddRef<DigestTask>(aCx, aAlgorithm, aData);
+    return MakeAndAddRef<DigestTask>(algName, aData);
   }
 
   return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+}
+
+// "raw-secret" is an alias of "raw" for the symmetric algorithms of
+// [webcrypto], and "raw-public" is an alias of "raw" for its asymmetric ones.
+static nsString NormalizeRawFormat(const nsAString& aFormat,
+                                   const nsString& aAlgName) {
+  if (aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SECRET) &&
+      (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_HMAC) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_HKDF) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_PBKDF2))) {
+    return NS_LITERAL_STRING_FROM_CSTRING(WEBCRYPTO_KEY_FORMAT_RAW);
+  }
+  if (aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_PUBLIC) &&
+      (aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ECDH) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ED25519) ||
+       aAlgName.EqualsLiteral(WEBCRYPTO_ALG_X25519))) {
+    return NS_LITERAL_STRING_FROM_CSTRING(WEBCRYPTO_KEY_FORMAT_RAW);
+  }
+  return nsString(aFormat);
+}
+
+static nsString ExportFormat(const nsAString& aFormat, const CryptoKey& aKey) {
+  if (aKey.GetKeyType() == CryptoKey::PRIVATE) {
+    return nsString(aFormat);
+  }
+  return NormalizeRawFormat(aFormat, aKey.Algorithm().mName);
 }
 
 already_AddRefed<WebCryptoTask> WebCryptoTask::CreateImportKeyTask(
@@ -3734,7 +3919,8 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateImportKeyTask(
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_PKCS8) &&
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_JWK) &&
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_PUBLIC) &&
-      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SEED)) {
+      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SEED) &&
+      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SECRET)) {
     return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_SYNTAX_ERR);
   }
 
@@ -3749,6 +3935,8 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateImportKeyTask(
     return MakeAndAddRef<FailureTask>(rv);
   }
 
+  const nsString format = NormalizeRawFormat(aFormat, algName);
+
   // SPEC-BUG: PBKDF2 is not supposed to be supported for this operation.
   // However, the spec should be updated to allow it.
   if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
@@ -3759,7 +3947,7 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateImportKeyTask(
       algName.EqualsLiteral(WEBCRYPTO_ALG_HKDF) ||
       algName.EqualsLiteral(WEBCRYPTO_ALG_HMAC)) {
     return MakeAndAddRef<ImportSymmetricKeyTask>(
-        aGlobal, aCx, aFormat, aKeyData, aAlgorithm, aExtractable, aKeyUsages);
+        aGlobal, aCx, format, aKeyData, aAlgorithm, aExtractable, aKeyUsages);
   } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_RSASSA_PKCS1) ||
              algName.EqualsLiteral(WEBCRYPTO_ALG_RSA_OAEP) ||
              algName.EqualsLiteral(WEBCRYPTO_ALG_RSA_PSS)) {
@@ -3767,18 +3955,49 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateImportKeyTask(
         aGlobal, aCx, aFormat, aKeyData, aAlgorithm, aExtractable, aKeyUsages);
   } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_ECDH) ||
              algName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA)) {
-    return MakeAndAddRef<ImportEcKeyTask>(aGlobal, aCx, aFormat, aKeyData,
+    return MakeAndAddRef<ImportEcKeyTask>(aGlobal, aCx, format, aKeyData,
                                           aAlgorithm, aExtractable, aKeyUsages);
   } else if (algName.EqualsLiteral(WEBCRYPTO_ALG_X25519) ||
              algName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
     return MakeAndAddRef<ImportOKPKeyTask>(
-        aGlobal, aCx, aFormat, aKeyData, aAlgorithm, aExtractable, aKeyUsages);
+        aGlobal, aCx, format, aKeyData, aAlgorithm, aExtractable, aKeyUsages);
   } else if (IsMLKEMAlgorithm(algName)) {
     return MakeAndAddRef<ImportMLKEMKeyTask>(
         aGlobal, aCx, aFormat, aKeyData, aAlgorithm, aExtractable, aKeyUsages);
   } else {
     return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
   }
+}
+
+enum class CryptoOperation { Encrypt, WrapKey, ExportKey };
+
+static bool Supports(const nsString& aAlgName, CryptoOperation aOperation) {
+  switch (aOperation) {
+    case CryptoOperation::Encrypt:
+      return aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSA_OAEP);
+    case CryptoOperation::WrapKey:
+      return aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW);
+    case CryptoOperation::ExportKey:
+      return aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_HMAC) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSASSA_PKCS1) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSA_OAEP) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSA_PSS) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ECDH) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ED25519) ||
+             aAlgName.EqualsLiteral(WEBCRYPTO_ALG_X25519) ||
+             (StaticPrefs::dom_webcrypto_encapsulation_enabled() &&
+              IsMLKEMAlgorithm(aAlgName));
+  }
+  MOZ_ASSERT_UNREACHABLE("Unknown CryptoOperation");
+  return false;
 }
 
 already_AddRefed<WebCryptoTask> WebCryptoTask::CreateExportKeyTask(
@@ -3789,36 +4008,25 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateExportKeyTask(
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_PKCS8) &&
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_JWK) &&
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_PUBLIC) &&
-      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SEED)) {
+      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SEED) &&
+      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SECRET)) {
     return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_SYNTAX_ERR);
   }
 
-  // Verify that the key is extractable
+  // Step 6: "If the name member of the [[algorithm]] internal slot of key
+  // does not identify a registered algorithm that supports the export key
+  // operation, then throw a NotSupportedError."
+  if (!Supports(aKey.Algorithm().mName, CryptoOperation::ExportKey)) {
+    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+  }
+
+  // Step 7: "If the [[extractable]] internal slot of key is false, then throw
+  // an InvalidAccessError."
   if (!aKey.Extractable()) {
     return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_INVALID_ACCESS_ERR);
   }
 
-  // Verify that the algorithm supports export
-  // SPEC-BUG: PBKDF2 is not supposed to be supported for this operation.
-  // However, the spec should be updated to allow it.
-  nsString algName = aKey.Algorithm().mName;
-  if (algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_PBKDF2) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_HMAC) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_RSASSA_PKCS1) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_RSA_OAEP) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_RSA_PSS) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_ECDH) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_ED25519) ||
-      algName.EqualsLiteral(WEBCRYPTO_ALG_X25519) ||
-      IsMLKEMAlgorithm(algName)) {
-    return MakeAndAddRef<ExportKeyTask>(aFormat, aKey);
-  }
-  return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+  return MakeAndAddRef<ExportKeyTask>(ExportFormat(aFormat, aKey), aKey);
 }
 
 already_AddRefed<WebCryptoTask> WebCryptoTask::CreateGenerateKeyTask(
@@ -3839,8 +4047,8 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateGenerateKeyTask(
       algName.EqualsASCII(WEBCRYPTO_ALG_AES_GCM) ||
       algName.EqualsASCII(WEBCRYPTO_ALG_AES_KW) ||
       algName.EqualsASCII(WEBCRYPTO_ALG_HMAC)) {
-    return MakeAndAddRef<GenerateSymmetricKeyTask>(aGlobal, aCx, aAlgorithm,
-                                                   aExtractable, aKeyUsages);
+    return MakeAndAddRef<GenerateSymmetricKeyTask>(
+        aGlobal, aCx, algName, aAlgorithm, aExtractable, aKeyUsages);
   } else if (algName.EqualsASCII(WEBCRYPTO_ALG_RSASSA_PKCS1) ||
              algName.EqualsASCII(WEBCRYPTO_ALG_RSA_OAEP) ||
              algName.EqualsASCII(WEBCRYPTO_ALG_RSA_PSS) ||
@@ -3849,8 +4057,8 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateGenerateKeyTask(
              algName.EqualsASCII(WEBCRYPTO_ALG_ED25519) ||
              algName.EqualsASCII(WEBCRYPTO_ALG_X25519) ||
              IsMLKEMAlgorithm(algName)) {
-    return MakeAndAddRef<GenerateAsymmetricKeyTask>(aGlobal, aCx, aAlgorithm,
-                                                    aExtractable, aKeyUsages);
+    return MakeAndAddRef<GenerateAsymmetricKeyTask>(
+        aGlobal, aCx, algName, aAlgorithm, aExtractable, aKeyUsages);
   } else {
     return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
   }
@@ -3876,28 +4084,33 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateDeriveKeyTask(
     return MakeAndAddRef<FailureTask>(rv);
   }
 
+  nsString derivedKeyAlgName;
+  if (NS_FAILED(GetAlgorithmName(aCx, aDerivedKeyType, derivedKeyAlgName))) {
+    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_SYNTAX_ERR);
+  }
+
   if (algName.EqualsASCII(WEBCRYPTO_ALG_HKDF)) {
     return MakeAndAddRef<DeriveKeyTask<DeriveHkdfBitsTask>>(
-        aGlobal, aCx, aAlgorithm, aBaseKey, aDerivedKeyType, aExtractable,
-        aKeyUsages);
+        aGlobal, aCx, aAlgorithm, aBaseKey, derivedKeyAlgName, aDerivedKeyType,
+        aExtractable, aKeyUsages);
   }
 
   if (algName.EqualsASCII(WEBCRYPTO_ALG_X25519)) {
     return MakeAndAddRef<DeriveKeyTask<DeriveX25519BitsTask>>(
-        aGlobal, aCx, aAlgorithm, aBaseKey, aDerivedKeyType, aExtractable,
-        aKeyUsages);
+        aGlobal, aCx, aAlgorithm, aBaseKey, derivedKeyAlgName, aDerivedKeyType,
+        aExtractable, aKeyUsages);
   }
 
   if (algName.EqualsASCII(WEBCRYPTO_ALG_PBKDF2)) {
     return MakeAndAddRef<DeriveKeyTask<DerivePbkdfBitsTask>>(
-        aGlobal, aCx, aAlgorithm, aBaseKey, aDerivedKeyType, aExtractable,
-        aKeyUsages);
+        aGlobal, aCx, aAlgorithm, aBaseKey, derivedKeyAlgName, aDerivedKeyType,
+        aExtractable, aKeyUsages);
   }
 
   if (algName.EqualsASCII(WEBCRYPTO_ALG_ECDH)) {
     return MakeAndAddRef<DeriveKeyTask<DeriveEcdhBitsTask>>(
-        aGlobal, aCx, aAlgorithm, aBaseKey, aDerivedKeyType, aExtractable,
-        aKeyUsages);
+        aGlobal, aCx, aAlgorithm, aBaseKey, derivedKeyAlgName, aDerivedKeyType,
+        aExtractable, aKeyUsages);
   }
 
   return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
@@ -4001,18 +4214,9 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateWrapKeyTask(
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_PKCS8) &&
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_JWK) &&
       !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_PUBLIC) &&
-      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SEED)) {
+      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SEED) &&
+      !aFormat.EqualsLiteral(WEBCRYPTO_KEY_FORMAT_RAW_SECRET)) {
     return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_SYNTAX_ERR);
-  }
-
-  // Ensure wrappingKey is usable for this operation
-  if (!aWrappingKey.HasUsage(CryptoKey::WRAPKEY)) {
-    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_INVALID_ACCESS_ERR);
-  }
-
-  // Ensure key is extractable
-  if (!aKey.Extractable()) {
-    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_INVALID_ACCESS_ERR);
   }
 
   nsString wrapAlgName;
@@ -4021,17 +4225,52 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateWrapKeyTask(
     return MakeAndAddRef<FailureTask>(rv);
   }
 
+  // Step 2: "Let normalizedAlgorithm be the result of normalizing an
+  // algorithm, with alg set to algorithm and op set to "wrapKey"."
+  // Step 3: "If an error occurred, let normalizedAlgorithm be the result of
+  // normalizing an algorithm, with alg set to algorithm and op set to
+  // "encrypt"."
+  if (!Supports(wrapAlgName, CryptoOperation::WrapKey) &&
+      !Supports(wrapAlgName, CryptoOperation::Encrypt)) {
+    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+  }
+
+  // Step 9: "If the name member of normalizedAlgorithm is not equal to the
+  // name attribute of the [[algorithm]] internal slot of wrappingKey then
+  // throw an InvalidAccessError."
+  // Step 10: "If the [[usages]] internal slot of wrappingKey does not contain
+  // an entry that is "wrapKey", then throw an InvalidAccessError."
+  if (!wrapAlgName.Equals(aWrappingKey.Algorithm().mName) ||
+      !aWrappingKey.HasUsage(CryptoKey::WRAPKEY)) {
+    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_INVALID_ACCESS_ERR);
+  }
+
+  // Step 11: "If the algorithm identified by the [[algorithm]] internal slot
+  // of key does not support the export key operation, then throw a
+  // NotSupportedError."
+  if (!Supports(aKey.Algorithm().mName, CryptoOperation::ExportKey)) {
+    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
+  }
+
+  // Step 12: "If the [[extractable]] internal slot of key is false, then
+  // throw an InvalidAccessError."
+  if (!aKey.Extractable()) {
+    return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_INVALID_ACCESS_ERR);
+  }
+
+  const nsString format = ExportFormat(aFormat, aKey);
+
   if (wrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CBC) ||
       wrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
       wrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM)) {
-    return MakeAndAddRef<WrapKeyTask<AesTask>>(aCx, aFormat, aKey, aWrappingKey,
-                                               aWrapAlgorithm);
+    return MakeAndAddRef<WrapKeyTask<AesTask>>(aCx, format, aKey, aWrappingKey,
+                                               wrapAlgName, aWrapAlgorithm);
   } else if (wrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW)) {
-    return MakeAndAddRef<WrapKeyTask<AesKwTask>>(aCx, aFormat, aKey,
-                                                 aWrappingKey, aWrapAlgorithm);
+    return MakeAndAddRef<WrapKeyTask<AesKwTask>>(
+        aCx, format, aKey, aWrappingKey, wrapAlgName, aWrapAlgorithm);
   } else if (wrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSA_OAEP)) {
     return MakeAndAddRef<WrapKeyTask<RsaOaepTask>>(
-        aCx, aFormat, aKey, aWrappingKey, aWrapAlgorithm);
+        aCx, format, aKey, aWrappingKey, wrapAlgName, aWrapAlgorithm);
   }
 
   return MakeAndAddRef<FailureTask>(NS_ERROR_DOM_NOT_SUPPORTED_ERR);
@@ -4059,6 +4298,8 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateUnwrapKeyTask(
     return MakeAndAddRef<FailureTask>(rv);
   }
 
+  const nsString format = NormalizeRawFormat(aFormat, keyAlgName);
+
   CryptoOperationData dummy;
   RefPtr<ImportKeyTask> importTask;
   if (keyAlgName.EqualsASCII(WEBCRYPTO_ALG_AES_CBC) ||
@@ -4068,8 +4309,7 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateUnwrapKeyTask(
       keyAlgName.EqualsASCII(WEBCRYPTO_ALG_HKDF) ||
       keyAlgName.EqualsASCII(WEBCRYPTO_ALG_HMAC)) {
     importTask = MakeAndAddRef<ImportSymmetricKeyTask>(
-        aGlobal, aCx, aFormat, aUnwrappedKeyAlgorithm, aExtractable,
-        aKeyUsages);
+        aGlobal, aCx, format, aUnwrappedKeyAlgorithm, aExtractable, aKeyUsages);
   } else if (keyAlgName.EqualsASCII(WEBCRYPTO_ALG_RSASSA_PKCS1) ||
              keyAlgName.EqualsASCII(WEBCRYPTO_ALG_RSA_OAEP) ||
              keyAlgName.EqualsASCII(WEBCRYPTO_ALG_RSA_PSS)) {
@@ -4078,14 +4318,12 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateUnwrapKeyTask(
                                                  aExtractable, aKeyUsages);
   } else if (keyAlgName.EqualsLiteral(WEBCRYPTO_ALG_ECDH) ||
              keyAlgName.EqualsLiteral(WEBCRYPTO_ALG_ECDSA)) {
-    importTask = MakeAndAddRef<ImportEcKeyTask>(aGlobal, aCx, aFormat,
-                                                aUnwrappedKeyAlgorithm,
-                                                aExtractable, aKeyUsages);
+    importTask = MakeAndAddRef<ImportEcKeyTask>(
+        aGlobal, aCx, format, aUnwrappedKeyAlgorithm, aExtractable, aKeyUsages);
   } else if (keyAlgName.EqualsLiteral(WEBCRYPTO_ALG_ED25519) ||
              keyAlgName.EqualsLiteral(WEBCRYPTO_ALG_X25519)) {
-    importTask = MakeAndAddRef<ImportOKPKeyTask>(aGlobal, aCx, aFormat,
-                                                 aUnwrappedKeyAlgorithm,
-                                                 aExtractable, aKeyUsages);
+    importTask = MakeAndAddRef<ImportOKPKeyTask>(
+        aGlobal, aCx, format, aUnwrappedKeyAlgorithm, aExtractable, aKeyUsages);
   } else if (IsMLKEMAlgorithm(keyAlgName)) {
     importTask = MakeAndAddRef<ImportMLKEMKeyTask>(aGlobal, aCx, aFormat,
                                                    aUnwrappedKeyAlgorithm,
@@ -4103,15 +4341,15 @@ already_AddRefed<WebCryptoTask> WebCryptoTask::CreateUnwrapKeyTask(
       unwrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_CTR) ||
       unwrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_GCM)) {
     return MakeAndAddRef<UnwrapKeyTask<AesTask>>(
-        aCx, aWrappedKey, aUnwrappingKey, aUnwrapAlgorithm,
+        aCx, aWrappedKey, aUnwrappingKey, unwrapAlgName, aUnwrapAlgorithm,
         importTask.forget());
   } else if (unwrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_AES_KW)) {
     return MakeAndAddRef<UnwrapKeyTask<AesKwTask>>(
-        aCx, aWrappedKey, aUnwrappingKey, aUnwrapAlgorithm,
+        aCx, aWrappedKey, aUnwrappingKey, unwrapAlgName, aUnwrapAlgorithm,
         importTask.forget());
   } else if (unwrapAlgName.EqualsLiteral(WEBCRYPTO_ALG_RSA_OAEP)) {
     return MakeAndAddRef<UnwrapKeyTask<RsaOaepTask>>(
-        aCx, aWrappedKey, aUnwrappingKey, aUnwrapAlgorithm,
+        aCx, aWrappedKey, aUnwrappingKey, unwrapAlgName, aUnwrapAlgorithm,
         importTask.forget());
   }
 

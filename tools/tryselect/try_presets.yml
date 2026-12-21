@@ -30,7 +30,7 @@ ai:
         - toolkit/components/pdfjs/
     test_paths: *ai-paths
     query:
-        - "'mochitest-browser-chrome 'linux !spi !asan !tsan !msix !a11y !swr !standalone !trainhop"
+        - "'mochitest-browser-chrome 'linux !spi !asan !tsan !msix !a11y !swr !standalone !repeat !trainhop"
         - "'xpcshell 'linux !nofis !asan !tsan !condprof !ioi"
         - "'em-14 'geckoview-junit !shippable !iso"
         - "'test-components 'engine-gecko"
@@ -68,7 +68,7 @@ android-fenix:
         - "^source-test 'fenix"
         - "'generate-baseline-profile-firebase-fenix-simulation"
 
-android-fenix-prototype:
+android-fenix-nightly-prototype:
     selector: fuzzy
     full: true
     no_artifact: true
@@ -76,6 +76,18 @@ android-fenix-prototype:
         Build and sign Fenix Nightly without any baseline profile nor PGO.
     query:
         - "'signing-apk-fenix-nightly-nobp"
+    try_config_params:
+        enable_always_target:
+            - docker-image
+
+android-fenix-debug-prototype:
+    selector: fuzzy
+    full: true
+    no_artifact: true
+    description: >-
+        Build and sign Fenix Debug.
+    query:
+        - "'signing-apk-fenix-debug"
     try_config_params:
         enable_always_target:
             - docker-image
@@ -147,13 +159,13 @@ android-fullstack:
         # GeckoView tests (from android-geckoview preset)
         - "^source-test-mozlint eslint$ | rejected-words$ | file-perm$ | file-whitespace$"
         # Miscellaneous Tests
-        - "^test-android !shippable '64 'em-14 'gtest | 'cpp | junit-fis"
+        - "^test-android !shippable '64 'em-14 !zygote 'gtest | 'cpp | 'geckoview-junit"
         # Mochitests
-        - "^test-android !shippable !cf !gli !iso      'em-14 'media | 'plain"
-        - "^test-android !shippable !cf !gli !iso !swr 'hw 'media 'debug"
-        - "^test-android !shippable !cf !gli !iso !swr 'hw 'mochitest-webgl 'nofis"
+        - "^test-android !shippable !cf !gli !iso      'em-14 'media | 'plain !repeat"
+        - "^test-android !shippable !cf !gli !iso !swr 'hw 'media 'debug !repeat"
+        - "^test-android !shippable !cf !gli !iso !swr 'hw 'mochitest-webgl"
         # Reftests
-        - "^test-android !shippable !iso 'em-14 'geckoview-crashtest | 'geckoview-reftest 'nofis"
+        - "^test-android !shippable !iso 'em-14 'geckoview-crashtest | 'geckoview-reftest !nogpu !ioi"
         # Web Platform Tests
         - "^test-android !shippable !headless 'em-14 'wdspec"
         - "^test-android !shippable       !cf !iso            'em-14 'web-platform-tests-crashtest 'debug"
@@ -173,13 +185,13 @@ android-geckoview:
         # Lint
         - "^source-test-mozlint android-lints$ | eslint$ | rejected-words$ | file-perm$ | file-whitespace$"
         # Miscellaneous Tests
-        - "^test-android !shippable '64 'em-14 'gtest | 'cpp | junit-fis"
+        - "^test-android !shippable '64 'em-14 !zygote 'gtest | 'cpp | 'geckoview-junit"
         # Mochitests
-        - "^test-android !shippable !cf !gli !iso      'em-14 'media | 'plain"
-        - "^test-android !shippable !cf !gli !iso !swr 'hw 'media 'debug"
-        - "^test-android !shippable !cf !gli !iso !swr 'hw 'mochitest-webgl 'nofis"
+        - "^test-android !shippable !cf !gli !iso      'em-14 'media | 'plain !repeat"
+        - "^test-android !shippable !cf !gli !iso !swr 'hw 'media 'debug !repeat"
+        - "^test-android !shippable !cf !gli !iso !swr 'hw 'mochitest-webgl"
         # Reftests
-        - "^test-android !shippable !iso 'em-14 'geckoview-crashtest | 'geckoview-reftest 'nofis"
+        - "^test-android !shippable !iso 'em-14 'geckoview-crashtest | 'geckoview-reftest !nogpu !ioi"
         # Web Platform Tests
         - "^test-android !shippable !headless 'em-14 'wdspec"
         - "^test-android !shippable       !cf !iso            'em-14 'web-platform-tests-crashtest 'debug"
@@ -249,8 +261,8 @@ desktop-frontend:
         # results for frontend-only changes.
         # This won't run 32-bit debug tests, which seems an acceptable
         # trade-off for query complexity + runtime on infrastructure.
-        - "'browser-chrome     !standalone !spi !asan !tsan !msix !a11y !swr | 'linux"
-        - "'mochitest-chrome   !standalone !spi !asan !tsan             !swr !gpu"
+        - "'browser-chrome     !standalone !repeat !spi !asan !tsan !msix !a11y !swr | 'linux"
+        - "'mochitest-chrome   !standalone !repeat !spi !asan !tsan             !swr !gpu"
         - "'xpcshell                       !spi !asan !tsan !msix !nofis !condprof !android"
         - "'browser-a11y | 'mochitest-a11y !spi !asan !tsan !no-cache   !swr"
         - "'marionette                          !asan       !source !headless !swr"
@@ -282,11 +294,11 @@ devtools:
         - "'node-debugger | 'node-devtools"
         - "'mozlint-eslint"
         # Windows: skip jobs on win10, asan and 32 bits platforms
-        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'windows !windows10 !asan !-32"
+        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'windows !windows10 !asan !-32 !repeat"
         # macos: no extra platform to filter out
-        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'macosx"
+        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'macosx !repeat"
         # Linux: skip asan and tsan
-        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'linux !spi !asan !tsan"
+        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'linux !spi !asan !tsan !repeat"
         - "'xpcshell 'linux !nofis !asan !tsan !condprof !ioi"
 
 devtools-linux:
@@ -298,7 +310,7 @@ devtools-linux:
     query:
         - "'node-debugger | 'node-devtools"
         - "'mozlint-eslint"
-        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'linux !spi !asan !tsan"
+        - "'mochitest-devtools-chrome | 'mochitest-chrome-1proc 'linux !spi !asan !tsan !repeat"
         - "'xpcshell 'linux !nofis !asan !tsan !condprof !ioi"
 
 fpush-linux-android:
@@ -317,6 +329,19 @@ fpush-linux-android:
         - "'test-linux2404 'debug- !-shippable !-asan"
         - "'test-android-em 'debug"
         - "^build !-shippable !-signing !-asan !-fuzzing !-rusttests !-base-toolchain !-aar- !components !apk !bundle"
+
+freetype:
+    selector: fuzzy
+    description: >-
+        Android builds and the font-rendering tests (reftest, crashtest, WPT
+        reftest/crashtest, including on-device) used to validate FreeType
+        updates.
+    full: true
+    no_artifact: true
+    query:
+        - "'build-android !sym !docs !appservices !fenix"
+        - "'geckoview-reftest | 'geckoview-crashtest !swr !lite !shippable !ccov !ioi"
+        - "'geckoview-web-platform-tests-reftest-nofis | 'geckoview-web-platform-tests-crashtest-nofis !swr !lite !shippable !ccov !-cf"
 
 geckodriver:
     selector: fuzzy
@@ -341,7 +366,7 @@ layout-all-platforms:
         |mach try --preset layout-all-platforms -xq "windows 'opt"|
     query: &layout-all-platforms-query
         # Most mochitest + reftest + crashtest + wpt
-        - "!asan !tsan !jsreftest !shippable !webgl !condprof !media !standalone !webgpu !a11y-checks 'mochitest | 'web-platform | 'crashtest | 'reftest"
+        - "!asan !tsan !jsreftest !shippable !webgl !condprof !media !standalone !repeat !webgpu !a11y-checks 'mochitest | 'web-platform | 'crashtest | 'reftest"
         # Style system unit tests
         - "'rusttests"
 
@@ -394,6 +419,21 @@ wpt-linux-opt:
     query: *wpt-all-platforms-query
     intersect_query: ["linux64 'opt"]
 
+media-emesigned-artifact:
+    selector: fuzzy
+    description: >-
+        Run the EME WPT jobs which require VMP signed builds on Windows and
+        macOS. Try builds are only dep signed, so the latest signed builds
+        from mozilla-central are reused, while the test packages come from
+        artifact builds of the try push.
+    query:
+        - "'emesigned !-cf"
+    full: true
+    artifact: true
+    use_indexed_tasks:
+        - "build-signing-win64-shippable/opt=gecko.v2.mozilla-central.signed.shippable.latest.firefox.win64-opt"
+        - "repackage-macosx64-shippable/opt=gecko.v2.mozilla-central.shippable.latest.firefox.macosx64-shippable-repackage"
+
 media-full:
     selector: fuzzy
     description: >-
@@ -439,7 +479,7 @@ mochitest-bc:
         tsan, msix, etc.) and some non-default configurations. For frontend
         only changes, use this with --artifact to speed up your trypushes.
     query:
-        - "'browser-chrome !standalone !tsan !asan !msix !spi !a11y !swr | 'linux"
+        - "'browser-chrome !standalone !repeat !tsan !asan !msix !spi !a11y !swr | 'linux"
     selector: fuzzy
 
 os-integration:
@@ -487,7 +527,7 @@ remote-protocol:
         - "'awsy-base"
         - "'firefox-ui"
         - "'marionette !swr | harness"
-        - "'mochitest-browser !spi !swr !nofis '-1$"
+        - "'mochitest-browser !spi !swr !nofis !repeat '-1$"
         - "'mochitest-remote !spi !swr"
         - "'platform 'reftest !swr !nofis | 'android !-lite -1$"
         - "'platform 'wdspec !swr"
@@ -507,7 +547,7 @@ sample-suites:
         - ^test- -1$ !browsertime !raptor !talos
         - ^test- !1$ !2$ !3$ !4$ !5$ !6$ !7$ !8$ !9$ !0$ !raptor !talos !components !apk !browsertime
         # Only run a single talos / raptor / browsertime suite per platform
-        - ^test- speedometer3$ | talos-g1$ | browsertime-tp6-firefox-imgur$
+        - ^test- speedometer3$ | talos-g1$ | browsertime-tp6-firefox-microsoft$
 
 sm-shell-all:
     selector: fuzzy
@@ -539,6 +579,15 @@ sm-all:
         - "!android !asan !shippable 'jsreftest"
         - "!shippable !android 'jittest"  # macosx64 jittests
 
+sm-perf:
+    selector: fuzzy
+    description: >-
+        Runs Speedometer 3, Speedometer experimental, and JetStream 3 on the
+        desktop platforms.
+    query:
+        - "^test- '-shippable/ !android 'browsertime-benchmark-firefox- jetstream3$ | speedometer3$ | speedometer-experimental$"
+    rebuild: 10
+
 webextensions:
     selector: fuzzy
     description: <-
@@ -547,13 +596,13 @@ webextensions:
         GeckoView JUnit tests are NOT run.
     paths:  # must be duplicate of test_paths, see bug 1556445
         - browser/components/extensions/test/
-        - browser/base/content/test/webextensions/
+        - browser/base/content/test/browser-webextensions/
         - mobile/shared/components/extensions/test/
         - toolkit/components/extensions/test/
         - toolkit/mozapps/extensions/test/
     test_paths:  # must be duplicate of paths, see bug 1556445
         - browser/components/extensions/test/
-        - browser/base/content/test/webextensions/
+        - browser/base/content/test/browser-webextensions/
         - mobile/shared/components/extensions/test/
         - toolkit/components/extensions/test/
         - toolkit/mozapps/extensions/test/
@@ -568,6 +617,135 @@ webgl:
         - "'mochitest-webgl"
         - "source-test-mozlint-updatebot"
         - "source-test-clang-tidy"
+
+dom-workers-storage:
+    selector: fuzzy
+    description: >-
+        Runs most of the tests of Quota Manager, IndexedDB, Cache API,
+        Web Storage and Bucket File System code across all desktop platforms
+        and Android, including mochitests, xpcshell and test-verify.
+        GeckoView JUnit tests are NOT run.
+    paths: &dom-workers-storage-paths  # must be duplicate of test_paths, see bug 1556445
+        - dom/cache/test/
+        - dom/fs/test/
+        - dom/indexedDB/test/
+        - dom/localstorage/test/
+        - dom/quota/test/
+        - dom/serviceworkers/test/
+        - dom/tests/browser/
+        - dom/tests/mochitest/localstorage/
+        - dom/tests/mochitest/sessionstorage/
+        - dom/tests/mochitest/storageevent/
+        - dom/workers/test/
+        - testing/web-platform/mozilla/tests/dom/fs/
+        - testing/web-platform/mozilla/tests/dom/indexedDB/
+        - testing/web-platform/mozilla/tests/dom/quota/
+        - testing/web-platform/tests/IndexedDB/
+        - testing/web-platform/tests/fs/
+        - testing/web-platform/tests/service-workers/
+        - testing/web-platform/tests/service-workers/cache-storage/
+        - testing/web-platform/tests/storage/
+        - testing/web-platform/tests/webstorage/
+        - testing/web-platform/tests/workers/
+    test_paths: *dom-workers-storage-paths
+    query: &dom-storage-query
+        - "!shippable !gpu !msix !trainhop !no-nv !uipc !-vt !canvas !webrtc !webgpu !webcodecs !eme"
+
+dom-storage:
+    selector: fuzzy
+    description: >-
+        Like dom-workers-storage but without Workers and Service Workers.
+        Covers Quota Manager, IndexedDB, Cache API, Web Storage and
+        Bucket File System across all desktop platforms and Android.
+        GeckoView JUnit tests are NOT run.
+    paths: &dom-storage-paths  # must be duplicate of test_paths, see bug 1556445
+        - dom/cache/test/
+        - dom/fs/test/
+        - dom/indexedDB/test/
+        - dom/localstorage/test/
+        - dom/quota/test/
+        - dom/tests/browser/
+        - dom/tests/mochitest/localstorage/
+        - dom/tests/mochitest/sessionstorage/
+        - dom/tests/mochitest/storageevent/
+        - testing/web-platform/mozilla/tests/dom/fs/
+        - testing/web-platform/mozilla/tests/dom/indexedDB/
+        - testing/web-platform/mozilla/tests/dom/quota/
+        - testing/web-platform/tests/IndexedDB/
+        - testing/web-platform/tests/fs/
+        - testing/web-platform/tests/service-workers/cache-storage/
+        - testing/web-platform/tests/storage/
+        - testing/web-platform/tests/webstorage/
+    test_paths: *dom-storage-paths
+    query: *dom-storage-query
+
+quota-manager:
+    selector: fuzzy
+    description: >-
+        Runs most of the tests of Quota Manager code across all desktop platforms
+        and Android, including mochitests, xpcshell and test-verify.
+        GeckoView JUnit tests are NOT run.
+    paths: &quota-manager-paths  # must be duplicate of test_paths, see bug 1556445
+        - dom/quota/test/
+        - testing/web-platform/mozilla/tests/dom/quota/
+        - testing/web-platform/tests/storage/
+    test_paths: *quota-manager-paths
+    query: *dom-storage-query
+
+indexedDB:
+    selector: fuzzy
+    description: >-
+        Runs most of the tests of IndexedDB code across all desktop platforms
+        and Android, including mochitests, xpcshell and test-verify.
+        GeckoView JUnit tests are NOT run.
+    paths: &indexedDB-paths  # must be duplicate of test_paths, see bug 1556445
+        - dom/indexedDB/test/
+        - testing/web-platform/mozilla/tests/dom/indexedDB/
+        - testing/web-platform/tests/IndexedDB/
+    test_paths: *indexedDB-paths
+    query: *dom-storage-query
+
+cache-api:
+    selector: fuzzy
+    description: >-
+        Runs most of the tests of Cache API code across all desktop platforms
+        and Android, including mochitests, xpcshell and test-verify.
+        GeckoView JUnit tests are NOT run.
+    paths: &cache-api-paths  # must be duplicate of test_paths, see bug 1556445
+        - dom/cache/test/
+        - testing/web-platform/tests/service-workers/cache-storage/
+    test_paths: *cache-api-paths
+    query: *dom-storage-query
+
+web-storage:
+    selector: fuzzy
+    description: >-
+        Runs most of the tests of Web Storage (localStorage & sessionStorage)
+        code across all desktop platforms and Android, including mochitests,
+        xpcshell and test-verify.
+        GeckoView JUnit tests are NOT run.
+    paths: &web-storage-paths  # must be duplicate of test_paths, see bug 1556445
+        - dom/localstorage/test/
+        - dom/tests/browser/
+        - dom/tests/mochitest/localstorage/
+        - dom/tests/mochitest/sessionstorage/
+        - dom/tests/mochitest/storageevent/
+        - testing/web-platform/tests/webstorage/
+    test_paths: *web-storage-paths
+    query: *dom-storage-query
+
+bucket-file-system:
+    selector: fuzzy
+    description: >-
+        Runs most of the tests of Bucket File System code across all desktop platforms
+        and Android, including mochitests, xpcshell and test-verify.
+        GeckoView JUnit tests are NOT run.
+    paths: &bucket-file-system-paths  # must be duplicate of test_paths, see bug 1556445
+        - dom/fs/test/
+        - testing/web-platform/mozilla/tests/dom/fs/
+        - testing/web-platform/tests/fs/
+    test_paths: *bucket-file-system-paths
+    query: *dom-storage-query
 
 webgpu:
     selector: fuzzy

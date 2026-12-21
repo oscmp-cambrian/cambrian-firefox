@@ -9,16 +9,19 @@ from marionette_driver import Wait
 from marionette_harness import MarionetteTestCase
 
 """
- Currently we expect our size after cleanup to be 98k for the current
+ Currently we expect our size after cleanup to be 128k for the current
  database schema and page sizes and constants used in this test. We
- set the threshold at 128k so the test doesn't start failing if these
+ set the threshold at 160k so the test doesn't start failing if these
  control objects/structures increase somewhat in size, but should still
  fail if we fail to delete all of the 5,000 1k files we create on disk
  as part of the test.
 """
 QM_TESTING_PREF = "dom.quotaManager.testing"
+SQLITE_ENCRYPTION_PREF = "security.storage.encryption.sqlite.enabled"
 
-EXPECTED_CACHEDIR_SIZE_AFTER_CLEANUP = 128 * 1024  # 128KB
+EXPECTED_CACHEDIR_SIZE_AFTER_CLEANUP = 160 * 1024  # 160KB
+# Encryption roughly doubles the size of caches.sqlite, 256k instead of 128k.
+ENCRYPTED_CACHEDIR_SIZE_AFTER_CLEANUP = 2 * EXPECTED_CACHEDIR_SIZE_AFTER_CLEANUP
 CACHE_ID = "data"
 
 
@@ -36,6 +39,10 @@ class CachesDeleteCleanupAtShutdownTestCase(MarionetteTestCase):
         super().setUp()
         self.marionette.restart(in_app=False, clean=True)
         self.marionette.set_pref(QM_TESTING_PREF, True)
+        # The unclean restart kills the process, so make sure the pref has
+        # reached prefs.js instead of relying on the delayed async save.
+        with self.marionette.using_context("chrome"):
+            self.marionette.execute_script("Services.prefs.savePrefFile(null);")
 
     def tearDown(self):
         self.marionette.restart(in_app=False, clean=True)
@@ -105,6 +112,11 @@ class CachesDeleteCleanupAtShutdownTestCase(MarionetteTestCase):
                 )
         return bodyCount
 
+    def expectedSizeAfterCleanup(self):
+        if self.marionette.get_pref(SQLITE_ENCRYPTION_PREF):
+            return ENCRYPTED_CACHEDIR_SIZE_AFTER_CLEANUP
+        return EXPECTED_CACHEDIR_SIZE_AFTER_CLEANUP
+
     def countBodies(self):
         profile = self.marionette.instance.profile.profile
         originDir = (
@@ -167,7 +179,17 @@ class CachesDeleteCleanupAtShutdownTestCase(MarionetteTestCase):
         )
 
         print(f"Usage = {usage} and number of orphaned bodies = {self.countBodies()}")
-        return usage < EXPECTED_CACHEDIR_SIZE_AFTER_CLEANUP
+        return usage < self.expectedSizeAfterCleanup()
+
+    # The freed database pages are only vacuumed when the Cache connection
+    # closes, which happens once the Cache object from openCache is collected.
+    def releaseCacheAndCheck(self, beforeUsage):
+        self.marionette.execute_script(
+            "Components.utils.forceGC(); Components.utils.forceCC();",
+            sandbox="system",
+            new_sandbox=False,
+        )
+        return self.afterCleanupClosure(self.getUsage() - beforeUsage)
 
     def test_ensure_cache_cleanup_after_clean_restart(self):
         self.marionette.navigate(
@@ -176,14 +198,14 @@ class CachesDeleteCleanupAtShutdownTestCase(MarionetteTestCase):
         beforeUsage = self.getUsage()
 
         def ensureCleanCallback():
+            self.openCache()
             Wait(self.marionette, interval=1, timeout=60).until(
-                lambda _: self.afterCleanupClosure(self.getUsage() - beforeUsage),
+                lambda _: self.releaseCacheAndCheck(beforeUsage),
                 message="Cache directory is not cleaned up properly",
             )
 
             return (
-                abs(beforeUsage - self.getUsage())
-                <= EXPECTED_CACHEDIR_SIZE_AFTER_CLEANUP
+                abs(beforeUsage - self.getUsage()) <= self.expectedSizeAfterCleanup()
                 and self.ensureCleanDirectory()
             )
 
@@ -207,13 +229,12 @@ class CachesDeleteCleanupAtShutdownTestCase(MarionetteTestCase):
 
             self.openCache()
             Wait(self.marionette, interval=1, timeout=60).until(
-                lambda _: self.afterCleanupClosure(self.getUsage() - beforeUsage),
+                lambda _: self.releaseCacheAndCheck(beforeUsage),
                 message="Cache directory is not cleaned up properly",
             )
 
             return (
-                abs(beforeUsage - self.getUsage())
-                <= EXPECTED_CACHEDIR_SIZE_AFTER_CLEANUP
+                abs(beforeUsage - self.getUsage()) <= self.expectedSizeAfterCleanup()
                 and self.ensureCleanDirectory()
             )
 

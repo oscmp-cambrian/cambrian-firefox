@@ -3,7 +3,14 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /**
- * @import { EngineResponses, EngineRequests, ChunkResponse, EngineFeatureIds } from "../ml.d.ts"
+ * @import {
+ *   ChunkResponse,
+ *   EngineCreationInterception,
+ *   EngineCreationInterceptionOptions,
+ *   EngineFeatureIds,
+ *   EngineRequests,
+ *   EngineResponses,
+ * } from "../ml.d.ts"
  */
 
 /**
@@ -21,8 +28,13 @@
  * @import { PageExtractorParent } from "../../pageextractor/PageExtractorParent.sys.mjs"
  */
 
+import { PipelineOptions } from "chrome://global/content/ml/EngineProcess.sys.mjs";
+import { MLEngineParent } from "moz-src:///toolkit/components/ml/actors/MLEngineParent.sys.mjs";
+import { createFileUrl } from "chrome://global/content/ml/Utils.sys.mjs";
+import { TextGenerationEngine } from "moz-src:///toolkit/components/ml/textgeneration/TextGenerationEngine.sys.mjs";
 import { BrowserTestUtils } from "resource://testing-common/BrowserTestUtils.sys.mjs";
 import { HttpServer } from "resource://testing-common/httpd.sys.mjs";
+import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 
 /**
  * @param {TemplateStringsArray} strings
@@ -45,6 +57,191 @@ const EXTRA_RESPONSE_ARGS = {
   resourcesBefore: { cpuTime: null, memory: null },
   resourcesAfter: { cpuTime: null, memory: null },
 };
+
+/**
+ * @type {Map<string, {
+ *   expectedOptions: Partial<PipelineOptions>,
+ *   overrides: Partial<PipelineOptions>,
+ *   resolve: (creation: EngineCreationInterception) => void,
+ *   reject: (reason: unknown) => void,
+ * }>}
+ */
+const engineCreationInterceptors = new Map();
+
+/** @type {MLEngineParent["getEngine"] | null} */
+let originalGetEngine = null;
+
+/** @type {typeof TextGenerationEngine.create | null} */
+let originalCreateTextGenerationEngine = null;
+
+/**
+ * Restores production engine creation.
+ *
+ * @returns {void}
+ */
+function restoreEngineCreation() {
+  if (!originalGetEngine) {
+    return;
+  }
+
+  MLEngineParent.prototype.getEngine = originalGetEngine;
+  TextGenerationEngine.create = originalCreateTextGenerationEngine;
+  originalGetEngine = null;
+  originalCreateTextGenerationEngine = null;
+}
+
+/**
+ * Intercepts an armed engine creation and passes unrelated requests through.
+ *
+ * @param {PipelineOptions} pipelineOptions - The requested engine options.
+ * @param {(pipelineOptions: PipelineOptions) => Promise<any>} create - Creates
+ *   the production engine from the given options.
+ * @returns {Promise<any>} The production engine.
+ */
+async function createEngineWithInterception(pipelineOptions, create) {
+  const { featureId } = pipelineOptions;
+  const interceptor = engineCreationInterceptors.get(featureId);
+
+  if (!interceptor) {
+    return create(pipelineOptions);
+  }
+
+  engineCreationInterceptors.delete(featureId);
+
+  const { expectedOptions, overrides, resolve, reject } = interceptor;
+  const start = ChromeUtils.now();
+
+  try {
+    if (!engineCreationInterceptors.size) {
+      restoreEngineCreation();
+    }
+
+    for (const [name, expectedValue] of Object.entries(expectedOptions)) {
+      const actualValue = pipelineOptions[name];
+
+      if (actualValue !== expectedValue) {
+        throw new Error(
+          `Expected engine option "${name}" for "${featureId}" to be ${JSON.stringify(expectedValue)}, got ${JSON.stringify(actualValue)}.`
+        );
+      }
+    }
+
+    const overriddenOptions = new PipelineOptions(pipelineOptions);
+    overriddenOptions.updateOptions(overrides);
+
+    const engine = await create(overriddenOptions);
+
+    resolve({ engine, start, end: ChromeUtils.now() });
+
+    return engine;
+  } catch (error) {
+    reject(error);
+
+    throw error;
+  }
+}
+
+/**
+ * Intercepts armed engine creations in the inference process.
+ *
+ * @this {MLEngineParent}
+ * @param {Parameters<MLEngineParent["getEngine"]>[0]} params - The engine
+ *   creation parameters.
+ * @returns {ReturnType<MLEngineParent["getEngine"]>} The production engine.
+ */
+function getEngineWithInterception(params) {
+  const getEngine = originalGetEngine;
+
+  return createEngineWithInterception(params.pipelineOptions, pipelineOptions =>
+    getEngine.call(this, { ...params, pipelineOptions })
+  );
+}
+
+/**
+ * Intercepts armed engine creations in the HWInference process.
+ *
+ * @param {PipelineOptions} pipelineOptions - The requested engine options.
+ * @param {Parameters<typeof TextGenerationEngine.create>[1]} notificationsCallback
+ *   - Receives creation progress notifications.
+ * @param {AbortSignal} [abortSignal] - Cancels the model download.
+ * @returns {ReturnType<typeof TextGenerationEngine.create>} The production
+ *   engine.
+ */
+function createTextGenerationEngineWithInterception(
+  pipelineOptions,
+  notificationsCallback,
+  abortSignal
+) {
+  const create = originalCreateTextGenerationEngine;
+
+  return createEngineWithInterception(pipelineOptions, options =>
+    create.call(
+      TextGenerationEngine,
+      options,
+      notificationsCallback,
+      abortSignal
+    )
+  );
+}
+
+/**
+ * Observes the next engine creation with the given feature ID.
+ *
+ * @param {string} featureId - The expected feature ID.
+ * @param {EngineCreationInterceptionOptions} [config={}] - The interception
+ *   options.
+ * @param {Partial<PipelineOptions>} [config.expectedOptions={}] -
+ *   Engine-creation options to assert against.
+ * @param {Partial<PipelineOptions>} [config.overrides={}] - Engine-creation
+ *   options to override.
+ * @returns {Promise<EngineCreationInterception>} The observed creation.
+ */
+function interceptEngineCreation(
+  featureId,
+  { expectedOptions = {}, overrides = {} } = {}
+) {
+  if (engineCreationInterceptors.has(featureId)) {
+    throw new Error(
+      `An engine creation interceptor is already armed for "${featureId}".`
+    );
+  }
+
+  if (!originalGetEngine) {
+    originalGetEngine = MLEngineParent.prototype.getEngine;
+    MLEngineParent.prototype.getEngine = getEngineWithInterception;
+    originalCreateTextGenerationEngine = TextGenerationEngine.create;
+    TextGenerationEngine.create = createTextGenerationEngineWithInterception;
+  }
+
+  const { promise, resolve, reject } = Promise.withResolvers();
+
+  engineCreationInterceptors.set(featureId, {
+    expectedOptions,
+    overrides,
+    resolve,
+    reject,
+  });
+
+  return promise;
+}
+
+/**
+ * Stops interception and verifies that every armed feature was observed.
+ *
+ * @returns {void}
+ * @throws {Error} If an engine creation remains armed.
+ */
+function cleanupEngineCreationInterceptions() {
+  const armedFeatureIds = Array.from(engineCreationInterceptors.keys());
+  engineCreationInterceptors.clear();
+  restoreEngineCreation();
+
+  if (armedFeatureIds.length) {
+    throw new Error(
+      `Engine creation interceptors were still armed for: ${armedFeatureIds.join(", ")}.`
+    );
+  }
+}
 
 /**
  * Start a server and return the URL for one of its registered paths.
@@ -108,6 +305,49 @@ function createServer(markup, code) {
 }
 
 /**
+ * @typedef {object} MockModelHubFileSpec
+ * @property {string} model - Model name, e.g. "acme/bert".
+ * @property {string} revision - Model revision, e.g. "main".
+ * @property {string} file - Path within the revision, e.g. "onnx/model.onnx".
+ * @property {string | Uint8Array} [content] - The body to serve. Strings are
+ *   encoded as UTF-8. Defaults to an empty body.
+ * @property {string} [etag] - The ETag to serve. Defaults to an opaque token with
+ *   no relationship to the body, since a real hub's ETag covers the representation
+ *   it transfers rather than the bytes the client stores.
+ * @property {number} [failTimes] - Serve `failStatus` for this many requests before
+ *   serving the body.
+ * @property {number} [failStatus] - Status to serve while failing. Default 500.
+ * @property {number} [failAfterBytes] - Advertise the full Content-Length, then
+ *   stream the body in chunks and drop the connection once this many bytes have
+ *   been sent. Models a transfer that dies partway through: the client sees
+ *   real progress and then a partial-transfer error, rather than a short file.
+ *   Must be a positive multiple of 16384 below the body length; setFile throws
+ *   otherwise rather than rounding to a different interruption point.
+ * @property {number} [pauseAfterBytes] - Send only this many bytes, then hold
+ *   the connection open until resumeAfterPause() is called. Cannot be
+ *   combined with failAfterBytes.
+ */
+
+/**
+ * @typedef {object} MockModelHubEntry
+ * @property {Uint8Array} bytes
+ * @property {string} etag
+ * @property {number} failTimes
+ * @property {number} failStatus
+ * @property {?number} failAfterBytes
+ * @property {?number} pauseAfterBytes
+ * @property {?PromiseWithResolvers<void>} pauseGate
+ * @property {number} attempts - Drives `failTimes`. Assertions should use
+ *   requestCount() instead, which counts 404s and survives removeFile().
+ */
+
+/**
+ * @typedef {object} MockModelHubRequest
+ * @property {string} method
+ * @property {string} path
+ */
+
+/**
  * Mock an LLM with artificial calls. This is useful for testing various user flows when
  * you want a deterministic response from the language model. Just swap out your chat
  * engine instance with this one.
@@ -121,6 +361,9 @@ export class MockLLMEngine {
 
   /** @type {Map<number, MockedRequest>} */
   #runRequests = new Map();
+
+  /** @type {Set<Function>} */
+  #runRequestWaiters = new Set();
 
   get runRequests() {
     if (!Cu.isInAutomation) {
@@ -142,6 +385,37 @@ export class MockLLMEngine {
       throw new Error("There is no next request for the MockLLMEngine.");
     }
     return value;
+  }
+
+  /**
+   * Wait until the engine has a pending run request.
+   *
+   * @returns {Promise<void>}
+   */
+  async waitForRunRequest() {
+    if (!Cu.isInAutomation) {
+      throw new Error(
+        "The MockLLMEngine#waitForRunRequest method must only be used in automation."
+      );
+    }
+    if (this.#runRequests.size) {
+      return;
+    }
+
+    const { promise, resolve } = Promise.withResolvers();
+    this.#runRequestWaiters.add(resolve);
+    try {
+      await promise;
+    } finally {
+      this.#runRequestWaiters.delete(resolve);
+    }
+  }
+
+  #notifyRunRequestWaiters() {
+    for (const resolve of this.#runRequestWaiters) {
+      resolve();
+    }
+    this.#runRequestWaiters.clear();
   }
 
   /**
@@ -178,15 +452,40 @@ export class MockLLMEngine {
   }
 
   /**
+   * Fail a pending request with the given error, as the engine would when the
+   * service rejects the call. This is only available from tests.
+   *
+   * @param {number} requestId
+   * @param {any} error
+   */
+  reject(requestId, error) {
+    if (!Cu.isInAutomation) {
+      throw new Error(
+        "The MockLLMEngine#reject method must only be used in automation."
+      );
+    }
+
+    const runRequest = this.#runRequests.get(requestId);
+    this.#runRequests.delete(requestId);
+    if (!runRequest) {
+      throw new Error("Could not find a request with that id");
+    }
+    runRequest.reject(error);
+  }
+
+  /**
    * Run the inference request with a MockedResponse. If the mocked response is a string
    * then the it is transformed into a structured response. If the mocked response is
    * an array of strings the response is concatenated. The array of strings gets turned
    * into a chunks only in the runWithGenerator method.
    *
    * @param {EngineRequests[FeatureID]} request
+   * @param {object} [options]
+   * @param {AbortSignal} [options.signal]
    * @returns {Promise<EngineResponses["chat"]>}
    */
-  async run(request) {
+  async run(request, { signal } = {}) {
+    signal?.throwIfAborted();
     const requestId = this.#nextRequestId++;
 
     /**
@@ -197,7 +496,18 @@ export class MockLLMEngine {
      */
     const { promise, resolve, reject } = Promise.withResolvers();
     this.#runRequests.set(requestId, { request, resolve, reject });
-    const response = await promise;
+    const onAbort = () => {
+      this.#runRequests.delete(requestId);
+      reject(signal.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.#notifyRunRequestWaiters();
+    let response;
+    try {
+      response = await promise;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
 
     if (typeof response === "string") {
       return { finalOutput: response, ...EXTRA_RESPONSE_ARGS };
@@ -240,6 +550,7 @@ export class MockLLMEngine {
     // For manual testing without mockResponse, store the request and wait for respond()
     const { resolve, reject, promise } = Promise.withResolvers();
     this.#runRequests.set(requestId, { request, resolve, reject });
+    this.#notifyRunRequestWaiters();
 
     // Wait for respond() to be called with a response
     const response = await promise;
@@ -294,6 +605,37 @@ export class MockLLMEngine {
  */
 export const MLTestUtils = {
   MockLLMEngine,
+
+  cleanupEngineCreationInterceptions,
+  interceptEngineCreation,
+
+  /**
+   * Runs `run` once per process that can serve llama.cpp: the inference
+   * content process, then the HWInference utility process. Call it from a
+   * task whose assertions hold whichever process served it; a task that
+   * asserts something specific to one of them stays on that one.
+   *
+   * @param {(hwInference: boolean) => Promise<void>} run
+   */
+  async runOnBothInferenceProcesses(run) {
+    const pref = "browser.ml.llama.hwInference";
+    const hadUserValue = Services.prefs.prefHasUserValue(pref);
+    const previous = Services.prefs.getBoolPref(pref, false);
+    try {
+      for (const hwInference of [false, true]) {
+        const where = hwInference ? "HWInference utility" : "inference content";
+        dump(`runOnBothInferenceProcesses | in the ${where} process\n`);
+        Services.prefs.setBoolPref(pref, hwInference);
+        await run(hwInference);
+      }
+    } finally {
+      if (hadUserValue) {
+        Services.prefs.setBoolPref(pref, previous);
+      } else {
+        Services.prefs.clearUserPref(pref);
+      }
+    }
+  },
 
   /**
    * Gather just the text for the chunked response to an LLM call.
@@ -628,6 +970,321 @@ export const MLTestUtils = {
        */
       // eslint-disable-next-line sdl/no-insecure-url
       origin: `http://${primaryHost}:${primaryPort}`,
+    };
+  },
+
+  /**
+   * Serve a ModelHub over a local http server for a realistic testing environment.
+   *
+   * Example usage:
+   *   const hub = MLTestUtils.createMockModelHub();
+   *   hub.setFile({
+   *     model: "acme/bert",
+   *     revision: "main",
+   *     file: "config.json",
+   *     content: JSON.stringify({ hidden_size: 768 }),
+   *   });
+   *   const modelHub = new ModelHub({
+   *     rootUrl: hub.rootUrl,
+   *     urlTemplate: hub.urlTemplate,
+   *   });
+   *   // ...exercise the download, then assert it only hit the network once:
+   *   Assert.equal(
+   *     hub.requestCount({ model: "acme/bert", revision: "main", file: "config.json", method: "GET" }),
+   *     1
+   *   );
+   *   await hub.cleanup();
+   */
+  createMockModelHub() {
+    const urlTemplate = "{model}/resolve/{revision}";
+
+    // The granularity at which an interrupted body is streamed, and therefore
+    // the granularity failAfterBytes is validated against.
+    const interruptChunkSize = 16 * 1024;
+
+    const server = new HttpServer();
+    server.start(-1);
+    const { primaryHost, primaryPort } = server.identity;
+    // eslint-disable-next-line sdl/no-insecure-url
+    const rootUrl = `http://${primaryHost}:${primaryPort}`;
+
+    // primaryHost is "localhost", which ModelHub's URLChecker always allows, so
+    // tests do not need MOZ_ALLOW_EXTERNAL_ML_HUB.
+
+    let etagCounter = 0;
+
+    /** @type {Map<string, MockModelHubEntry>} */
+    const entries = new Map();
+
+    /** @type {MockModelHubRequest[]} */
+    const requests = [];
+
+    /**
+     * The request path ModelHub would use for a file, derived through the same
+     * code production uses.
+     *
+     * @param {object} triple
+     * @param {string} triple.model
+     * @param {string} triple.revision
+     * @param {string} triple.file
+     * @returns {string}
+     */
+    function pathFor({ model, revision, file }) {
+      return new URL(
+        createFileUrl({ model, revision, file, rootUrl, urlTemplate })
+      ).pathname;
+    }
+
+    /** @type {nsIHttpRequestHandler} */
+    const handler = (request, response) => {
+      requests.push({ method: request.method, path: request.path });
+
+      const entry = entries.get(request.path);
+      if (!entry) {
+        response.setStatusLine(request.httpVersion, 404, "Not Found");
+        return;
+      }
+
+      entry.attempts++;
+
+      if (entry.attempts <= entry.failTimes) {
+        response.setStatusLine(request.httpVersion, entry.failStatus, "");
+        return;
+      }
+
+      const isHead = request.method === "HEAD";
+      const failAfterBytes = isHead ? null : entry.failAfterBytes;
+      const pauseAfterBytes = isHead ? null : entry.pauseAfterBytes;
+      const interrupted = failAfterBytes !== null;
+      const paused = pauseAfterBytes !== null;
+
+      // httpd.js overwrites Content-Length with the real body length on any
+      // non-async response, so the cases that need a Content-Length which
+      // disagrees with the body have to go through processAsync.
+      if (isHead || interrupted || paused) {
+        response.processAsync();
+      }
+
+      response.setStatusLine(request.httpVersion, 200, "");
+      response.setHeader("ETag", entry.etag);
+
+      if (isHead || interrupted || paused) {
+        response.setHeader("Content-Length", String(entry.bytes.length));
+      }
+
+      /** @param {Uint8Array} chunk */
+      const write = chunk => {
+        if (!chunk.length) {
+          return;
+        }
+        const binaryOutputStream = Cc[
+          "@mozilla.org/binaryoutputstream;1"
+        ].createInstance(Ci.nsIBinaryOutputStream);
+        binaryOutputStream.setOutputStream(response.bodyOutputStream);
+        binaryOutputStream.writeByteArray(
+          /**
+           * @type {any} - The type expects a number[], while we are passing a Uint8Array.
+           */ (chunk)
+        );
+      };
+
+      if (isHead) {
+        response.finish();
+        return;
+      }
+
+      if (interrupted) {
+        let offset = 0;
+        const pump = () => {
+          if (offset === failAfterBytes) {
+            response.finish();
+            return;
+          }
+          const end = offset + interruptChunkSize;
+          write(entry.bytes.subarray(offset, end));
+          offset = end;
+          setTimeout(pump, 0);
+        };
+        pump();
+        return;
+      }
+
+      if (paused) {
+        write(entry.bytes.subarray(0, pauseAfterBytes));
+        entry.pauseGate ??= Promise.withResolvers();
+        entry.pauseGate.promise.then(() => {
+          // An aborted client may already be gone by the time this resumes, so wrap
+          // everything in try/catch blocks.
+          try {
+            write(entry.bytes.subarray(pauseAfterBytes));
+          } catch {}
+          try {
+            response.finish();
+          } catch {}
+        });
+        return;
+      }
+
+      write(entry.bytes);
+    };
+
+    server.registerPrefixHandler("/", handler);
+
+    return {
+      /** @type {string} */
+      rootUrl,
+
+      /** @type {string} */
+      urlTemplate,
+
+      /**
+       * Define a file on the hub.
+       *
+       * @param {MockModelHubFileSpec} spec
+       * @returns {{url: string, etag: string, size: number, contentHash: string}}
+       *   `contentHash` is the SHA-256 of the body, for tests asserting against
+       *   the digest of what gets stored. It is not the ETag.
+       */
+      setFile(spec) {
+        const {
+          model,
+          revision,
+          file,
+          content = "",
+          failTimes = 0,
+          failStatus = 500,
+          failAfterBytes = null,
+          pauseAfterBytes = null,
+        } = spec;
+
+        // Checked by typeof rather than `instanceof Uint8Array`, which is false
+        // for a typed array constructed in the caller's global.
+        const bytes =
+          typeof content === "string"
+            ? new TextEncoder().encode(content)
+            : content;
+
+        if (
+          failAfterBytes !== null &&
+          (failAfterBytes <= 0 ||
+            failAfterBytes >= bytes.length ||
+            failAfterBytes % interruptChunkSize !== 0)
+        ) {
+          throw new Error(
+            `failAfterBytes must be a positive multiple of ${interruptChunkSize} ` +
+              `below the ${bytes.length}-byte body, so the interruption point is ` +
+              `exact. Got ${failAfterBytes}.`
+          );
+        }
+        if (
+          pauseAfterBytes !== null &&
+          (pauseAfterBytes <= 0 || pauseAfterBytes >= bytes.length)
+        ) {
+          throw new Error(
+            `pauseAfterBytes must be a positive number below the ${bytes.length}-byte ` +
+              `body, so there is a remainder to resume. Got ${pauseAfterBytes}.`
+          );
+        }
+        if (failAfterBytes !== null && pauseAfterBytes !== null) {
+          throw new Error(
+            "failAfterBytes and pauseAfterBytes cannot be combined."
+          );
+        }
+        const etag = spec.etag ?? `"mock-etag-${++etagCounter}"`;
+
+        const hasher = Cc["@mozilla.org/security/hash;1"].createInstance(
+          Ci.nsICryptoHash
+        );
+        hasher.init(Ci.nsICryptoHash.SHA256);
+        hasher.update(bytes, bytes.length);
+
+        // finish(false) hands back the raw digest with one byte per code unit.
+        const digest = hasher.finish(false);
+        let contentHash = "";
+        for (let i = 0; i < digest.length; i++) {
+          contentHash += digest.charCodeAt(i).toString(16).padStart(2, "0");
+        }
+
+        entries.set(pathFor({ model, revision, file }), {
+          bytes,
+          etag,
+          failTimes,
+          failStatus,
+          failAfterBytes,
+          pauseAfterBytes,
+          pauseGate: null,
+          attempts: 0,
+        });
+
+        return {
+          url: createFileUrl({ model, revision, file, rootUrl, urlTemplate }),
+          etag,
+          size: bytes.length,
+          contentHash,
+        };
+      },
+
+      /**
+       * Remove a file, so the hub answers 404 for it.
+       *
+       * @param {object} triple
+       * @param {string} triple.model
+       * @param {string} triple.revision
+       * @param {string} triple.file
+       * @returns {boolean} Whether the file was defined.
+       */
+      removeFile({ model, revision, file }) {
+        return entries.delete(pathFor({ model, revision, file }));
+      },
+
+      /**
+       * Send the rest of a body paused by `pauseAfterBytes`.
+       *
+       * @param {object} triple
+       * @param {string} triple.model
+       * @param {string} triple.revision
+       * @param {string} triple.file
+       */
+      resumeAfterPause({ model, revision, file }) {
+        const entry = entries.get(pathFor({ model, revision, file }));
+        if (!entry || entry.pauseAfterBytes === null) {
+          throw new Error("That file has no pauseAfterBytes to resume.");
+        }
+        entry.pauseGate ??= Promise.withResolvers();
+        entry.pauseGate.resolve();
+      },
+
+      /**
+       * How many times a file was requested. Reads the request log rather than
+       * per-file state, so it also counts requests the hub answered with a 404.
+       *
+       * @param {object} query
+       * @param {string} query.model
+       * @param {string} query.revision
+       * @param {string} query.file
+       * @param {string} [query.method] - Restrict to one method, e.g. "GET" or
+       *   "HEAD". Counts every method when omitted.
+       * @returns {number}
+       */
+      requestCount({ model, revision, file, method }) {
+        const path = pathFor({ model, revision, file });
+        return requests.filter(
+          request =>
+            request.path === path &&
+            (method === undefined || request.method === method)
+        ).length;
+      },
+
+      /**
+       * @returns {Promise<void>}
+       */
+      async cleanup() {
+        // Clean up any unresolved pause gates.
+        for (const entry of entries.values()) {
+          entry.pauseGate?.resolve();
+        }
+        await new Promise(resolve => server.stop(resolve));
+      },
     };
   },
 };

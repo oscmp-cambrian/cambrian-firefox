@@ -3,11 +3,13 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use crate::{
+    component_config::SyncEngine,
     config::{Application, ReleaseChannel, TeamConfig, Unit},
     schema::{
         CustomVariable, Dashboard, DashboardBuilder, DataLink, Datasource, FieldConfig,
-        FieldConfigCustom, FieldConfigDefaults, GridPos, LogOptions, LogPanel, Panel,
-        ScaleDistribution, Target, TextPanel, TimeSeriesPanel, Transformation,
+        FieldConfigCustom, FieldConfigDefaults, FieldConfigOverride, FieldConfigOverrideMatcher,
+        GridPos, LogOptions, LogPanel, Panel, ScaleDistribution, Target, TextPanel,
+        TimeSeriesPanel, Transformation,
     },
     sql::Query,
     util::{Join, UrlBuilder},
@@ -45,7 +47,7 @@ pub fn add_to_main_dashboard(builder: &mut DashboardBuilder, config: &TeamConfig
 pub fn extra_dashboard(config: &TeamConfig) -> Result<Dashboard> {
     let mut builder = DashboardBuilder::new(
         format!("{} - Sync Details", config.team_name),
-        format!("{}-sync-extra", config.team_slug()),
+        config.details_slug(),
     );
     builder.add_application_variable(config)?;
     builder.add_channel_variable();
@@ -176,6 +178,7 @@ fn overview_panel(
     metric: SyncMetric,
 ) -> Panel {
     if application == Application::Ios && channel == ReleaseChannel::Nightly {
+        // iOs doesn't have a nightly
         return TextPanel {
             content: "## N/A".into(),
             mode: "markdown".into(),
@@ -185,6 +188,14 @@ fn overview_panel(
     }
 
     let column_name = metric.column_name();
+    let all_engines = all_engines(config);
+    let engine_matches: Vec<String> = config.components.iter()
+        .flat_map(|c| c.sync_engines().iter().map(|e| (c.slug(), e.to_string())))
+        .map(|(component, engine)| {
+            format!("(engine_name = '{engine}' AND '{component}' IN (SELECT * FROM UNNEST(SPLIT('${{components:csv}}', ','))))")
+        })
+        .collect();
+
     let query = Query {
         select: vec![
             "TIMESTAMP(submission_date) as time".into(),
@@ -201,11 +212,23 @@ fn overview_panel(
                 Application::Android => "application = 'firefox-android'",
             }
             .into(),
-            engine_where_clause(config),
+            engine_matches.join(" OR "),
         ],
         order_by: Some("time".into()),
         ..Query::default()
     };
+
+    let mut color_overrides = vec![];
+    for engine in all_engines.iter() {
+        // Use the SyncEngine discriminant to keep colors consistent across all panels (SYNC-5459)
+        color_overrides.push(FieldConfigOverride {
+            matcher: FieldConfigOverrideMatcher {
+                id: "byName".into(),
+                options: engine.to_string(),
+            },
+            properties: vec![engine.dashboard_color()],
+        });
+    }
 
     Panel::from(TimeSeriesPanel {
         title: application.display_name(channel),
@@ -217,7 +240,7 @@ fn overview_panel(
         field_config: FieldConfig {
             defaults: FieldConfigDefaults {
                 links: vec![DataLink {
-                    url: UrlBuilder::new_dashboard(format!("{}-sync-extra", config.team_slug()))
+                    url: UrlBuilder::new_dashboard(config.details_slug())
                         .with_time_range_param()
                         .with_param("var-application", application.slug())
                         .with_param("var-channel", channel.to_string())
@@ -230,6 +253,7 @@ fn overview_panel(
                 custom: metric.field_config_custom(),
                 unit: metric.unit(),
             },
+            overrides: color_overrides,
         },
         transformations: vec![
             Transformation::PartitionByValues {
@@ -282,6 +306,7 @@ fn details_dash_count_panel(title: &str, metric: SyncMetric) -> Panel {
                 custom: metric.field_config_custom(),
                 unit: metric.unit(),
             },
+            ..FieldConfig::default()
         },
         ..TimeSeriesPanel::default()
     }
@@ -392,36 +417,42 @@ WHERE
         config
             .components
             .iter()
-            .flat_map(|c| c.sync_engines())
-            // filter out desktop-only engines
-            .filter(|c| **c != "rust-logins")
-            .flat_map(|engine_name| {
-                [
-                    format!(
-                        "\
-    SELECT
-        'firefox_android' as application,
-        '{engine_name}' as engine_name,
-        normalized_channel,
-        failure_reason.key as error,
-        failure_reason.value as details,
-        submission_timestamp
-    FROM mozdata.fenix.{engine_name}_sync
-    CROSS JOIN UNNEST(metrics.labeled_string.{engine_name}_sync_v2_failure_reason) as failure_reason"
-                    ),
-                    format!(
-                        "\
-    SELECT
-        'firefox_ios' as application,
-        '{engine_name}' as engine_name,
-        normalized_channel,
-        failure_reason.key as error,
-        failure_reason.value as details,
-        submission_timestamp
-    FROM mozdata.firefox_ios.{engine_name}_sync
-    CROSS JOIN UNNEST(metrics.labeled_string.{engine_name}_sync_v2_failure_reason) as failure_reason"
-                    ),
-                ]
+            .flat_map(|c| c.sync_engines_for_android())
+            .map(|engine| {
+                let table_prefix = engine.to_string().replace("-", "_");
+                format!(
+                    "\
+SELECT
+    'firefox_android' as application,
+    '{engine}' as engine_name,
+    normalized_channel,
+    failure_reason.key as error,
+    failure_reason.value as details,
+    submission_timestamp
+FROM mozdata.fenix.{table_prefix}_sync
+CROSS JOIN UNNEST(metrics.labeled_string.{table_prefix}_sync_v2_failure_reason) as failure_reason"
+                )
+            }),
+    );
+    queries.extend(
+        config
+            .components
+            .iter()
+            .flat_map(|c| c.sync_engines_for_ios())
+            .map(|engine| {
+                let table_prefix = engine.to_string().replace("-", "_");
+                format!(
+                    "\
+SELECT
+    'firefox_ios' as application,
+    '{engine}' as engine_name,
+    normalized_channel,
+    failure_reason.key as error,
+    failure_reason.value as details,
+    submission_timestamp
+FROM mozdata.firefox_ios.{table_prefix}_sync
+CROSS JOIN UNNEST(metrics.labeled_string.{table_prefix}_sync_v2_failure_reason) as failure_reason"
+                )
             }),
     );
 
@@ -443,16 +474,16 @@ fn sync_legacy_dashboard_panel() -> Panel {
     .into()
 }
 
-fn engine_where_clause(config: &TeamConfig) -> String {
+fn all_engines(config: &TeamConfig) -> Vec<SyncEngine> {
     let mut engines: Vec<_> = config
         .components
         .iter()
         .flat_map(|c| c.sync_engines())
-        .map(|e| format!("'{e}'"))
+        .cloned()
         .collect();
     engines.sort_unstable();
     engines.dedup();
-    format!("engine_name IN ({})", engines.join(", "))
+    engines
 }
 
 /// Subquery that combines the desktop and mobile ETL tables

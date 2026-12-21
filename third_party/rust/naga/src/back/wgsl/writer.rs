@@ -257,9 +257,7 @@ impl<W: Write> Writer<W> {
                     ]
                 }
             };
-            self.write_attributes(&attributes)?;
-            // Add a newline after attribute
-            writeln!(self.out)?;
+            self.write_attributes_line(&attributes)?;
 
             let func_ctx = back::FunctionCtx {
                 ty: back::FunctionType::EntryPoint(index as u16),
@@ -300,6 +298,7 @@ impl<W: Write> Writer<W> {
             ray_tracing_pipeline: bool,
             per_vertex: bool,
             binding_array: bool,
+            debug_printf: bool,
         }
         let mut needed = RequiredEnabled {
             mesh_shaders: module.uses_mesh_shaders(),
@@ -344,7 +343,9 @@ impl<W: Write> Writer<W> {
                 | crate::BuiltIn::RayTmin
                 | crate::BuiltIn::RayTCurrentMax
                 | crate::BuiltIn::ObjectToWorld
-                | crate::BuiltIn::WorldToObject,
+                | crate::BuiltIn::WorldToObject
+                | crate::BuiltIn::HitKind
+                | crate::BuiltIn::HitBarycentrics,
             ) => {
                 needed.ray_tracing_pipeline = true;
             }
@@ -430,6 +431,8 @@ impl<W: Write> Writer<W> {
             needed.ray_tracing_pipeline = true;
         }
 
+        needed.debug_printf = module.uses_debug_printf();
+
         // Write required declarations
         let mut any_written = false;
         if needed.f16 {
@@ -472,8 +475,16 @@ impl<W: Write> Writer<W> {
             writeln!(self.out, "enable wgpu_ray_tracing_pipeline;")?;
             any_written = true;
         }
+        if module.uses_invocation_reorder() {
+            writeln!(self.out, "enable wgpu_ray_tracing_invocation_reorder;")?;
+            any_written = true;
+        }
         if needed.per_vertex {
             writeln!(self.out, "enable wgpu_per_vertex;")?;
+            any_written = true;
+        }
+        if needed.debug_printf {
+            writeln!(self.out, "enable wgpu_debug_printf;")?;
             any_written = true;
         }
         if any_written {
@@ -579,15 +590,17 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    /// Helper method to write a attribute
-    fn write_attributes(&mut self, attributes: &[Attribute]) -> BackendResult {
+    /// Helper method to write an attribute.
+    ///
+    /// Write `attributes` to `out`, with each one followed by a trailing space.
+    fn write_attributes_to(out: &mut impl Write, attributes: &[Attribute]) -> BackendResult {
         for attribute in attributes {
             match *attribute {
-                Attribute::Location(id) => write!(self.out, "@location({id}) ")?,
-                Attribute::BlendSrc(blend_src) => write!(self.out, "@blend_src({blend_src}) ")?,
+                Attribute::Location(id) => write!(out, "@location({id}) ")?,
+                Attribute::BlendSrc(blend_src) => write!(out, "@blend_src({blend_src}) ")?,
                 Attribute::BuiltIn(builtin_attrib) => {
                     let builtin = builtin_attrib.to_wgsl_if_implemented()?;
-                    write!(self.out, "@builtin({builtin}) ")?;
+                    write!(out, "@builtin({builtin}) ")?;
                 }
                 Attribute::Stage(shader_stage) => {
                     let stage_str = match shader_stage {
@@ -603,46 +616,62 @@ impl<W: Write> Writer<W> {
                         ShaderStage::Miss => "miss",
                     };
 
-                    write!(self.out, "@{stage_str} ")?;
+                    write!(out, "@{stage_str} ")?;
                 }
                 Attribute::WorkGroupSize(size) => {
                     write!(
-                        self.out,
+                        out,
                         "@workgroup_size({}, {}, {}) ",
                         size[0], size[1], size[2]
                     )?;
                 }
-                Attribute::Binding(id) => write!(self.out, "@binding({id}) ")?,
-                Attribute::Group(id) => write!(self.out, "@group({id}) ")?,
-                Attribute::Invariant => write!(self.out, "@invariant ")?,
+                Attribute::Binding(id) => write!(out, "@binding({id}) ")?,
+                Attribute::Group(id) => write!(out, "@group({id}) ")?,
+                Attribute::Invariant => write!(out, "@invariant ")?,
                 Attribute::Interpolate(interpolation, sampling) => {
                     if sampling.is_some() && sampling != Some(crate::Sampling::Center) {
                         let interpolation = interpolation
                             .unwrap_or(crate::Interpolation::Perspective)
                             .to_wgsl();
                         let sampling = sampling.unwrap_or(crate::Sampling::Center).to_wgsl();
-                        write!(self.out, "@interpolate({interpolation}, {sampling}) ")?;
+                        write!(out, "@interpolate({interpolation}, {sampling}) ")?;
                     } else if interpolation.is_some()
                         && interpolation != Some(crate::Interpolation::Perspective)
                     {
                         let interpolation = interpolation
                             .unwrap_or(crate::Interpolation::Perspective)
                             .to_wgsl();
-                        write!(self.out, "@interpolate({interpolation}) ")?;
+                        write!(out, "@interpolate({interpolation}) ")?;
                     }
                 }
                 Attribute::MeshStage(ref name) => {
-                    write!(self.out, "@mesh({name}) ")?;
+                    write!(out, "@mesh({name}) ")?;
                 }
                 Attribute::TaskPayload(ref payload_name) => {
-                    write!(self.out, "@payload({payload_name}) ")?;
+                    write!(out, "@payload({payload_name}) ")?;
                 }
-                Attribute::PerPrimitive => write!(self.out, "@per_primitive ")?,
+                Attribute::PerPrimitive => write!(out, "@per_primitive ")?,
                 Attribute::IncomingRayPayload(ref payload_name) => {
-                    write!(self.out, "@incoming_payload({payload_name}) ")?;
+                    write!(out, "@incoming_payload({payload_name}) ")?;
                 }
             };
         }
+        Ok(())
+    }
+
+    /// Write `attributes` followed by a single trailing space, for use where more
+    /// content follows on the same line (e.g. before a parameter name).
+    fn write_attributes(&mut self, attributes: &[Attribute]) -> BackendResult {
+        Self::write_attributes_to(&mut self.out, attributes)
+    }
+
+    /// Write `attributes` on their own line, followed by a newline. Attributes are
+    /// rendered into a buffer first so the trailing space `write_attributes_to`
+    /// puts after the last one can be trimmed before it reaches the line.
+    fn write_attributes_line(&mut self, attributes: &[Attribute]) -> BackendResult {
+        let mut buf = String::new();
+        Self::write_attributes_to(&mut buf, attributes)?;
+        writeln!(self.out, "{}", buf.trim_end())?;
         Ok(())
     }
 
@@ -1216,7 +1245,76 @@ impl<W: Write> Writer<W> {
                     self.write_expr(module, payload, func_ctx)?;
                     writeln!(self.out, ");")?
                 }
+                crate::RayPipelineFunction::ReorderThread { hint, bits } => {
+                    write!(self.out, "{level}reorderThread(")?;
+                    self.write_expr(module, hint, func_ctx)?;
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, bits, func_ctx)?;
+                    writeln!(self.out, ");")?
+                }
             },
+            Statement::HitObject { hit_object, fun } => {
+                let name = match fun {
+                    crate::HitObjectFunction::TraceRay { .. } => "hitObjectTraceRay",
+                    crate::HitObjectFunction::RecordMiss { .. } => "hitObjectRecordMiss",
+                    crate::HitObjectFunction::RecordFromQuery { .. } => "hitObjectRecordFromQuery",
+                    crate::HitObjectFunction::RecordEmpty => "hitObjectRecordEmpty",
+                    crate::HitObjectFunction::ExecuteShader { .. } => "hitObjectExecuteShader",
+                    crate::HitObjectFunction::Reorder { .. } => "reorderThread",
+                };
+                write!(self.out, "{level}{name}(")?;
+                self.write_expr(module, hit_object, func_ctx)?;
+                let hint = match fun {
+                    crate::HitObjectFunction::TraceRay {
+                        acceleration_structure,
+                        descriptor,
+                        payload,
+                    } => {
+                        write!(self.out, ", ")?;
+                        self.write_expr(module, acceleration_structure, func_ctx)?;
+                        write!(self.out, ", ")?;
+                        self.write_expr(module, descriptor, func_ctx)?;
+                        write!(self.out, ", ")?;
+                        self.write_expr(module, payload, func_ctx)?;
+                        None
+                    }
+                    crate::HitObjectFunction::RecordMiss { descriptor } => {
+                        write!(self.out, ", ")?;
+                        self.write_expr(module, descriptor, func_ctx)?;
+                        None
+                    }
+                    crate::HitObjectFunction::RecordFromQuery { query } => {
+                        write!(self.out, ", ")?;
+                        self.write_expr(module, query, func_ctx)?;
+                        None
+                    }
+                    crate::HitObjectFunction::RecordEmpty => None,
+                    crate::HitObjectFunction::ExecuteShader { payload } => {
+                        write!(self.out, ", ")?;
+                        self.write_expr(module, payload, func_ctx)?;
+                        None
+                    }
+                    crate::HitObjectFunction::Reorder { hint } => hint,
+                };
+                if let Some(crate::ReorderHint { hint, bits }) = hint {
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, hint, func_ctx)?;
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, bits, func_ctx)?;
+                }
+                writeln!(self.out, ");")?
+            }
+            Statement::DebugPrintf {
+                ref format,
+                ref arguments,
+            } => {
+                write!(self.out, "{level}debugPrintf(\"{}\"", format)?;
+                for &arg in arguments {
+                    write!(self.out, ", ")?;
+                    self.write_expr(module, arg, func_ctx)?;
+                }
+                writeln!(self.out, ");")?;
+            }
         }
 
         Ok(())
@@ -1552,7 +1650,7 @@ impl<W: Write> Writer<W> {
                         write!(
                             self.out,
                             ".{}",
-                            &self.names[&NameKey::StructMember(ty, index)]
+                            self.names[&NameKey::StructMember(ty, index)]
                         )?
                     }
                     ref other => return Err(Error::Custom(format!("Cannot index {other:?}"))),
@@ -1726,59 +1824,26 @@ impl<W: Write> Writer<W> {
                 write!(self.out, "{name}")?;
             }
 
-            Expression::As {
-                expr,
-                kind,
-                convert,
-            } => {
+            Expression::As { expr, target } => {
                 let inner = func_ctx.resolve_type(expr, &module.types);
+                let scalar_str = target.to_wgsl_if_implemented()?;
                 match *inner {
-                    TypeInner::Matrix {
-                        columns,
-                        rows,
-                        scalar,
-                    } => {
-                        let scalar = crate::Scalar {
-                            kind,
-                            width: convert.unwrap_or(scalar.width),
-                        };
-                        let scalar_kind_str = scalar.to_wgsl_if_implemented()?;
+                    TypeInner::Matrix { columns, rows, .. } => write!(
+                        self.out,
+                        "mat{}x{}<{}>",
+                        common::vector_size_str(columns),
+                        common::vector_size_str(rows),
+                        scalar_str
+                    )?,
+                    TypeInner::Vector { size, .. } => {
                         write!(
                             self.out,
-                            "mat{}x{}<{}>",
-                            common::vector_size_str(columns),
-                            common::vector_size_str(rows),
-                            scalar_kind_str
+                            "vec{}<{}>",
+                            common::vector_size_str(size),
+                            scalar_str
                         )?;
                     }
-                    TypeInner::Vector {
-                        size,
-                        scalar: crate::Scalar { width, .. },
-                    } => {
-                        let scalar = crate::Scalar {
-                            kind,
-                            width: convert.unwrap_or(width),
-                        };
-                        let vector_size_str = common::vector_size_str(size);
-                        let scalar_kind_str = scalar.to_wgsl_if_implemented()?;
-                        if convert.is_some() {
-                            write!(self.out, "vec{vector_size_str}<{scalar_kind_str}>")?;
-                        } else {
-                            write!(self.out, "bitcast<vec{vector_size_str}<{scalar_kind_str}>>")?;
-                        }
-                    }
-                    TypeInner::Scalar(crate::Scalar { width, .. }) => {
-                        let scalar = crate::Scalar {
-                            kind,
-                            width: convert.unwrap_or(width),
-                        };
-                        let scalar_kind_str = scalar.to_wgsl_if_implemented()?;
-                        if convert.is_some() {
-                            write!(self.out, "{scalar_kind_str}")?
-                        } else {
-                            write!(self.out, "bitcast<{scalar_kind_str}>")?
-                        }
-                    }
+                    TypeInner::Scalar(_) => write!(self.out, "{scalar_str}")?,
                     _ => {
                         return Err(Error::Unimplemented(format!(
                             "write_expr expression::as {inner:?}"
@@ -1786,6 +1851,13 @@ impl<W: Write> Writer<W> {
                     }
                 };
                 write!(self.out, "(")?;
+                self.write_expr(module, expr, func_ctx)?;
+                write!(self.out, ")")?;
+            }
+            Expression::Bitcast { expr, ty } => {
+                write!(self.out, "bitcast<")?;
+                self.write_type(module, ty)?;
+                write!(self.out, ">(")?;
                 self.write_expr(module, expr, func_ctx)?;
                 write!(self.out, ")")?;
             }
@@ -1932,6 +2004,17 @@ impl<W: Write> Writer<W> {
 
                 write!(self.out, ")")?
             }
+            Expression::HitObjectQuery { hit_object, query } => {
+                let name = match query {
+                    crate::HitObjectQuery::IsEmpty => "hitObjectIsEmpty",
+                    crate::HitObjectQuery::IsHit => "hitObjectIsHit",
+                    crate::HitObjectQuery::IsMiss => "hitObjectIsMiss",
+                    crate::HitObjectQuery::Intersection => "hitObjectGetIntersection",
+                };
+                write!(self.out, "{name}(")?;
+                self.write_expr(module, hit_object, func_ctx)?;
+                write!(self.out, ")")?
+            }
             // Not supported yet
             Expression::RayQueryGetIntersection { .. }
             | Expression::RayQueryVertexPositions { .. } => unreachable!(),
@@ -1995,11 +2078,10 @@ impl<W: Write> Writer<W> {
     ) -> BackendResult {
         // Write group and binding attributes if present
         if let Some(ref binding) = global.binding {
-            self.write_attributes(&[
+            self.write_attributes_line(&[
                 Attribute::Group(binding.group),
                 Attribute::Binding(binding.binding),
             ])?;
-            writeln!(self.out)?;
         }
 
         if global
@@ -2028,7 +2110,7 @@ impl<W: Write> Writer<W> {
         write!(
             self.out,
             " {}: ",
-            &self.names[&NameKey::GlobalVariable(handle)]
+            self.names[&NameKey::GlobalVariable(handle)]
         )?;
 
         // Write global type

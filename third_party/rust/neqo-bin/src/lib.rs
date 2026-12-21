@@ -7,18 +7,21 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::{
+    fs::OpenOptions,
+    io::Write as _,
     net::{SocketAddr, ToSocketAddrs as _},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use clap::{Parser, builder::TypedValueParser as _};
 use neqo_transport::{
-    CongestionControl, ConnectionParameters, DEFAULT_INITIAL_RTT, SlowStart, StreamType, Version,
-    tparams::PreferredAddress,
+    CongestionControl, ConnectionParameters, DEFAULT_INITIAL_RTT, SlowStart, Stats, StreamType,
+    Version, tparams::PreferredAddress,
 };
 use strum::VariantNames as _;
 use thiserror::Error;
+use tracing::{error, info, level_filters::LevelFilter};
 
 pub mod client;
 mod send_data;
@@ -65,6 +68,14 @@ pub struct SharedArgs {
 
     #[command(flatten)]
     quic_parameters: QuicParameters,
+
+    /// Log connection stats as JSON when a connection closes.
+    #[arg(name = "stats", long)]
+    stats: bool,
+
+    /// Append connection stats to this file as JSON, one record per line. Implies `--stats`.
+    #[arg(name = "stats-file", long)]
+    stats_file: Option<PathBuf>,
 }
 
 #[cfg(any(test, feature = "bench"))]
@@ -80,18 +91,41 @@ impl Default for SharedArgs {
             ciphers: vec![],
             qns_test: None,
             quic_parameters: QuicParameters::default(),
+            stats: false,
+            stats_file: None,
         }
     }
 }
 
 impl SharedArgs {
+    fn level_filter(&self) -> Option<LevelFilter> {
+        use clap_verbosity_flag::VerbosityFilter;
+        self.verbose.as_ref().map(|v| match v.filter() {
+            VerbosityFilter::Off => LevelFilter::OFF,
+            VerbosityFilter::Error => LevelFilter::ERROR,
+            VerbosityFilter::Warn => LevelFilter::WARN,
+            VerbosityFilter::Info => LevelFilter::INFO,
+            VerbosityFilter::Debug => LevelFilter::DEBUG,
+            VerbosityFilter::Trace => LevelFilter::TRACE,
+        })
+    }
+
     #[must_use]
     pub fn get_alpn(&self) -> &str {
         &self.alpn
     }
+
+    /// Whether to report connection stats; `--stats-file` implies `--stats`.
+    const fn stats_enabled(&self) -> bool {
+        self.stats || self.stats_file.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "A config struct is not a good use of that lint."
+)]
 pub struct QuicParameters {
     #[arg(
         short = 'Q',
@@ -147,6 +181,10 @@ pub struct QuicParameters {
     /// Whether to slice the SNI.
     pub no_sni_slicing: bool,
 
+    #[arg(long)]
+    /// Whether to disable Alternative Backoff with ECN (RFC 8511).
+    pub no_abe: bool,
+
     #[arg(name = "preferred-address-v4", long)]
     /// An IPv4 address for the server preferred address.
     pub preferred_address_v4: Option<String>,
@@ -173,6 +211,7 @@ impl Default for QuicParameters {
             preferred_address_v4: None,
             preferred_address_v6: None,
             no_sni_slicing: false,
+            no_abe: false,
         }
     }
 }
@@ -248,7 +287,8 @@ impl QuicParameters {
             .slow_start(self.slow_start)
             .pacing(!self.no_pacing)
             .pmtud(!self.no_pmtud)
-            .sni_slicing(!self.no_sni_slicing);
+            .sni_slicing(!self.no_sni_slicing)
+            .abe(!self.no_abe);
         params = if let Some(pa) = self.preferred_address() {
             params.preferred_address(pa)
         } else {
@@ -291,32 +331,75 @@ fn now() -> Instant {
     Instant::now()
 }
 
-#[cfg(not(target_os = "netbsd"))] // FIXME: Test fails on NetBSD.
+/// Report `stats` as JSON: a line appended to `path`, or indented into the log.
+pub(crate) fn report_stats(stats: &Stats, path: Option<&Path>) {
+    let json = if path.is_some() {
+        serde_json::to_string(stats)
+    } else {
+        serde_json::to_string_pretty(stats)
+    };
+    let mut json = match json {
+        Ok(json) => json,
+        Err(e) => {
+            error!("Failed to serialize stats: {e}");
+            return;
+        }
+    };
+    let Some(path) = path else {
+        info!("{json}");
+        return;
+    };
+    json.push('\n'); // Append the record in one write.
+    if let Err(e) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(json.as_bytes()))
+    {
+        error!("Failed to report stats to {}: {e}", path.display());
+    }
+}
+
+/// Join `path` onto `base`, or `None` if `path` has a component other than a plain name.
+pub(crate) fn contained_path(base: &Path, path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then(|| base.join(path))
+}
+
+/// A directory that deletes itself.
 #[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use std::{fs, path::PathBuf, time::SystemTime};
+pub(crate) mod temp_dir {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::SystemTime,
+    };
 
-    use crate::{client, server};
-
-    struct TempDir {
+    pub struct TempDir {
         path: PathBuf,
     }
 
     impl TempDir {
-        fn new() -> Self {
+        pub fn new() -> Self {
+            // The name has to be unique per instance and process.
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "neqo-bin-test-{}",
+                "neqo-bin-test-{}-{}-{}",
+                std::process::id(),
                 SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap()
-                    .as_secs()
+                    .as_millis(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir_all(&dir).unwrap();
             Self { path: dir }
         }
 
-        fn path(&self) -> PathBuf {
+        pub fn path(&self) -> PathBuf {
             self.path.clone()
         }
     }
@@ -328,8 +411,17 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::{fs, path::Path};
+
+    use crate::{Stats, client, contained_path, report_stats, server, temp_dir::TempDir};
 
     #[tokio::test]
+    #[cfg_attr(target_os = "netbsd", ignore = "FIXME: Test fails on NetBSD.")]
     async fn write_qlog_file() {
         test_fixture::fixture_init();
 
@@ -358,6 +450,47 @@ mod tests {
             let metadata = entry.metadata().unwrap();
             assert!(metadata.is_file(), "expect a file, found something else");
             assert!(metadata.len() > 0, "expect file not be empty");
+        }
+    }
+
+    #[test]
+    fn report_stats_appends_json_lines() {
+        let dir = TempDir::new();
+        let path = dir.path().join("stats.json");
+
+        report_stats(&Stats::default(), Some(&path));
+        let first = fs::read_to_string(&path).unwrap();
+        report_stats(&Stats::default(), Some(&path));
+        let second = fs::read_to_string(&path).unwrap();
+
+        assert!(second.starts_with(&first), "must append, not truncate");
+        let lines: Vec<_> = second.lines().collect();
+        assert_eq!(lines.len(), 2, "one record per call");
+        for line in lines {
+            serde_json::from_str::<serde_json::Value>(line).expect("each line is a JSON record");
+        }
+    }
+
+    #[test]
+    fn report_stats_to_unwritable_path_is_not_fatal() {
+        let dir = TempDir::new();
+        report_stats(&Stats::default(), Some(&dir.path()));
+    }
+
+    #[test]
+    fn contained_path_stays_in_base() {
+        let base = Path::new("base");
+        assert_eq!(contained_path(base, "a/b"), Some(base.join("a").join("b")));
+        for path in ["..", "a/../../b", "/a"] {
+            assert_eq!(contained_path(base, path), None, "{path}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn contained_path_rejects_windows_separators_and_prefixes() {
+        for path in [r"..\a", r"a\..\..\b", r"C:\a", "C:a", r"\\s\h\a"] {
+            assert_eq!(contained_path(Path::new("base"), path), None, "{path}");
         }
     }
 }

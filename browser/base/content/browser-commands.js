@@ -185,7 +185,7 @@ var BrowserCommands = {
       case "tab": {
         const urls = homePage.split("|");
         const loadInBackground = Services.prefs.getBoolPref(
-          "browser.tabs.loadBookmarksInBackground",
+          "browser.tabs.loadUILinkInBackground",
           false
         );
         // The homepage observer event should only be triggered when the homepage opens
@@ -375,14 +375,17 @@ var BrowserCommands = {
     }
 
     // Keyboard shortcuts that would close a tab that is pinned select the first
-    // unpinned tab instead.
+    // visible unpinned tab instead.
     if (
       event &&
       (event.ctrlKey || event.metaKey || event.altKey) &&
       gBrowser.selectedTab.pinned
     ) {
-      if (gBrowser.visibleTabs.length > gBrowser.pinnedTabCount) {
-        gBrowser.tabContainer.selectedIndex = gBrowser.pinnedTabCount;
+      let firstVisibleUnpinnedTab = gBrowser.visibleTabs.find(
+        tab => !tab.pinned
+      );
+      if (firstVisibleUnpinnedTab) {
+        gBrowser.selectedTab = firstVisibleUnpinnedTab;
       }
       return;
     }

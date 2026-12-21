@@ -16,13 +16,63 @@ ChromeUtils.defineLazyGetter(
     ])
 );
 
+const AUTH_TIMEOUT_MS = 5 * 60 * 1000;
+
+// Record type -> { browser: WeakRef, expiresAt } of the last authorized delete.
+const gRecentAuth = new Map();
+
+function forgetAuth() {
+  gRecentAuth.clear();
+}
+
 const TITLE_L10N_IDS = {
-  password: "autocomplete-remove-password-title",
-  address: "autocomplete-remove-address-title",
-  payment: "autocomplete-remove-payment-method-title",
+  password: "autocomplete-delete-password-title",
+  address: "autocomplete-delete-address-title",
+  payment: "autocomplete-delete-payment-method-title",
 };
 
 export const AutocompleteRemoveRecord = {
+  /**
+   * Like about:logins, a delete authorized in the last 5 minutes from the
+   * same tab skips the next prompt, until the user switches tabs.
+   *
+   * @param {string} recordType
+   * @param {Element} browser The top <browser> of the tab.
+   * @returns {number?} When the authorization expires, or null if none.
+   */
+  authExpirationTime(recordType, browser) {
+    const auth = gRecentAuth.get(recordType);
+    if (
+      !auth ||
+      auth.browser.deref() !== browser ||
+      Date.now() >= auth.expiresAt
+    ) {
+      return null;
+    }
+    return auth.expiresAt;
+  },
+
+  /**
+   * @param {string} recordType
+   * @param {Element} browser The top <browser> of the tab.
+   */
+  noteAuthorized(recordType, browser) {
+    const tabContainer = browser?.getTabBrowser?.()?.tabContainer;
+    if (!tabContainer) {
+      return;
+    }
+    gRecentAuth.set(recordType, {
+      browser: new WeakRef(browser),
+      expiresAt: Date.now() + AUTH_TIMEOUT_MS,
+    });
+    // Adding the same listener again is a no-op.
+    tabContainer.addEventListener("TabSelect", forgetAuth, { once: true });
+  },
+
+  resetAuthForTesting() {
+    forgetAuth();
+  },
+
   async passwordOSAuthStrings() {
     const platform = AppConstants.platform;
     const ids = [{ id: "autocomplete-remove-password-os-auth-dialog-caption" }];
@@ -35,11 +85,16 @@ export const AutocompleteRemoveRecord = {
     return { message, caption };
   },
 
-  async confirmRemoval(chromeWindow, recordType) {
+  /**
+   * @param {ChromeWindow} chromeWindow
+   * @param {string} recordType
+   * @param {string} [flowId] The flow id of the dropdown the removal came from.
+   */
+  async confirmRemoval(chromeWindow, recordType, flowId = "") {
     const [title, message, confirmButton] = await lazy.l10n.formatValues([
       { id: TITLE_L10N_IDS[recordType] },
       { id: "autocomplete-remove-record-message" },
-      { id: "autocomplete-remove-record-button" },
+      { id: "autocomplete-delete-record-button" },
     ]);
 
     const flags =
@@ -60,8 +115,14 @@ export const AutocompleteRemoveRecord = {
       {}
     );
 
-    return (
-      result.QueryInterface(Ci.nsIPropertyBag2).get("buttonNumClicked") == 0
-    );
+    const confirmed =
+      result.QueryInterface(Ci.nsIPropertyBag2).get("buttonNumClicked") == 0;
+    Glean.autocomplete.recordDialogInteraction.record({
+      record_type: recordType,
+      interaction_type: confirmed ? "confirm" : "cancel",
+      update_type: "delete",
+      flow_id: flowId,
+    });
+    return confirmed;
   },
 };

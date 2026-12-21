@@ -5,12 +5,13 @@
 
 import itertools
 import json
-import math
 import os
 import posixpath
 import sys
 
 import mozinfo
+
+TEST_SUMMARY_FILENAME = "summary.jsonl"
 
 
 class SingleTestMixin:
@@ -27,8 +28,7 @@ class SingleTestMixin:
         # Use self._map_test_path_to_source(test_machine_path, source_path) to add a mapping.
         self.test_src_path = {}
         self.per_test_log_index = 1
-        # Path of the testsummary log for the harness run currently being set up.
-        self.test_summary_file = None
+        self.test_summary_started = False
 
     def _map_test_path_to_source(self, test_machine_path, source_path):
         test_machine_path = test_machine_path.replace(os.sep, posixpath.sep)
@@ -39,6 +39,19 @@ class SingleTestMixin:
         if suite and (suite == "gpu" or suite.startswith("webgl")):
             return True
         return False
+
+    @staticmethod
+    def _tests_under(tests_by_path, paths):
+        prefixes = []
+        for path in paths:
+            path = path.replace(posixpath.sep, os.sep).rstrip(os.sep)
+            prefixes.append((path, path + os.sep))
+
+        return [
+            test
+            for test in tests_by_path
+            if any(test == path or test.startswith(prefix) for path, prefix in prefixes)
+        ]
 
     def _find_misc_tests(self, dirs, changed_files, mozinfo, gpu=False):
         manifests = [
@@ -164,6 +177,15 @@ class SingleTestMixin:
                 % (path, len(man.files))
             )
 
+        if self.config.get("verify_paths"):
+            requested_paths = changed_files
+            changed_files = self._tests_under(tests_by_path, requested_paths)
+            if not changed_files:
+                self.warning(
+                    "Per-test run found no test under the requested paths: "
+                    + ", ".join(sorted(requested_paths))
+                )
+
         # for each changed file, determine if it is a test file, and what suite it is in
         for file in changed_files:
             # manifest paths use os.sep (like backslash on Windows) but
@@ -277,6 +299,9 @@ class SingleTestMixin:
         import manifest as wptmanifest
 
         tests_root = os.path.join(dirs["abs_wpttest_dir"], "tests")
+        test_types = {"testharness", "reftest", "wdspec", "crashtest"}
+        if mozinfo.info.get("buildapp") != "mobile/android":
+            test_types.add("print-reftest")
 
         for extra in ("", "mozilla"):
             base_path = os.path.join(dirs["abs_wpttest_dir"], extra)
@@ -287,13 +312,7 @@ class SingleTestMixin:
             repo_tests_path = os.path.join("testing", "web-platform", extra, "tests")
             tests_path = os.path.join("tests", "web-platform", extra, "tests")
             for type, path, test in man:
-                if type not in [
-                    "testharness",
-                    "reftest",
-                    "wdspec",
-                    "crashtest",
-                    "print-reftest",
-                ]:
+                if type not in test_types:
                     continue
                 repo_path = os.path.join(repo_tests_path, path)
                 # manifest paths use os.sep (like backslash on Windows) but
@@ -367,14 +386,6 @@ class SingleTestMixin:
         mozinfo.update({"headless": self.config.get("headless", False)})
         mozinfo.update({"a11y_checks": self.config.get("a11y_checks", False)})
         mozinfo.update({
-            "socketprocess_e10s": "media.peerconnection.mtransport_process=true"
-            in self.config.get("extra_prefs", [])
-        })
-        mozinfo.update({
-            "socketprocess_networking": "network.http.network_access_on_socket_process.enabled=true"
-            in self.config.get("extra_prefs", [])
-        })
-        mozinfo.update({
             "swgl": "gfx.webrender.software=true" in self.config.get("extra_prefs", [])
         })
         mozinfo.update({
@@ -435,11 +446,11 @@ class SingleTestMixin:
                     if changed.startswith(specified):
                         changed_and_specified.add(changed)
                         break
-            if changed_and_specified:
+            if changed_and_specified and not self.config.get("verify_paths"):
                 changed_files = changed_and_specified
             else:
-                # if specified paths do not match changed files, assume the
-                # specified paths are explicitly requested tests
+                # verify the specified paths themselves when asked to or when
+                # they do not match changed files
                 changed_files = set()
                 changed_files.update(specified_paths)
             self.info("Per-test run found explicit request in MOZHARNESS_TEST_PATHS:")
@@ -465,26 +476,31 @@ class SingleTestMixin:
             self.tests_downloaded = True
             return
 
-        files_per_chunk = total_tests / float(self.config.get("total_chunks", 1))
-        files_per_chunk = int(math.ceil(files_per_chunk))
-
-        chunk_number = int(self.config.get("this_chunk", 1))
-        suites = {}
-        start = (chunk_number - 1) * files_per_chunk
-        end = chunk_number * files_per_chunk
-        current = -1
-        for suite in self.suites:
-            for test in self.suites[suite]:
-                current += 1
-                if current >= start and current < end:
-                    if suite not in suites:
-                        suites[suite] = []
-                    suites[suite].append(test)
-            if current >= end:
-                break
-
-        self.suites = suites
+        self.suites = self._chunk_suites(
+            int(self.config.get("total_chunks", 1)),
+            int(self.config.get("this_chunk", 1)),
+        )
         self.tests_downloaded = True
+
+    def _chunk_suites(self, total_chunks, this_chunk):
+        """Return the share of self.suites that this chunk should run.
+
+        Each chunk takes every total_chunks-th test, so that all chunks get the
+        same mix of suites, as the decision task sizes them from the time each
+        suite takes. The suites are sorted because they are built by iterating
+        a set of paths, whose order varies between processes: every chunk has
+        to stride through the same list for the chunks to together cover each
+        test once.
+        """
+        tests = [
+            (suite, test)
+            for suite in sorted(self.suites)
+            for test in sorted(self.suites[suite])
+        ]
+        suites = {}
+        for suite, test in tests[this_chunk - 1 :: total_chunks]:
+            suites.setdefault(suite, []).append(test)
+        return suites
 
     def query_args(self, suite):
         """
@@ -586,8 +602,8 @@ class SingleTestMixin:
 
     def get_indexed_logs(self, dir, test_suite):
         """
-        Per-test tasks need distinct file names for the raw, errorsummary and
-        testsummary logs on each run.
+        Per-test tasks need distinct file names for the raw and errorsummary
+        logs on each run.
         """
         index = ""
         if self.verify_enabled or self.per_test_coverage:
@@ -597,30 +613,21 @@ class SingleTestMixin:
         error_summary_file = os.path.join(
             dir, "%s%s_errorsummary.log" % (test_suite, index)
         )
-        test_summary_file = os.path.join(
-            dir, "%s%s_testsummary.jsonl" % (test_suite, index)
-        )
-        self.test_summary_file = test_summary_file
-        return raw_log_file, error_summary_file, test_summary_file
+        return raw_log_file, error_summary_file
 
-    def append_test_summary(self, dir):
+    def query_test_summary_file(self, dir, suite_definition):
         """
-        Append the last harness run's testsummary log to the task's summary.jsonl.
+        Path of the task's summary.jsonl if the suite definition opts in with
+        `test_summary`, else None.
 
-        Each harness invocation truncates the file it was given, so the per-run
-        logs are concatenated into a single fixed-name artifact. Suites that do
-        not pass --log-testsummary produce no file, in which case this is a no-op.
+        Every harness run of the task appends to the same file, so the first
+        call starts it over.
         """
-        part = self.test_summary_file
-        self.test_summary_file = None
-        if not part or not os.path.exists(part):
-            return
-        with open(part, encoding="utf-8") as fh:
-            contents = fh.read()
-        os.remove(part)
-        if not contents:
-            return
-        if not contents.endswith("\n"):
-            contents += "\n"
-        with open(os.path.join(dir, "summary.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(contents)
+        if not suite_definition.get("test_summary"):
+            return None
+        path = os.path.join(dir, TEST_SUMMARY_FILENAME)
+        if not self.test_summary_started:
+            self.test_summary_started = True
+            os.makedirs(dir, exist_ok=True)
+            open(path, "w", encoding="utf-8").close()
+        return path

@@ -59,6 +59,7 @@
 #include "nsAttrValueInlines.h"
 #include "nsCSSFrameConstructor.h"
 #include "nsCSSProps.h"
+#include "nsCharSeparatedTokenizer.h"
 #include "nsContentUtils.h"
 #include "nsDOMTokenList.h"
 #include "nsDeviceContext.h"
@@ -259,11 +260,6 @@ void Gecko_NoteDirtySubtreeForInvalidation(const Element* aElement) {
   const_cast<Element*>(aElement)->NoteDirtySubtreeForServo();
 }
 
-void Gecko_NoteAnimationOnlyDirtyElement(const Element* aElement) {
-  MOZ_ASSERT(NS_IsMainThread());
-  const_cast<Element*>(aElement)->NoteAnimationOnlyDirtyForServo();
-}
-
 bool Gecko_AnimationNameMayBeReferencedFromStyle(
     const nsPresContext* aPresContext, nsAtom* aName) {
   MOZ_ASSERT(aPresContext);
@@ -392,6 +388,12 @@ const StyleLockedDeclarationBlock* Gecko_GetViewTransitionDynamicRule(
   return vt->GetDynamicRuleFor(*aElement);
 }
 
+void Gecko_GetSubmitString(const Document* aDocument, nsAString* aResult) {
+  MOZ_ASSERT(NS_IsMainThread());
+  nsContentUtils::GetMaybeLocalizedString(PropertiesFile::FORMS_PROPERTIES,
+                                          "Submit", aDocument, *aResult);
+}
+
 const StyleLockedDeclarationBlock* Gecko_GetExtraContentStyleDeclarations(
     const Element* aElement) {
   if (const auto* cell = HTMLTableCellElement::FromNode(aElement)) {
@@ -401,16 +403,6 @@ const StyleLockedDeclarationBlock* Gecko_GetExtraContentStyleDeclarations(
     return img->GetMappedAttributesFromSource();
   }
   return nullptr;
-}
-
-const StyleLockedDeclarationBlock* Gecko_GetUnvisitedLinkAttrDeclarationBlock(
-    const Element* aElement) {
-  AttributeStyles* attrStyles = aElement->OwnerDoc()->GetAttributeStyles();
-  if (!attrStyles) {
-    return nullptr;
-  }
-
-  return attrStyles->GetServoUnvisitedLinkDecl();
 }
 
 StyleSheet* Gecko_StyleSheet_Clone(const StyleSheet* aSheet) {
@@ -458,24 +450,6 @@ GeckoImplicitScopeRoot Gecko_StyleSheet_ImplicitScopeRoot(
   // defined at the edge of the shadow root.
   return GeckoImplicitScopeRoot{
       .mHost = host, .mRoot = host, .mConstructed = false};
-}
-
-const StyleLockedDeclarationBlock* Gecko_GetVisitedLinkAttrDeclarationBlock(
-    const Element* aElement) {
-  AttributeStyles* attrStyles = aElement->OwnerDoc()->GetAttributeStyles();
-  if (!attrStyles) {
-    return nullptr;
-  }
-  return attrStyles->GetServoVisitedLinkDecl();
-}
-
-const StyleLockedDeclarationBlock* Gecko_GetActiveLinkAttrDeclarationBlock(
-    const Element* aElement) {
-  AttributeStyles* attrStyles = aElement->OwnerDoc()->GetAttributeStyles();
-  if (!attrStyles) {
-    return nullptr;
-  }
-  return attrStyles->GetServoActiveLinkDecl();
 }
 
 bool Gecko_GetAnimationRule(const Element* aElement,
@@ -539,27 +513,28 @@ void Gecko_UpdateAnimations(const Element* aElement,
   // Handle timeline scopes first, because our own scroll/view-linked animations
   // may be affected.
   if (aTasks & UpdateAnimationsTasks::TimelineScopes) {
-    presContext->TimelineManager()->UpdateTimelineScopes(element,
-                                                         aComputedData);
-    // We could try to limit the impact here, at least for changes involving not
-    // `all`. However, defer any such optimization until after bug 2024012.
-    presContext->AnimationManager()->UpdateAllNamedTimelineAnimations();
+    presContext->TimelineManager()->UpdateTimelineScopes(
+        const_cast<Element*>(element), pseudoRequest, aComputedData);
   }
 
   // Handle scroll/view timelines first because CSS animations may refer to the
-  // timeline defined by itself.
+  // timeline defined by itself. Other animations referring to the affected
+  // names are updated once the traversal is done, see
+  // nsAnimationManager::FlushPendingNamedTimelineUpdates().
   if (aTasks & UpdateAnimationsTasks::ScrollTimelines) {
     const auto affected = presContext->TimelineManager()->UpdateTimelines(
         const_cast<Element*>(element), pseudoRequest, aComputedData,
         TimelineManager::ProgressTimelineType::Scroll);
-    presContext->AnimationManager()->UpdateNamedTimelineAnimations(affected);
+    presContext->AnimationManager()->MarkNamedTimelineAnimationsForUpdate(
+        affected);
   }
 
   if (aTasks & UpdateAnimationsTasks::ViewTimelines) {
     const auto affected = presContext->TimelineManager()->UpdateTimelines(
         const_cast<Element*>(element), pseudoRequest, aComputedData,
         TimelineManager::ProgressTimelineType::View);
-    presContext->AnimationManager()->UpdateNamedTimelineAnimations(affected);
+    presContext->AnimationManager()->MarkNamedTimelineAnimationsForUpdate(
+        affected);
   }
 
   if (aTasks & UpdateAnimationsTasks::CSSAnimations) {
@@ -613,6 +588,14 @@ void Gecko_UpdateAnimations(const Element* aElement,
   }
 }
 
+void Gecko_FlushPendingNamedTimelineUpdates(const Element* aRoot) {
+  MOZ_ASSERT(aRoot);
+  if (nsPresContext* presContext =
+          nsContentUtils::GetContextForContent(aRoot)) {
+    presContext->AnimationManager()->FlushPendingNamedTimelineUpdates();
+  }
+}
+
 size_t Gecko_GetAnimationEffectCount(const Element* aElementOrPseudo) {
   const auto [element, pseudo] =
       AnimationUtils::GetElementPseudoPair(aElementOrPseudo);
@@ -651,7 +634,7 @@ static CSSTransition* GetCurrentTransitionAt(const Element* aElement,
                                              size_t aIndex) {
   const auto [element, pseudo] = AnimationUtils::GetElementPseudoPair(aElement);
   auto* collection =
-      nsTransitionManager::CSSTransitionCollection ::Get(element, pseudo);
+      nsTransitionManager::CSSTransitionCollection::Get(element, pseudo);
   if (!collection) {
     return nullptr;
   }
@@ -726,10 +709,25 @@ nscolor Gecko_ComputeSystemColor(StyleSystemColor aColor, const Document* aDoc,
     case StyleSystemColor::Canvas:
       return colors.mDefaultBackground;
     case StyleSystemColor::Linktext:
+      if (auto* styles = aDoc->GetAttributeStyles()) {
+        if (const auto& lc = styles->GetLinkColor()) {
+          return *lc;
+        }
+      }
       return colors.mLink;
     case StyleSystemColor::Activetext:
+      if (auto* styles = aDoc->GetAttributeStyles()) {
+        if (const auto& lc = styles->GetActiveLinkColor()) {
+          return *lc;
+        }
+      }
       return colors.mActiveLink;
     case StyleSystemColor::Visitedtext:
+      if (auto* styles = aDoc->GetAttributeStyles()) {
+        if (const auto& lc = styles->GetVisitedLinkColor()) {
+          return *lc;
+        }
+      }
       return colors.mVisitedLink;
     default:
       break;
@@ -952,7 +950,11 @@ SERVO_IMPL_ELEMENT_ATTR_MATCHING_FUNCTIONS(Gecko_Snapshot,
 #undef SERVO_IMPL_ELEMENT_ATTR_MATCHING_FUNCTIONS
 
 nsAtom* Gecko_Atomize(const char* aString, uint32_t aLength) {
-  return NS_Atomize(nsDependentCSubstring(aString, aLength)).take();
+  nsDependentCSubstring str(aString, aLength);
+  if (NS_IsMainThread()) {
+    return NS_AtomizeMainThread(str).take();
+  }
+  return NS_Atomize(str).take();
 }
 
 nsAtom* Gecko_Atomize16(const nsAString* aString) {
@@ -967,7 +969,8 @@ void Gecko_nsFont_InitSystem(nsFont* aDest, StyleSystemFont aFontId,
                              const nsStyleFont* aFont,
                              const Document* aDocument) {
   const nsFont& defaultVariableFont =
-      aDocument->GetFontPrefsForLang(aFont->mLanguage)->mDefaultVariableFont;
+      aDocument->GetFontPrefsForLang(aFont->GetLangAtom())
+          ->mDefaultVariableFont;
 
   // We have passed uninitialized memory to this function,
   // initialize it. We can't simply return an nsFont because then
@@ -1226,16 +1229,6 @@ bool Gecko_IsURIInList(const URLExtraData* aData, const nsACString* aList) {
                                      PromiseFlatCString(*aList));
 }
 
-void Gecko_nsStyleFont_SetLang(nsStyleFont* aFont, nsAtom* aAtom) {
-  aFont->mLanguage = dont_AddRef(aAtom);
-  aFont->mExplicitLanguage = true;
-}
-
-void Gecko_nsStyleFont_CopyLangFrom(nsStyleFont* aFont,
-                                    const nsStyleFont* aSource) {
-  aFont->mLanguage = aSource->mLanguage;
-}
-
 Length Gecko_nsStyleFont_ComputeMinSize(const nsStyleFont* aFont,
                                         const Document* aDocument) {
   // Don't change font-size:0, since that would un-hide hidden text.
@@ -1247,7 +1240,7 @@ Length Gecko_nsStyleFont_ComputeMinSize(const nsStyleFont* aFont,
     return {0};
   }
   Length minFontSize =
-      aDocument->GetFontPrefsForLang(aFont->mLanguage)->mMinimumFontSize;
+      aDocument->GetFontPrefsForLang(aFont->GetLangAtom())->mMinimumFontSize;
   if (minFontSize.ToCSSPixels() <= 0.0f) {
     return {0};
   }
@@ -1281,12 +1274,14 @@ void ShutdownServo() {
   URLExtraData::Shutdown();
 }
 
-void AssertIsMainThreadOrServoFontMetricsLocked() {
+#ifdef DEBUG
+void AssertIsMainThreadOrServoFFILocked() {
   if (!NS_IsMainThread()) {
     MOZ_ASSERT(sServoFFILock);
     sServoFFILock->AssertCurrentThreadOwns();
   }
 }
+#endif
 
 }  // namespace mozilla
 
@@ -1756,6 +1751,17 @@ uint64_t Gecko_Element_GetSubtreeBloomFilter(const Element* aElement) {
   return aElement->GetSubtreeBloomFilter();
 }
 
+uint64_t Gecko_Element_GetRandomSeed(const Element* aElement) {
+  return aElement->GetRandomSeed();
+}
+
+void Gecko_Document_GetRandomHasherKey(const Document* aDocument, uint64_t* aK0,
+                                       uint64_t* aK1) {
+  const Array<uint64_t, 2>& key = aDocument->GetRandomHasherKey();
+  *aK0 = key[0];
+  *aK1 = key[1];
+}
+
 bool StyleSingleFontFamily::IsNamedFamily(const nsAString& aFamilyName) const {
   if (!IsFamilyName()) {
     return false;
@@ -2038,4 +2044,10 @@ bool Gecko_GetAnchorPosSize(const AnchorPosResolutionParams* aParams,
   }();
   *aOut = Length::FromPixels(CSSPixel::FromAppUnits(l));
   return true;
+}
+
+bool Gecko_ScheduleIdle(void (*aFunction)(), uint32_t aTimeout) {
+  return NS_SUCCEEDED(NS_DispatchToCurrentThreadQueue(
+      NS_NewRunnableFunction("Gecko_ScheduleIdle", aFunction), aTimeout,
+      EventQueuePriority::Idle));
 }

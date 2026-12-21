@@ -9,6 +9,8 @@ prefs = [
   "browser.urlbar.trending.featureGate=false",
 ]
 
+["browser_addonsShortcutMoved.js"]
+
 ["browser_alias_replacement.js"]
 support-files = [
   "../browser/searchSuggestionEngine.xml",
@@ -71,7 +73,11 @@ support-files = ["has-a-link.html"]
 
 ["browser_searchModeSwitcher_emptyInput.js"]
 
+["browser_searchModeSwitcher_icon.js"]
+
 ["browser_searchModeSwitcher_keyNavigation.js"]
+
+["browser_searchModeSwitcher_keyboardShortcuts.js"]
 
 ["browser_searchModeSwitcher_newBadge.js"]
 

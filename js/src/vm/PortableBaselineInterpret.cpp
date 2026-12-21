@@ -41,6 +41,7 @@
 #include "proxy/DeadObjectProxy.h"
 #include "proxy/DOMProxy.h"
 #include "util/Unicode.h"
+#include "vm/ArgumentsObject.h"
 #include "vm/AsyncFunction.h"
 #include "vm/AsyncIteration.h"
 #include "vm/DateObject.h"
@@ -634,8 +635,8 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
     DECLARE_CACHEOP_CASE(GuardDynamicSlotValue);
     DECLARE_CACHEOP_CASE(LoadFixedSlot);
     DECLARE_CACHEOP_CASE(LoadDynamicSlot);
-    DECLARE_CACHEOP_CASE(GuardNoAllocationMetadataBuilder);
-    DECLARE_CACHEOP_CASE(GuardFunctionHasJitEntry);
+    DECLARE_CACHEOP_CASE(AssertNoAllocationMetadataBuilder);
+    DECLARE_CACHEOP_CASE(GuardFunctionHasValidJitEntry);
     DECLARE_CACHEOP_CASE(GuardFunctionHasNoJitEntry);
     DECLARE_CACHEOP_CASE(GuardFunctionIsNonBuiltinCtor);
     DECLARE_CACHEOP_CASE(GuardFunctionIsConstructor);
@@ -710,7 +711,8 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
     DECLARE_CACHEOP_CASE(AssertPropertyLookup);
     DECLARE_CACHEOP_CASE(GuardIsNonResizableTypedArray);
     DECLARE_CACHEOP_CASE(GuardIndexIsNotDenseElement);
-    DECLARE_CACHEOP_CASE(LoadFixedSlotTypedResult);
+    DECLARE_CACHEOP_CASE(LoadReservedFixedSlotResult);
+    DECLARE_CACHEOP_CASE(LoadReservedFixedSlotTypedResult);
     DECLARE_CACHEOP_CASE(LoadDenseElementHoleResult);
     DECLARE_CACHEOP_CASE(LoadDenseElementExistsResult);
     DECLARE_CACHEOP_CASE(LoadTypedArrayElementExistsResult);
@@ -1233,6 +1235,11 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
           case GuardClassKind::Map:
           case GuardClassKind::BoundFunction:
           case GuardClassKind::Date:
+          case GuardClassKind::Duration:
+          case GuardClassKind::PlainTime:
+          case GuardClassKind::PlainDateTime:
+          case GuardClassKind::Instant:
+          case GuardClassKind::ZonedDateTime:
           case GuardClassKind::WeakMap:
           case GuardClassKind::WeakSet:
             if (object->getClass() != jit::ClassFor(kind)) {
@@ -1676,21 +1683,24 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         DISPATCH_CACHEOP();
       }
 
-      CACHEOP_CASE(GuardNoAllocationMetadataBuilder) {
-        uint32_t builderAddrOffset = cacheIRReader.stubOffset();
-        uintptr_t builderAddr =
-            stubInfo->getStubRawWord(cstub, builderAddrOffset);
-        if (*reinterpret_cast<uintptr_t*>(builderAddr) != 0) {
-          FAIL_IC();
-        }
+      CACHEOP_CASE(AssertNoAllocationMetadataBuilder) {
+        uint32_t hasBuilderAddrOffset = cacheIRReader.stubOffset();
+        uintptr_t hasBuilderAddr =
+            stubInfo->getStubRawWord(cstub, hasBuilderAddrOffset);
+        (void)hasBuilderAddr;
+        MOZ_ASSERT(*reinterpret_cast<uint32_t*>(hasBuilderAddr) == 0,
+                   "unexpected allocation metadata builder");
         DISPATCH_CACHEOP();
       }
 
-      CACHEOP_CASE(GuardFunctionHasJitEntry) {
+      CACHEOP_CASE(GuardFunctionHasValidJitEntry) {
         ObjOperandId funId = cacheIRReader.objOperandId();
         JSObject* fun = reinterpret_cast<JSObject*>(READ_REG(funId.id()));
         uint16_t flags = FunctionFlags::HasJitEntryFlags();
         if (!fun->as<JSFunction>().flags().hasFlags(flags)) {
+          FAIL_IC();
+        }
+        if (fun->as<JSFunction>().nargs() > JIT_ARGS_LENGTH_MAX) {
           FAIL_IC();
         }
         DISPATCH_CACHEOP();
@@ -2299,7 +2309,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         {
           PUSH_IC_FRAME();
 
-          if (!ctx.stack.check(sp, sizeof(StackVal) * (totalArgs + 6))) {
+          if (!ctx.stack.check(sp, sizeof(StackVal) * (totalArgs + 7))) {
             ReportOverRecursed(ctx.frameMgr.cxForLocalUseOnly());
             ctx.error = PBIResult::Error;
             return IC_ERROR_SENTINEL();
@@ -2369,6 +2379,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
           Value* args = reinterpret_cast<Value*>(sp);
 
           if (isNative) {
+            PUSHNATIVE(StackValNative(callee));
             PUSHNATIVE(StackValNative(argc));
             PUSHNATIVE(
                 StackValNative(MakeFrameDescriptor(FrameType::BaselineStub)));
@@ -2619,10 +2630,11 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(LoadFixedSlotResult)
-      CACHEOP_CASE_FALLTHROUGH(LoadFixedSlotTypedResult) {
+      CACHEOP_CASE_FALLTHROUGH(LoadReservedFixedSlotResult)
+      CACHEOP_CASE_FALLTHROUGH(LoadReservedFixedSlotTypedResult) {
         ObjOperandId objId = cacheIRReader.objOperandId();
         uint32_t offsetOffset = cacheIRReader.stubOffset();
-        if (cacheop == CacheOp::LoadFixedSlotTypedResult) {
+        if (cacheop == CacheOp::LoadReservedFixedSlotTypedResult) {
           // Type is unused here.
           (void)cacheIRReader.valueType();
         }
@@ -2808,8 +2820,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         ObjOperandId objId = cacheIRReader.objOperandId();
         ArrayBufferViewObject* abvo =
             reinterpret_cast<ArrayBufferViewObject*>(READ_REG(objId.id()));
-        size_t len = size_t(
-            abvo->getFixedSlot(ArrayBufferViewObject::LENGTH_SLOT).toPrivate());
+        size_t len =
+            size_t(abvo->getFixedSlotTyped(ArrayBufferViewObject::LENGTH_SLOT)
+                       .toPrivate());
         if (len > size_t(INT32_MAX)) {
           FAIL_IC();
         }
@@ -2822,8 +2835,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         ObjOperandId objId = cacheIRReader.objOperandId();
         ArrayBufferViewObject* abvo =
             reinterpret_cast<ArrayBufferViewObject*>(READ_REG(objId.id()));
-        size_t len = size_t(
-            abvo->getFixedSlot(ArrayBufferViewObject::LENGTH_SLOT).toPrivate());
+        size_t len =
+            size_t(abvo->getFixedSlotTyped(ArrayBufferViewObject::LENGTH_SLOT)
+                       .toPrivate());
         retValue = DoubleValue(double(len)).asRawBits();
         PREDICT_RETURN();
         DISPATCH_CACHEOP();
@@ -4753,13 +4767,15 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
 
       CACHEOP_CASE(StringToAtom) {
         StringOperandId strId = cacheIRReader.stringOperandId();
+        StringOperandId resultId = cacheIRReader.stringOperandId();
+        BOUNDSCHECK(resultId);
         JSString* str = reinterpret_cast<JSString*>(READ_REG(strId.id()));
         JSAtom* result =
             AtomizeStringNoGC(ctx.frameMgr.cxForLocalUseOnly(), str);
         if (!result) {
           FAIL_IC();
         }
-        WRITE_REG(strId.id(), reinterpret_cast<uint64_t>(result), STRING);
+        WRITE_REG(resultId.id(), reinterpret_cast<uint64_t>(result), STRING);
         DISPATCH_CACHEOP();
       }
 
@@ -4896,9 +4912,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         ObjOperandId objId = cacheIRReader.objOperandId();
         ArrayBufferViewObject* abvo =
             reinterpret_cast<ArrayBufferViewObject*>(READ_REG(objId.id()));
-        size_t byteOffset =
-            size_t(abvo->getFixedSlot(ArrayBufferViewObject::BYTEOFFSET_SLOT)
-                       .toPrivate());
+        size_t byteOffset = size_t(
+            abvo->getFixedSlotTyped(ArrayBufferViewObject::BYTEOFFSET_SLOT)
+                .toPrivate());
         if (byteOffset > size_t(INT32_MAX)) {
           FAIL_IC();
         }
@@ -4911,9 +4927,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         ObjOperandId objId = cacheIRReader.objOperandId();
         ArrayBufferViewObject* abvo =
             reinterpret_cast<ArrayBufferViewObject*>(READ_REG(objId.id()));
-        size_t byteOffset =
-            size_t(abvo->getFixedSlot(ArrayBufferViewObject::BYTEOFFSET_SLOT)
-                       .toPrivate());
+        size_t byteOffset = size_t(
+            abvo->getFixedSlotTyped(ArrayBufferViewObject::BYTEOFFSET_SLOT)
+                .toPrivate());
         retValue = DoubleValue(double(byteOffset)).asRawBits();
         PREDICT_RETURN();
         DISPATCH_CACHEOP();
@@ -5240,7 +5256,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
           } else {
             int32_t result = 0;
             if (!RegExpSearcherRaw(cx, regexpRooted, inputRooted, lastIndex,
-                                   nullptr, &result)) {
+                                   &result)) {
               ctx.error = PBIResult::Error;
               return IC_ERROR_SENTINEL();
             }

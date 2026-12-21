@@ -47,6 +47,7 @@ loader.lazyRequireGetter(
   [
     "findGridParentContainerForNode",
     "isNodeDead",
+    "isViewTransitionSnapshotContainingBlockNode",
     "nodeDocument",
     "getTreeWalkerFilter",
   ],
@@ -710,7 +711,7 @@ class WalkerActor extends Actor {
 
   /**
    * Return the documentElement for the document containing the
-   * given node.
+   * given node, or null if the document has no root element.
    *
    * @param NodeActor node
    *        The node whose documentElement is requested, or null
@@ -720,6 +721,9 @@ class WalkerActor extends Actor {
     const elt = isNodeDead(node)
       ? this.rootDoc.documentElement
       : nodeDocument(node.rawNode).documentElement;
+    if (!elt) {
+      return null;
+    }
     return this._getOrCreateNodeActor(elt);
   }
 
@@ -2463,7 +2467,16 @@ class WalkerActor extends Actor {
    */
   onAnonymousrootremoved(event) {
     const root = event.target;
-    const parent = this._anonParents.get(root);
+    let parent = this._anonParents.get(root);
+
+    // We can have cases where the anonymous root was created before we set the
+    // onAnonymousrootcreated event listener (e.g. for cross-document view transition).
+    // In such case, we won't have the root in `_anonParents`, but we still want to send
+    // the mutation.
+    if (!parent && isViewTransitionSnapshotContainingBlockNode(root)) {
+      // The snapshot containing block is always a child of the document element.
+      parent = root.ownerDocument.documentElement;
+    }
     if (!parent) {
       return;
     }

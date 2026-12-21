@@ -68,7 +68,7 @@
 #include "vm/StencilEnums.h"  // ImmutableScriptFlagsEnum
 #include "vm/StringType.h"    // JSAtom, js::CopyChars
 
-#include "jit/JitHints-inl.h"          // JitHints::mightHaveEagerBaselineHint
+#include "jit/JitHints-inl.h"  // JitHints::mightHaveEagerBaselineHint, JitHints::mightHaveEagerBaselineInterpreterHint
 #include "jit/JitScript-inl.h"         // AutoKeepJitScripts constructor
 #include "vm/EnvironmentObject-inl.h"  // JSObject::enclosingEnvironment
 #include "vm/JSFunction-inl.h"         // JSFunction::create
@@ -2712,7 +2712,8 @@ static bool MaybeDoEagerBaselineCompilations(JSContext* cx,
   jit::AutoKeepJitScripts keepJitScript(cx);
   RootedScript script(cx);
   Rooted<JSFunction*> fn(cx);
-  jit::BaselineCompileQueue& queue = cx->realm()->baselineCompileQueue();
+  jit::BaselineCompileQueue& queue =
+      cx->realm()->jitRealm().baselineCompileQueue();
 
   for (auto item :
        CompilationStencil::functionScriptStencils(stencil, gcOutput)) {
@@ -2727,6 +2728,15 @@ static bool MaybeDoEagerBaselineCompilations(JSContext* cx,
     // strategy is set.
     if (!doAggressive) {
       if (!jitHints->mightHaveEagerBaselineHint(script)) {
+        if (!jitHints->mightHaveEagerBaselineInterpreterHint(script)) {
+          continue;
+        }
+        if (!jit::CanBaselineInterpretScript(script)) {
+          continue;
+        }
+        if (!script->ensureHasJitScript(cx, keepJitScript)) {
+          return false;
+        }
         continue;
       }
     }
@@ -3114,8 +3124,8 @@ bool CompilationStencil::delazifySelfHostedFunction(
       }
       MOZ_ASSERT(!script->hasBaselineScript());
 
-      // JSScript destroys its BaselineScript on finalize, so we need another
-      // copy here (for now)
+      // BaselineScript is owned by the JSScript so we need to copy the cached
+      // value (for now).
       jit::BaselineScript* baselineScript =
           jit::BaselineScript::Copy(cx, v->value());
       if (!baselineScript) {
@@ -3144,6 +3154,8 @@ bool CompilationStencil::delazifySelfHostedFunction(
         return false;
       }
 
+      // Compile the BaselineScript. The JitCode will be allocated in the atoms
+      // zone and the BaselineScript will be allocated in the target zone.
       jit::BaselineOptions options(
           {jit::BaselineOption::ForceMainThreadCompilation});
       jit::MethodStatus result =
@@ -3153,13 +3165,16 @@ bool CompilationStencil::delazifySelfHostedFunction(
       }
       MOZ_ASSERT(script->hasBaselineScript());
 
+      // Make a copy of the BaselineScript in the atoms zone to put in the
+      // cache.
+      AutoAllocInAtomsZone ar(cx);
       jit::BaselineScript* baselineScript =
           jit::BaselineScript::Copy(cx, script->baselineScript());
       if (!baselineScript) {
         return false;
       }
       if (!jitCache.put(jitCacheKey, baselineScript)) {
-        jit::BaselineScript::Destroy(cx->gcContext(), baselineScript);
+        jit::BaselineScript::Destroy(cx->zone(), baselineScript);
         ReportOutOfMemory(cx);
         return false;
       }

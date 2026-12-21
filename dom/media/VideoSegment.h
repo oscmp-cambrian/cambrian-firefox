@@ -41,7 +41,7 @@ class VideoFrame {
   void SetForceBlack(bool aForceBlack) { mForceBlack = aForceBlack; }
   bool GetForceBlack() const { return mForceBlack; }
   void SetPrincipalHandle(PrincipalHandle aPrincipalHandle) {
-    mPrincipalHandle = std::forward<PrincipalHandle>(aPrincipalHandle);
+    mPrincipalHandle = std::move(aPrincipalHandle);
   }
   const PrincipalHandle& GetPrincipalHandle() const { return mPrincipalHandle; }
   const gfx::IntSize& GetIntrinsicSize() const { return mIntrinsicSize; }
@@ -140,7 +140,8 @@ class VideoSegment : public MediaSegmentBase<VideoSegment, VideoChunk> {
                               const IntSize& aIntrinsicSize,
                               const PrincipalHandle& aPrincipalHandle,
                               bool aForceBlack, TimeStamp aTimeStamp,
-                              TimeStamp aWebrtcCaptureTime);
+                              TimeStamp aWebrtcCaptureTime,
+                              VideoRotation aRotation);
   void ExtendLastFrameBy(TrackTime aDuration) {
     if (aDuration <= 0) {
       return;

@@ -35,32 +35,28 @@
 //!  - backdrop filters (see add_backdrop_filter)
 //!
 
-use api::{AlphaType, BorderDetails, BorderDisplayItem, BuiltDisplayList, BuiltDisplayListIter, PrimitiveFlags, SnapshotInfo};
-use api::{ClipId, ColorF, CommonItemProperties, ComplexClipRegion, ComponentTransferFuncType, RasterSpace};
-use api::{DebugFlags, DisplayItem, DisplayItemRef, ExternalScrollId, FilterData};
-use api::{FilterOp, FontInstanceKey, FontSize, GlyphInstance, GlyphOptions, GlyphShadowMode, GradientStop};
-use api::{IdNamespace, IframeDisplayItem, ImageKey, ImageRendering, ItemRange, ColorDepth, QualitySettings};
-use api::{LineOrientation, LineStyle, NinePatchBorderSource, PipelineId, MixBlendMode, StackingContextFlags};
+use api::{BorderKind, BuiltDisplayList, BuiltDisplayListIter, PrimitiveFlags, SnapshotInfo};
+use api::{ClipId, CommonItemProperties, ComponentTransferFuncType, RasterSpace};
+use api::{DebugFlags, DisplayItem, DisplayItemRef, DlParseContext, ExternalScrollId, FilterData};
+use api::{FilterOp, FontInstanceKey};
+use api::{IdNamespace, IframeDisplayItem, ImageKey, ItemRange, QualitySettings};
+use api::{PipelineId, MixBlendMode, StackingContextFlags};
 use api::{PropertyBinding, ReferenceFrameKind, ScrollFrameDescriptor};
-use api::{APZScrollGeneration, HasScrollLinkedEffect, SpatialId, StickyFrameDescriptor, ImageMask, ItemTag};
-use api::{ClipMode, TransformStyle, YuvColorSpace, ColorRange, YuvData, TempFilterData};
-use api::{ReferenceTransformBinding, Rotation, FillRule, SpatialTreeItem, ReferenceFrameDescriptor};
+use api::{APZScrollGeneration, HasScrollLinkedEffect, SpatialId, StickyFrameDescriptor, ItemTag};
+use api::{TransformStyle, TempFilterData};
+use api::{ReferenceTransformBinding, Rotation, SpatialTreeItem, ReferenceFrameDescriptor};
 use api::{FilterOpGraphPictureBufferId, SVGFE_GRAPH_MAX};
 use api::channel::{unbounded_channel, Receiver, Sender};
 use api::units::*;
-use crate::image_tiling::simplify_repeated_primitive;
-use api::prim_geometry::{
-    conic_gradient_prim, linear_gradient_prim, radial_gradient_prim,
-};
 use crate::box_shadow::BLUR_SAMPLE_SCALE;
-use crate::clip::{ClipIntern, ClipItemKey, ClipItemKeyKind, ClipStore};
-use crate::clip::{ClipInternData, ClipNodeId};
-use crate::clip::{PolygonDataHandle, ClipTreeBuilder};
+use crate::clip::{ClipItemKey, ClipItemKeyKind, ClipStore, SceneClipStore};
+use crate::clip::{ClipDataHandle, ClipNodeId};
+use crate::clip::ClipTreeBuilder;
+use crate::dl_interner::{DlDocumentBuilders, DlHandle, DlNamespace, DlStore};
 use crate::gpu_types::BlurEdgeMode;
 use crate::segment::EdgeMask;
 use crate::spatial_tree::{SceneSpatialTree, SpatialNodeContainer, SpatialNodeIndex};
 use crate::frame_builder::FrameBuilderConfig;
-use glyph_rasterizer::{FontInstance, SharedFontResources};
 use crate::hit_test::HitTestingScene;
 use crate::intern::Interner;
 use crate::internal_types::{FastHashMap, LayoutPrimitiveInfo, Filter, PlaneSplitterIndex};
@@ -69,29 +65,19 @@ use crate::picture::{Picture3DContext, PictureInstance};
 use crate::picture::{BlitReason, OrderedPictureChild, PrimitiveList, PictureFlags};
 use crate::surface::SurfaceInfo;
 use crate::picture_graph::PictureGraph;
-use crate::prim_store::{PrimitiveInstance, PrimitiveStoreStats};
-use crate::prim_store::{PrimitiveKind, NinePatchDescriptor, PrimitiveStore};
-use crate::prim_store::{InternablePrimitive, PictureIndex};
-use crate::prim_store::PolygonKey;
-use crate::prim_store::rectangle::RectanglePrim;
+use crate::prim_store::{PrimitiveInstance, PrimitiveInstanceIndex, PrimitiveStoreStats};
+use crate::prim_store::{PrimitiveKind, PrimitiveStore};
+use crate::prim_store::{InternablePrimitive, PictureIndex, PrimPlacement};
 use crate::prim_store::backdrop::{BackdropCapture, BackdropRender};
-use crate::prim_store::borders::ImageBorder;
-use crate::prim_store::gradient::{
-    GradientStopKey,
-};
-use crate::prim_store::image::{Image, StretchSizeKey, YuvImage};
-use crate::prim_store::line_dec::LineDecoration;
 use crate::prim_store::picture::{Picture, PictureKey};
 use crate::picture_composite_mode::{PictureCompositeKey, PictureCompositeMode};
-use crate::prim_store::text_run::TextRun;
 use crate::render_backend::SceneView;
-use crate::scene::{BuiltScene, Scene, ScenePipeline, SceneStats, StackingContextHelpers};
-use crate::scene_builder_thread::Interners;
+use crate::scene::{BackdropChain, BuiltScene, Scene, ScenePipeline, SceneStats, StackingContextHelpers};
+use crate::scene_builder_thread::{Interners, SceneDlStores};
 use crate::spatial_node::{
     ReferenceFrameInfo, StickyFrameInfo, ScrollFrameKind, SpatialNodeType
 };
 use crate::tile_cache::TileCacheBuilder;
-use euclid::approxeq::ApproxEq;
 use std::mem;
 use std::sync::Arc;
 use crate::util::{VecHelper, MaxRect};
@@ -113,7 +99,14 @@ impl NodeIdToIndexMapper {
     }
 
     fn get_spatial_node_index(&self, id: SpatialId) -> SpatialNodeIndex {
-        self.spatial_node_map[&id]
+        match self.spatial_node_map.get(&id) {
+            Some(index) => *index,
+            None => panic!(
+                "webrender: missing spatial node {:?} (defined_spatial_nodes={})",
+                id,
+                self.spatial_node_map.len(),
+            ),
+        }
     }
 }
 
@@ -205,10 +198,8 @@ struct PictureChainBuilder {
     flags: PrimitiveFlags,
     /// Requested raster space for enclosing stacking context
     raster_space: RasterSpace,
-    /// If true, set first picture as a resolve target
-    set_resolve_target: bool,
-    /// If true, mark the last picture as a sub-graph
-    establishes_sub_graph: bool,
+    /// If true, mark the last picture as the outermost of a backdrop-filter chain
+    is_backdrop_chain: bool,
 }
 
 impl PictureChainBuilder {
@@ -218,7 +209,7 @@ impl PictureChainBuilder {
         flags: PrimitiveFlags,
         spatial_node_index: SpatialNodeIndex,
         raster_space: RasterSpace,
-        is_sub_graph: bool,
+        is_backdrop_chain: bool,
     ) -> Self {
         PictureChainBuilder {
             current: PictureSource::PrimitiveList {
@@ -227,8 +218,7 @@ impl PictureChainBuilder {
             spatial_node_index,
             flags,
             raster_space,
-            establishes_sub_graph: is_sub_graph,
-            set_resolve_target: is_sub_graph,
+            is_backdrop_chain,
         }
     }
 
@@ -246,8 +236,7 @@ impl PictureChainBuilder {
             flags,
             spatial_node_index,
             raster_space,
-            establishes_sub_graph: false,
-            set_resolve_target: false,
+            is_backdrop_chain: false,
         }
     }
 
@@ -283,12 +272,6 @@ impl PictureChainBuilder {
             }
         };
 
-        let flags = if self.set_resolve_target {
-            PictureFlags::IS_RESOLVE_TARGET
-        } else {
-            PictureFlags::empty()
-        };
-
         let pic_index = PictureIndex(prim_store.pictures
             .alloc()
             .init(PictureInstance::new_image(
@@ -298,7 +281,7 @@ impl PictureChainBuilder {
                 prim_list,
                 self.spatial_node_index,
                 self.raster_space,
-                flags,
+                PictureFlags::empty(),
                 None,
             )) as u32
         );
@@ -318,9 +301,7 @@ impl PictureChainBuilder {
             spatial_node_index: self.spatial_node_index,
             flags: self.flags,
             raster_space: self.raster_space,
-            // We are now on a subsequent picture, so set_resolve_target has been handled
-            set_resolve_target: false,
-            establishes_sub_graph: self.establishes_sub_graph,
+            is_backdrop_chain: self.is_backdrop_chain,
         }
     }
 
@@ -333,8 +314,8 @@ impl PictureChainBuilder {
         snapshot: Option<SnapshotInfo>,
     ) -> PrimitiveInstance {
         let mut flags = PictureFlags::empty();
-        if self.establishes_sub_graph {
-            flags |= PictureFlags::IS_SUB_GRAPH;
+        if self.is_backdrop_chain {
+            flags |= PictureFlags::IS_BACKDROP_CHAIN;
         }
 
         match self.current {
@@ -347,10 +328,6 @@ impl PictureChainBuilder {
                 instance
             }
             PictureSource::PrimitiveList { prim_list } => {
-                if self.set_resolve_target {
-                    flags |= PictureFlags::IS_RESOLVE_TARGET;
-                }
-
                 // If no picture was created for this stacking context, create a
                 // pass-through wrapper now. This is only needed in 1-2 edge cases
                 // now, and will be removed as a follow up.
@@ -412,8 +389,20 @@ pub struct SceneBuilder<'a> {
     /// The scene that we are currently building.
     scene: &'a Scene,
 
-    /// The map of all font instances.
-    fonts: SharedFontResources,
+    /// Namespaces for the items interned by each pipeline's content display
+    /// list builder.
+    dl_builders: DlDocumentBuilders<'a>,
+
+    /// The entries interned by the content builders that scene building
+    /// itself reads: every primitive's placement, and the clip keys and
+    /// polygons that clip chain building, slice partitioning and hit testing
+    /// read.
+    scene_stores: &'a SceneDlStores,
+
+    /// Namespace of the pipeline currently being traversed, and its generation
+    /// (see `DlHandle::generation`), resolved once on entry rather than per
+    /// primitive. Iframe descent swaps it and the pop restores it.
+    dl_namespace: (DlNamespace, u32),
 
     /// The data structure that converts between ClipId/SpatialId and the various
     /// index types that the SpatialTree uses.
@@ -424,12 +413,6 @@ pub struct SceneBuilder<'a> {
 
     /// Stack of spatial node indices forming containing block for 3d contexts
     containing_block_stack: Vec<SpatialNodeIndex>,
-
-    /// Raster space in effect, one entry per open stacking context. The
-    /// values arrive already resolved on the item (see
-    /// `StackingContext::raster_space`); this only remembers the innermost one
-    /// for `add_text`.
-    raster_space_stack: Vec<RasterSpace>,
 
     /// Maintains state for any currently active shadows
 
@@ -474,6 +457,7 @@ pub struct SceneBuilder<'a> {
     /// Keep track of snapshot pictures to ensure that they are rendered even if they
     /// are off-screen and the visibility traversal does not reach them.
     snapshot_pictures: Vec<PictureIndex>,
+    backdrop_chains: Vec<BackdropChain>,
 
     /// Keep track of allocated plane splitters for this scene. A plane
     /// splitter is allocated whenever we encounter a new 3d rendering context.
@@ -504,6 +488,13 @@ pub struct SceneBuilder<'a> {
     /// pop from this stack (see StackingContextInfo::needs_extra_stacking_context)
     extra_stacking_context_stack: Vec<StackingContextInfo>,
 
+    /// The (embedder, child) pairs of the iframe items that the embedder's
+    /// embed policy rejected.
+    embed_policy_violations: Vec<(PipelineId, PipelineId)>,
+
+    /// The pipelines whose display lists have been walked by this build.
+    walked_pipelines: Vec<PipelineId>,
+
     /// Debug flags for the current scene build. Consulted e.g. to optionally
     /// disable promoting rounded-rect clips to compositor clips.
     debug_flags: DebugFlags,
@@ -513,7 +504,8 @@ impl<'a> SceneBuilder<'a> {
     pub fn build(
         scene: &Scene,
         root_pipeline: Option<PipelineId>,
-        fonts: SharedFontResources,
+        dl_builders: DlDocumentBuilders,
+        scene_stores: &SceneDlStores,
         view: &SceneView,
         frame_builder_config: &FrameBuilderConfig,
         interners: &mut Interners,
@@ -536,13 +528,14 @@ impl<'a> SceneBuilder<'a> {
         let mut builder = SceneBuilder {
             scene,
             spatial_tree,
-            fonts,
+            dl_builders,
+            scene_stores,
+            dl_namespace: dl_builders.expect(root_pipeline_id),
             config: *frame_builder_config,
             id_to_index_mapper_stack: mem::take(&mut recycler.id_to_index_mapper_stack),
             hit_testing_scene: recycler.hit_testing_scene.take().unwrap_or_else(|| HitTestingScene::new(&stats.hit_test_stats)),
             sc_stack: mem::take(&mut recycler.sc_stack),
             containing_block_stack: mem::take(&mut recycler.containing_block_stack),
-            raster_space_stack: mem::take(&mut recycler.raster_space_stack),
             prim_store: mem::take(&mut recycler.prim_store),
             clip_store: mem::take(&mut recycler.clip_store),
             interners,
@@ -557,11 +550,14 @@ impl<'a> SceneBuilder<'a> {
             picture_graph: mem::take(&mut recycler.picture_graph),
             // This vector is empty most of the time, don't bother with recycling it for now.
             snapshot_pictures: Vec::new(),
+            backdrop_chains: Vec::new(),
             next_plane_splitter_index: 0,
             prim_instances: mem::take(&mut recycler.prim_instances),
             surfaces: mem::take(&mut recycler.surfaces),
             clip_tree_builder: recycler.clip_tree_builder.take().unwrap_or_else(|| ClipTreeBuilder::new()),
             extra_stacking_context_stack: Vec::new(),
+            embed_policy_violations: Vec::new(),
+            walked_pipelines: Vec::new(),
             debug_flags,
         };
 
@@ -577,9 +573,6 @@ impl<'a> SceneBuilder<'a> {
         builder.id_to_index_mapper_stack.clear();
         builder.iframe_size.clear();
 
-        builder.raster_space_stack.clear();
-        builder.raster_space_stack.push(RasterSpace::Screen);
-
         builder.clip_tree_builder.begin();
 
         builder.build_all(
@@ -589,13 +582,16 @@ impl<'a> SceneBuilder<'a> {
 
         // Construct the picture cache primitive instance(s) from the tile cache builder
         let (tile_cache_config, tile_cache_pictures) = builder.tile_cache_builder.build(
-            &builder.config,
             &mut builder.prim_store,
             &builder.spatial_tree,
             &builder.prim_instances,
             &mut builder.clip_tree_builder,
-            &builder.interners,
+            &builder.scene_stores.clips,
         );
+
+        for params in tile_cache_config.tile_caches.values() {
+            builder.spatial_tree.add_slice_root(params.spatial_node_index);
+        }
 
         for pic_index in &builder.snapshot_pictures {
             builder.picture_graph.add_root(*pic_index);
@@ -611,7 +607,7 @@ impl<'a> SceneBuilder<'a> {
                 None,
                 &builder.clip_tree_builder,
                 &builder.prim_instances,
-                &builder.interners.clip,
+                &builder.scene_stores.clips,
             );
         }
 
@@ -621,7 +617,6 @@ impl<'a> SceneBuilder<'a> {
         recycler.sc_stack = builder.sc_stack;
         recycler.id_to_index_mapper_stack = builder.id_to_index_mapper_stack;
         recycler.containing_block_stack = builder.containing_block_stack;
-        recycler.raster_space_stack = builder.raster_space_stack;
         recycler.iframe_size = builder.iframe_size;
 
         BuiltScene {
@@ -634,12 +629,15 @@ impl<'a> SceneBuilder<'a> {
             config: builder.config,
             tile_cache_config,
             snapshot_pictures: builder.snapshot_pictures,
+            backdrop_chains: builder.backdrop_chains,
             tile_cache_pictures,
             picture_graph: builder.picture_graph,
             num_plane_splitters: builder.next_plane_splitter_index,
             prim_instances: builder.prim_instances,
             surfaces: builder.surfaces,
             clip_tree,
+            embed_policy_violations: builder.embed_policy_violations,
+            walked_pipelines: builder.walked_pipelines,
             recycler_tx: Some(recycler.tx.clone()),
         }
     }
@@ -658,7 +656,7 @@ impl<'a> SceneBuilder<'a> {
         parent_spatial_node_index: Option<SpatialNodeIndex>,
         clip_tree_builder: &ClipTreeBuilder,
         prim_instances: &[PrimitiveInstance],
-        clip_interner: &Interner<ClipIntern>,
+        clips: &SceneClipStore,
     ) {
         // Extract the prim_list (borrow check) and select the spatial node to
         // assign to unknown clusters
@@ -744,7 +742,7 @@ impl<'a> SceneBuilder<'a> {
             .and_then(|node_id| (node_id != ClipNodeId::NONE).then_some(node_id))
             .map(|node_id| clip_tree_builder.get_node(node_id));
         let lca_node = lca_tree_node
-            .map(|tree_node| &clip_interner[tree_node.handle]);
+            .map(|tree_node| &clips[tree_node.handle]);
         let lca_clip_rect = lca_tree_node
             .map(|tree_node| tree_node.unsnapped_clip_rect);
         let pic_node_id = prim_index
@@ -753,7 +751,7 @@ impl<'a> SceneBuilder<'a> {
         let pic_tree_node = pic_node_id
             .map(|node_id| clip_tree_builder.get_node(node_id));
         let pic_node = pic_tree_node
-            .map(|tree_node| &clip_interner[tree_node.handle]);
+            .map(|tree_node| &clips[tree_node.handle]);
         let pic_clip_rect = pic_tree_node
             .map(|tree_node| tree_node.unsnapped_clip_rect);
 
@@ -788,7 +786,7 @@ impl<'a> SceneBuilder<'a> {
             // clips to be identical and have the same spatial node so it's
             // simplest to just test for ClipItemKey equality (which includes
             // both spatial node and the actual clip).
-            lca_node.key == pic_node.key &&
+            lca_node == pic_node &&
             lca_clip_rect == pic_clip_rect &&
             !has_blur && direct_parent
         });
@@ -815,7 +813,7 @@ impl<'a> SceneBuilder<'a> {
                         Some(spatial_node_index),
                         clip_tree_builder,
                         prim_instances,
-                        clip_interner,
+                        clips,
                     );
                 }
             }
@@ -853,6 +851,7 @@ impl<'a> SceneBuilder<'a> {
                     self.build_sticky_frame(
                         descriptor,
                         parent_space,
+                        pipeline_id,
                     );
                 }
                 SpatialTreeItem::Invalid => {
@@ -872,9 +871,11 @@ impl<'a> SceneBuilder<'a> {
             StackingContext {
                 sc_info: StackingContextInfo,
             },
-            ReferenceFrame,
             Iframe {
                 parent_traversal: BuiltDisplayListIter<'a>,
+                /// The enclosing pipeline's namespace, to restore on the way
+                /// back out - the iframe's content interns into its own.
+                parent_dl_namespace: (DlNamespace, u32),
             }
         }
         struct BuildContext<'a> {
@@ -900,7 +901,11 @@ impl<'a> SceneBuilder<'a> {
             namespace: root_pipeline.namespace,
             kind: ContextKind::Root,
         }];
-        let mut traversal = root_pipeline.display_list.iter();
+        self.walked_pipelines.push(root_pipeline_id);
+        let mut traversal = root_pipeline.display_list.iter_with_context(DlParseContext {
+            pipeline_id: Some(root_pipeline_id),
+            built_before: root_pipeline.built_before,
+        });
 
         'outer: while let Some(bc) = stack.pop() {
             loop {
@@ -944,6 +949,7 @@ impl<'a> SceneBuilder<'a> {
                             info.stacking_context.clip_chain_id,
                             info.stacking_context.raster_space,
                             info.stacking_context.flags,
+                            info.stacking_context.shadow_offset,
                         );
 
                         let new_context = BuildContext {
@@ -960,44 +966,38 @@ impl<'a> SceneBuilder<'a> {
                         traversal = subtraversal;
                         continue 'outer;
                     }
-                    DisplayItem::PushReferenceFrame(..) => {
-                        tracy_rs::profile_scope!("build_reference_frame");
-                        let mut subtraversal = item.sub_iter();
-
-                        let new_context = BuildContext {
-                            pipeline_id: bc.pipeline_id,
-                            namespace: bc.namespace,
-                            kind: ContextKind::ReferenceFrame,
-                        };
-                        stack.push(bc);
-                        stack.push(new_context);
-
-                        subtraversal.merge_debug_stats_from(&mut traversal);
-                        traversal = subtraversal;
-                        continue 'outer;
-                    }
-                    DisplayItem::PopReferenceFrame |
                     DisplayItem::PopStackingContext => break,
                     DisplayItem::Iframe(ref info) => {
                         tracy_rs::profile_scope!("iframe");
 
+                        // A pipeline that is already being traversed would be
+                        // built again recursively, without end.
+                        if info.pipeline_id == bc.pipeline_id
+                            || stack.iter().any(|ctx| ctx.pipeline_id == info.pipeline_id) {
+                            continue;
+                        }
+
+                        if !self.scene.may_embed(bc.pipeline_id, info.pipeline_id) {
+                            self.embed_policy_violations.push((bc.pipeline_id, info.pipeline_id));
+                            continue;
+                        }
+
                         let space = self.get_space(info.space_and_clip.spatial_id);
-                        // Note: the referenced pipeline is not checked against the
-                        // parent pipeline's namespace. Nesting pipelines across
-                        // namespaces is legitimate (a content process embeds the
-                        // pipelines of its out-of-process iframes and of its async
-                        // image pipelines), so validating iframe references needs
-                        // ownership information webrender doesn't have.
                         let (namespace, subtraversal) = match self.push_iframe(info, space) {
                             Some(pair) => pair,
                             None => continue,
                         };
 
+                        let iframe_dl_namespace = self.dl_builders.expect(info.pipeline_id);
                         let new_context = BuildContext {
                             pipeline_id: info.pipeline_id,
                             namespace,
                             kind: ContextKind::Iframe {
                                 parent_traversal: mem::replace(&mut traversal, subtraversal),
+                                parent_dl_namespace: mem::replace(
+                                    &mut self.dl_namespace,
+                                    iframe_dl_namespace,
+                                ),
                             },
                         };
                         stack.push(bc);
@@ -1015,9 +1015,8 @@ impl<'a> SceneBuilder<'a> {
                 ContextKind::StackingContext { sc_info } => {
                     self.pop_stacking_context(sc_info);
                 }
-                ContextKind::ReferenceFrame => {
-                }
-                ContextKind::Iframe { parent_traversal } => {
+                ContextKind::Iframe { parent_traversal, parent_dl_namespace } => {
+                    self.dl_namespace = parent_dl_namespace;
                     self.iframe_size.pop();
                     self.clip_tree_builder.pop_clip();
                     self.clip_tree_builder.pop_clip();
@@ -1061,6 +1060,7 @@ impl<'a> SceneBuilder<'a> {
         &mut self,
         info: &StickyFrameDescriptor,
         parent_node_index: SpatialNodeIndex,
+        pipeline_id: PipelineId,
     ) {
         let sticky_frame_info = StickyFrameInfo::new(
             info.bounds,
@@ -1073,7 +1073,7 @@ impl<'a> SceneBuilder<'a> {
         let index = self.spatial_tree.add_sticky_frame(
             parent_node_index,
             sticky_frame_info,
-            info.id.pipeline_id(),
+            pipeline_id,
         );
         self.id_to_index_mapper_stack.last_mut().unwrap().add_spatial_node(info.id, index);
     }
@@ -1197,7 +1197,9 @@ impl<'a> SceneBuilder<'a> {
         self.add_rect_clip_node(
             ClipId::root(iframe_pipeline_id),
             info.space_and_clip.spatial_id,
-            &info.clip_rect,
+            info.clip_rect,
+            info.clip,
+            false,
         );
 
         self.clip_tree_builder.push_clip_id(ClipId::root(iframe_pipeline_id));
@@ -1262,7 +1264,11 @@ impl<'a> SceneBuilder<'a> {
             iframe_pipeline_id,
         );
 
-        Some((pipeline.namespace, pipeline.display_list.iter()))
+        self.walked_pipelines.push(iframe_pipeline_id);
+        Some((pipeline.namespace, pipeline.display_list.iter_with_context(DlParseContext {
+            pipeline_id: Some(iframe_pipeline_id),
+            built_before: pipeline.built_before,
+        })))
     }
 
     fn get_space(
@@ -1300,30 +1306,21 @@ impl<'a> SceneBuilder<'a> {
             common.clip_chain_id,
         );
 
+        let aligned_aa_edges = if common.flags.contains(PrimitiveFlags::ANTIALISED) {
+            EdgeMask::all()
+        } else {
+            EdgeMask::empty()
+        };
+
         let layout = LayoutPrimitiveInfo {
             rect: prim_rect,
             clip_rect,
             flags: common.flags,
-            // TODO: for CSS primitives axis-aligned edges should not get anti-aliased whereas
-            // for SVG primitives, they should. WebRender currently does not apply anti-aliasing
-            // to SVG aligned primitives as it should, which has gone largely unnoticed because
-            // most SVG primitives are rendered via blob-images.
-            aligned_aa_edges: EdgeMask::empty(),
+            aligned_aa_edges,
             transformed_aa_edges: EdgeMask::all(),
         };
 
         (layout, spatial_node_index, clip_node_id)
-    }
-
-    fn process_common_properties_with_bounds(
-        &mut self,
-        common: &CommonItemProperties,
-        bounds: LayoutRect,
-    ) -> (LayoutPrimitiveInfo, SpatialNodeIndex, ClipNodeId) {
-        self.process_common_properties(
-            common,
-            Some(bounds),
-        )
     }
 
     /// `namespace` is the id namespace this display list is allowed to reference
@@ -1338,128 +1335,66 @@ impl<'a> SceneBuilder<'a> {
             DisplayItem::Image(ref info) => {
                 tracy_rs::profile_scope!("image");
 
-                if !validate_image_key(info.image_key, namespace) {
-                    return;
-                }
-
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                self.add_image(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    StretchSizeKey::fills_prim(),
-                    LayoutSize::zero(),
-                    info.image_key,
-                    info.image_rendering,
-                    info.alpha_type,
-                    info.color,
-                );
-            }
-            DisplayItem::RepeatingImage(ref info) => {
-                tracy_rs::profile_scope!("repeating_image");
-
-                if !validate_image_key(info.image_key, namespace) {
-                    return;
-                }
-
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                let stretch_size = process_image_stretch_size(
-                    &layout.rect,
-                    info.stretch_size,
-                );
-
-                self.add_image(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    stretch_size,
-                    info.tile_spacing,
-                    info.image_key,
-                    info.image_rendering,
-                    info.alpha_type,
-                    info.color,
+                // The key's namespace is checked where the entry is resolved.
+                let stores = self.scene_stores;
+                self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.images,
+                    info.image,
+                    |handle| PrimitiveKind::Image { handle },
                 );
             }
             DisplayItem::YuvImage(ref info) => {
                 tracy_rs::profile_scope!("yuv_image");
 
-                if !validate_yuv_data(&info.yuv_data, namespace) {
-                    return;
-                }
-
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                self.add_yuv_image(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    info.yuv_data,
-                    info.color_depth,
-                    info.color_space,
-                    info.color_range,
-                    info.image_rendering,
+                // The planes' namespaces are checked where the entry is resolved.
+                let stores = self.scene_stores;
+                self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.yuv_images,
+                    info.yuv_image,
+                    |handle| PrimitiveKind::YuvImage { handle },
                 );
             }
             DisplayItem::Text(ref info) => {
                 tracy_rs::profile_scope!("text");
 
-                if !validate_font_instance_key(info.font_key, namespace) {
-                    return;
-                }
-
-                // TODO(aosmond): Snapping text primitives does not make much sense, given the
-                // primitive bounds and clip are supposed to be conservative, not definitive.
-                // E.g. they should be able to grow and not impact the output. However there
-                // are subtle interactions between the primitive origin and the glyph offset
-                // which appear to be significant (presumably due to some sort of accumulated
-                // error throughout the layers). We should fix this at some point.
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                self.add_text(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    &info.font_key,
-                    &info.color,
-                    item.glyphs(),
-                    info.glyph_options,
-                    info.shadow,
+                // The font instance key travels in the interned run rather than
+                // the display item, so its namespace is checked once per
+                // interned entry where the run is resolved.
+                let stores = self.scene_stores;
+                self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.text_runs,
+                    info.text_run,
+                    |handle| PrimitiveKind::TextRun { handle },
                 );
             }
             DisplayItem::Rectangle(ref info) => {
                 tracy_rs::profile_scope!("rect");
 
-                let (mut layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
+                // The display list builder drops every other fully transparent
+                // rectangle at record time, but records a checkerboard
+                // background whatever its colour, since the barrier is keyed
+                // off the flag alone. Such a rectangle draws nothing and
+                // carries no handle; nothing else reaches here without one.
+                if info.rect == api::interning::Handle::INVALID {
+                    self.add_tile_cache_barrier_if_needed(SliceFlags::empty());
+                    return;
+                }
+
+                let stores = self.scene_stores;
+                let flags = self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.rectangles,
+                    info.rect,
+                    |handle| PrimitiveKind::Rectangle { handle },
                 );
-
-                layout.transformed_aa_edges &= info.transformed_aa_edges;
-
-                self.add_primitive(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    RectanglePrim {
-                        color: info.color.into(),
-                    },
-                );
-
-                if info.common.flags.contains(PrimitiveFlags::CHECKERBOARD_BACKGROUND) {
+                if flags.contains(PrimitiveFlags::CHECKERBOARD_BACKGROUND) {
                     self.add_tile_cache_barrier_if_needed(SliceFlags::empty());
                 }
             }
@@ -1504,172 +1439,152 @@ impl<'a> SceneBuilder<'a> {
             DisplayItem::Line(ref info) => {
                 tracy_rs::profile_scope!("line");
 
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.area,
-                );
-
-                self.add_line(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    info.wavy_line_thickness,
-                    info.orientation,
-                    info.color,
-                    info.style,
-                );
+                // A line captured for a shadow with nothing to draw itself
+                // carries no handle; its copy was recorded in its place.
+                if info.line != api::interning::Handle::INVALID {
+                    let stores = self.scene_stores;
+                    self.add_dl_prim(
+                        info.spatial_id,
+                        info.clip_chain_id,
+                        &stores.line_decorations,
+                        info.line,
+                        |handle| PrimitiveKind::LineDecoration { handle },
+                    );
+                }
             }
             DisplayItem::Gradient(ref info) => {
                 tracy_rs::profile_scope!("gradient");
 
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
+                let stores = self.scene_stores;
+                self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.linear_gradients,
+                    info.gradient,
+                    |handle| PrimitiveKind::LinearGradient { handle },
                 );
-
-                if let Some(prim_key_kind) = linear_gradient_prim(
-                    layout.rect,
-                    info.gradient.start_point,
-                    info.gradient.end_point,
-                    read_gradient_stops(item.gradient_stops()),
-                    info.gradient.extend_mode,
-                    info.tile_size,
-                    info.tile_spacing,
-                    None,
-                ) {
-                    self.add_primitive(
-                        spatial_node_index,
-                        clip_node_id,
-                        &layout,
-                        prim_key_kind,
-                    );
-                }
             }
             DisplayItem::RadialGradient(ref info) => {
                 tracy_rs::profile_scope!("radial");
 
-                let (mut layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                layout.transformed_aa_edges &= info.transformed_aa_edges;
-
-                let prim_key_kind = radial_gradient_prim(
-                    layout.rect,
-                    info.gradient.center,
-                    info.gradient.start_offset * info.gradient.radius.width,
-                    info.gradient.end_offset * info.gradient.radius.width,
-                    info.gradient.radius.width / info.gradient.radius.height,
-                    read_gradient_stops(item.gradient_stops()),
-                    info.gradient.extend_mode,
-                    info.tile_size,
-                    info.tile_spacing,
-                    None,
-                );
-
-                self.add_primitive(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    prim_key_kind,
+                let stores = self.scene_stores;
+                self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.radial_gradients,
+                    info.gradient,
+                    |handle| PrimitiveKind::RadialGradient { handle },
                 );
             }
             DisplayItem::ConicGradient(ref info) => {
                 tracy_rs::profile_scope!("conic");
 
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                let prim_key_kind = conic_gradient_prim(
-                    layout.rect,
-                    info.gradient.center,
-                    info.gradient.angle,
-                    info.gradient.start_offset,
-                    info.gradient.end_offset,
-                    read_gradient_stops(item.gradient_stops()),
-                    info.gradient.extend_mode,
-                    info.tile_size,
-                    info.tile_spacing,
-                    None,
-                );
-
-                self.add_primitive(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    prim_key_kind,
+                let stores = self.scene_stores;
+                self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.conic_gradients,
+                    info.gradient,
+                    |handle| PrimitiveKind::ConicGradient { handle },
                 );
             }
             DisplayItem::BoxShadow(ref info) => {
                 tracy_rs::profile_scope!("box_shadow");
 
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                self.add_box_shadow(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    &info.offset,
-                    info.color,
-                    info.blur_radius,
-                    info.spread_amount,
-                    info.border_radius,
-                    info.shadow_radius,
-                    info.clip_mode,
+                let stores = self.scene_stores;
+                self.add_dl_prim(
+                    info.spatial_id,
+                    info.clip_chain_id,
+                    &stores.box_shadows,
+                    info.box_shadow,
+                    |handle| PrimitiveKind::BoxShadow { handle },
                 );
             }
             DisplayItem::Border(ref info) => {
                 tracy_rs::profile_scope!("border");
 
-                if let BorderDetails::NinePatch(ref border) = info.details {
-                    if let NinePatchBorderSource::Image(key, _) = border.source {
-                        if !validate_image_key(key, namespace) {
-                            return;
-                        }
+                // Every kind is a handle; a nine-patch's descriptor, widths
+                // included, is in its key, and an image source's key namespace
+                // is checked where the entry is resolved. A gradient-sourced
+                // nine-patch is the gradient it is.
+                let stores = self.scene_stores;
+                let (spatial_id, clip_chain_id) = (info.spatial_id, info.clip_chain_id);
+                match info.details {
+                    BorderKind::Normal(border) => {
+                        self.add_dl_prim(
+                            spatial_id,
+                            clip_chain_id,
+                            &stores.normal_borders,
+                            border,
+                            |handle| PrimitiveKind::NormalBorder { handle },
+                        );
+                    }
+                    BorderKind::NinePatchImage(border) => {
+                        self.add_dl_prim(
+                            spatial_id,
+                            clip_chain_id,
+                            &stores.image_borders,
+                            border,
+                            |handle| PrimitiveKind::ImageBorder { handle },
+                        );
+                    }
+                    BorderKind::NinePatchLinearGradient(gradient) => {
+                        self.add_dl_prim(
+                            spatial_id,
+                            clip_chain_id,
+                            &stores.linear_gradients,
+                            gradient,
+                            |handle| PrimitiveKind::LinearGradient { handle },
+                        );
+                    }
+                    BorderKind::NinePatchRadialGradient(gradient) => {
+                        self.add_dl_prim(
+                            spatial_id,
+                            clip_chain_id,
+                            &stores.radial_gradients,
+                            gradient,
+                            |handle| PrimitiveKind::RadialGradient { handle },
+                        );
+                    }
+                    BorderKind::NinePatchConicGradient(gradient) => {
+                        self.add_dl_prim(
+                            spatial_id,
+                            clip_chain_id,
+                            &stores.conic_gradients,
+                            gradient,
+                            |handle| PrimitiveKind::ConicGradient { handle },
+                        );
                     }
                 }
-
-                let (layout, spatial_node_index, clip_node_id) = self.process_common_properties_with_bounds(
-                    &info.common,
-                    info.bounds,
-                );
-
-                self.add_border(
-                    spatial_node_index,
-                    clip_node_id,
-                    &layout,
-                    info,
-                    item.gradient_stops(),
-                );
             }
             DisplayItem::ImageMaskClip(ref info) => {
                 tracy_rs::profile_scope!("image_clip");
 
-                // The clip node has to be defined either way, since later clip
-                // chain items refer to it by id. Neutralize a foreign mask into
-                // an empty one, which clips everything out, rather than dropping
-                // the clip and letting the masked content draw unclipped.
-                let image_mask = if validate_image_key(info.image_mask.image, namespace) {
-                    info.image_mask
-                } else {
-                    ImageMask {
-                        image: ImageKey::DUMMY,
-                        rect: LayoutRect::zero(),
-                    }
-                };
-
                 self.add_image_mask_clip_node(
                     info.id,
                     info.spatial_id,
-                    &image_mask,
-                    info.fill_rule,
-                    item.points(),
+                    info.rect,
+                    info.clip,
+                    namespace,
+                );
+            }
+            DisplayItem::PathClip(ref info) => {
+                tracy_rs::profile_scope!("path_clip");
+
+                self.add_path_clip_node(
+                    info.id,
+                    info.spatial_id,
+                    info.rect,
+                    info.clip,
+                );
+            }
+            DisplayItem::BorderClip(ref info) => {
+                self.add_rect_clip_node(
+                    info.id,
+                    info.spatial_id,
+                    info.clip_rect,
+                    info.clip,
+                    false,
                 );
             }
             DisplayItem::RoundedRectClip(ref info) => {
@@ -1678,8 +1593,10 @@ impl<'a> SceneBuilder<'a> {
                 self.add_rounded_rect_clip_node(
                     info.id,
                     info.spatial_id,
-                    &info.clip,
+                    info.rect,
+                    info.clip,
                     info.snap_outset,
+                    info.anti_aliased,
                 );
             }
             DisplayItem::RectClip(ref info) => {
@@ -1688,7 +1605,9 @@ impl<'a> SceneBuilder<'a> {
                 self.add_rect_clip_node(
                     info.id,
                     info.spatial_id,
-                    &info.clip_rect,
+                    info.clip_rect,
+                    info.clip,
+                    info.anti_aliased,
                 );
             }
             DisplayItem::ClipChain(ref info) => {
@@ -1721,15 +1640,11 @@ impl<'a> SceneBuilder<'a> {
             }
 
             // Do nothing; these are dummy items for the display list parser
-            DisplayItem::SetGradientStops |
             DisplayItem::SetFilterOps |
-            DisplayItem::SetFilterData |
-            DisplayItem::SetPoints => {}
+            DisplayItem::SetFilterData => {}
 
             // Special items that are handled in the parent method
             DisplayItem::PushStackingContext(..) |
-            DisplayItem::PushReferenceFrame(..) |
-            DisplayItem::PopReferenceFrame |
             DisplayItem::PopStackingContext |
             DisplayItem::Iframe(_) => {
                 unreachable!("Handled in `build_all`")
@@ -1788,7 +1703,7 @@ impl<'a> SceneBuilder<'a> {
             spatial_node_index,
             clip_node_id,
             &self.clip_tree_builder,
-            self.interners,
+            self.scene_stores,
         );
     }
 
@@ -1823,6 +1738,7 @@ impl<'a> SceneBuilder<'a> {
                     prim_rect,
                     prim_local_clip_rect,
                     spatial_node_index,
+                    spatial_node_index,
                     flags,
                     self.spatial_tree,
                     &self.quality_settings,
@@ -1833,70 +1749,37 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    /// Convenience interface that creates a primitive entry and adds it
-    /// to the draw list.
-    pub fn add_primitive<P>(
+    /// Add the instance of an item that refers to a primitive interned by the
+    /// content builder. The item names the spatial node, the clip chain and the
+    /// handle; where the instance goes comes from the scene store's copy of the
+    /// key. Returns the primitive's flags.
+    fn add_dl_prim<K>(
         &mut self,
-        spatial_node_index: SpatialNodeIndex,
-        clip_node_id: ClipNodeId,
-        info: &LayoutPrimitiveInfo,
-        prim: P,
-    )
-    where
-        P: InternablePrimitive + IsVisible,
-        Interners: AsMut<Interner<P>>,
-    {
-        if prim.is_visible() {
-            self.clip_tree_builder.debug_check_clip_stack(clip_node_id);
+        spatial_id: SpatialId,
+        clip_chain_id: api::ClipChainId,
+        placements: &DlStore<K, PrimPlacement>,
+        handle: api::interning::Handle<K>,
+        kind: impl FnOnce(DlHandle<K>) -> PrimitiveKind,
+    ) -> PrimitiveFlags {
+        let spatial_node_index = self.get_space(spatial_id);
+        let clip_node_id = self.get_clip_node(clip_chain_id);
+        self.clip_tree_builder.debug_check_clip_stack(clip_node_id);
 
-            self.add_prim_to_draw_list(
-                info,
-                spatial_node_index,
-                clip_node_id,
-                prim,
-            );
-        }
-    }
+        let (namespace, generation) = self.dl_namespace;
+        let handle = DlHandle::new(namespace, generation, handle.slot());
+        let placement = &placements[handle];
+        let (rect, clip_rect, flags) = (placement.rect, placement.clip_rect, placement.flags);
 
-
-    fn add_prim_to_draw_list<P>(
-        &mut self,
-        info: &LayoutPrimitiveInfo,
-        spatial_node_index: SpatialNodeIndex,
-        clip_node_id: ClipNodeId,
-        prim: P,
-    )
-    where
-        P: InternablePrimitive,
-        Interners: AsMut<Interner<P>>,
-    {
-        let prim_instance = self.create_primitive(
-            info,
-            clip_node_id,
-            prim,
-        );
+        let prim_instance = PrimitiveInstance::new(kind(handle), clip_node_id);
         self.add_primitive_to_draw_list(
             prim_instance,
-            info.rect,
-            info.clip_rect,
+            rect,
+            clip_rect,
             spatial_node_index,
-            info.flags,
+            flags,
         );
-    }
 
-    fn make_current_slice_atomic_if_required(&mut self) {
-        let has_non_wrapping_sc = self.sc_stack
-            .iter()
-            .position(|sc| {
-                !sc.flags.contains(StackingContextFlags::WRAPS_BACKDROP_FILTER)
-            })
-            .is_some();
-
-        if has_non_wrapping_sc {
-            return;
-        }
-
-        self.tile_cache_builder.make_current_slice_atomic();
+        flags
     }
 
     /// If no stacking contexts are present (i.e. we are adding prims to a tile
@@ -1926,6 +1809,7 @@ impl<'a> SceneBuilder<'a> {
         clip_chain_id: Option<api::ClipChainId>,
         raster_space: RasterSpace,
         flags: StackingContextFlags,
+        shadow_offset: LayoutVector2D,
     ) -> StackingContextInfo {
         tracy_rs::profile_scope!("push_stacking_context");
 
@@ -1955,6 +1839,7 @@ impl<'a> SceneBuilder<'a> {
                 clip_chain_id,
                 raster_space,
                 flags,
+                LayoutVector2D::zero(),
             );
             info.pop_stacking_context = true;
             self.extra_stacking_context_stack.push(info);
@@ -1974,8 +1859,6 @@ impl<'a> SceneBuilder<'a> {
             !composite_ops.is_empty(),
             composite_ops.snapshot.is_some(),
         );
-
-        self.raster_space_stack.push(raster_space);
 
         // Get the transform-style of the parent stacking context,
         // which determines if we *might* need to draw this on
@@ -2075,7 +1958,7 @@ impl<'a> SceneBuilder<'a> {
         // If this stacking context has any complex clips, we need to draw it
         // to an off-screen surface.
         if let Some(clip_chain_id) = clip_chain_id {
-            if self.clip_tree_builder.clip_chain_has_complex_clips(clip_chain_id, &self.interners) {
+            if self.clip_tree_builder.clip_chain_has_complex_clips(clip_chain_id, &self.scene_stores.clips) {
                 // At the root level, if all complex clips are fixed-position
                 // rounded rectangles, we can skip the intermediate surface.
                 // The clips will be promoted to compositor clips on the tile
@@ -2091,7 +1974,7 @@ impl<'a> SceneBuilder<'a> {
                    !self.sc_stack.is_empty() ||
                    !self.clip_tree_builder.clip_chain_complex_clips_are_promotable(
                        clip_chain_id,
-                       &self.interners,
+                       &self.scene_stores.clips,
                        &self.spatial_tree,
                    )
                 {
@@ -2109,6 +1992,13 @@ impl<'a> SceneBuilder<'a> {
             self.sc_stack.last(),
             prim_flags,
         );
+
+        // A shadow's contents must be snapped relative to the shadowed content,
+        // which needs a picture to carry the offset; without filters it is a
+        // pass-through picture, so no surface.
+        if shadow_offset != LayoutVector2D::zero() {
+            is_redundant = false;
+        }
 
         // If the stacking context is a blend container, and if we're at the top level
         // of the stacking context tree, we may be able to make this blend container into a tile
@@ -2128,7 +2018,7 @@ impl<'a> SceneBuilder<'a> {
                 // and use that slice as the backing surface for the blend container
                 if self.tile_cache_builder.is_current_slice_empty() &&
                    self.spatial_tree.is_root_coord_system(spatial_node_index) &&
-                   !self.clip_tree_builder.clip_node_has_complex_clips(clip_node_id, &self.interners)
+                   !self.clip_tree_builder.clip_node_has_complex_clips(clip_node_id, &self.scene_stores.clips)
                 {
                     self.add_tile_cache_barrier_if_needed(SliceFlags::IS_ATOMIC);
                     self.tile_cache_builder.make_current_slice_atomic();
@@ -2169,8 +2059,11 @@ impl<'a> SceneBuilder<'a> {
 
             // Push the SC onto the stack, so we know how to handle things in
             // pop_stacking_context.
+            let mut prim_list = PrimitiveList::empty();
+            prim_list.shadow_offset = shadow_offset;
+
             self.sc_stack.push(FlattenedStackingContext {
-                prim_list: PrimitiveList::empty(),
+                prim_list,
                 prim_flags,
                 spatial_node_index,
                 clip_node_id,
@@ -2193,9 +2086,6 @@ impl<'a> SceneBuilder<'a> {
         tracy_rs::profile_scope!("pop_stacking_context");
 
         self.clip_tree_builder.pop_clip();
-
-        // Pop off current raster space (pushed unconditionally in push_stacking_context)
-        self.raster_space_stack.pop().unwrap();
 
         // If the stacking context formed a containing block, pop off the stack
         if info.pop_containing_block {
@@ -2572,44 +2462,37 @@ impl<'a> SceneBuilder<'a> {
         );
     }
 
+    /// The receiver-side handle for a clip interned by this display list's
+    /// builder.
+    fn clip_handle(&self, clip: api::interning::Handle<ClipItemKey>) -> ClipDataHandle {
+        let (namespace, generation) = self.dl_namespace;
+        DlHandle::new(namespace, generation, clip.slot())
+    }
+
     fn add_image_mask_clip_node(
         &mut self,
         new_node_id: ClipId,
         spatial_id: SpatialId,
-        image_mask: &ImageMask,
-        fill_rule: FillRule,
-        points_range: ItemRange<LayoutPoint>,
+        mask_rect: LayoutRect,
+        clip: api::interning::Handle<ClipItemKey>,
+        namespace: IdNamespace,
     ) {
         let spatial_node_index = self.get_space(spatial_id);
+        let handle = self.clip_handle(clip);
 
-        let mask_rect = image_mask.rect;
-
-        let points: Vec<LayoutPoint> = points_range.iter().collect();
-
-        // If any points are provided, then intern a polygon with the points and fill rule.
-        let mut polygon_handle: Option<PolygonDataHandle> = None;
-        if points.len() > 0 {
-            let item = PolygonKey::new(&points, fill_rule);
-
-            let handle = self
-                .interners
-                .polygon
-                .intern(&item, || item);
-            polygon_handle = Some(handle);
-        }
-
-        let item = ClipItemKey {
-            kind: ClipItemKeyKind::image_mask(image_mask, polygon_handle),
+        // The clip node has to be defined either way, since later clip chain
+        // items refer to it by id. Neutralize a foreign mask into an empty one,
+        // which clips everything out, rather than dropping the clip and letting
+        // the masked content draw unclipped. The scene-side store holds the key
+        // as content sent it, so this is the same check the render backend's
+        // copy already went through; a mask that names no image at all
+        // (`ImageKey::DUMMY`) passes it, as it always has.
+        let mask_rect = match self.scene_stores.clips[handle].kind {
+            ClipItemKeyKind::ImageMask(image, _) if !validate_image_key(image, namespace) => {
+                LayoutRect::zero()
+            }
+            _ => mask_rect,
         };
-
-        let handle = self
-            .interners
-            .clip
-            .intern(&item, || {
-                ClipInternData {
-                    key: item,
-                }
-            });
 
         self.clip_tree_builder.define_image_mask_clip(
             new_node_id,
@@ -2619,34 +2502,53 @@ impl<'a> SceneBuilder<'a> {
         );
     }
 
+    fn add_path_clip_node(
+        &mut self,
+        new_node_id: ClipId,
+        spatial_id: SpatialId,
+        rect: LayoutRect,
+        clip: api::interning::Handle<ClipItemKey>,
+    ) {
+        let spatial_node_index = self.get_space(spatial_id);
+        let handle = self.clip_handle(clip);
+
+        // As with image masks, a handle naming no path is neutralized into an
+        // empty clip rather than dropped, so that later clip chain items
+        // referring to this id still resolve and the content stays clipped.
+        let rect = match self.scene_stores.clips[handle].kind {
+            ClipItemKeyKind::Path(path, ..) if self.scene_stores.path.get(handle.sibling(path.slot())).is_none() => {
+                warn!("path clip refers to an unknown path {:?}", path);
+                LayoutRect::zero()
+            }
+            _ => rect,
+        };
+
+        self.clip_tree_builder.define_path_clip(
+            new_node_id,
+            handle,
+            spatial_node_index,
+            rect,
+        );
+    }
+
     /// Add a new rectangle clip, positioned by the spatial node in the `space_and_clip`.
     fn add_rect_clip_node(
         &mut self,
         new_node_id: ClipId,
         spatial_id: SpatialId,
-        clip_rect: &LayoutRect,
+        clip_rect: LayoutRect,
+        clip: api::interning::Handle<ClipItemKey>,
+        anti_aliased: bool,
     ) {
         let spatial_node_index = self.get_space(spatial_id);
-
-        let clip_rect = *clip_rect;
-
-        let item = ClipItemKey {
-            kind: ClipItemKeyKind::rectangle(ClipMode::Clip),
-        };
-        let handle = self
-            .interners
-            .clip
-            .intern(&item, || {
-                ClipInternData {
-                    key: item,
-                }
-            });
+        let handle = self.clip_handle(clip);
 
         self.clip_tree_builder.define_rect_clip(
             new_node_id,
             handle,
             spatial_node_index,
             clip_rect,
+            anti_aliased,
         );
     }
 
@@ -2654,29 +2556,13 @@ impl<'a> SceneBuilder<'a> {
         &mut self,
         new_node_id: ClipId,
         spatial_id: SpatialId,
-        clip: &ComplexClipRegion,
+        region_rect: LayoutRect,
+        clip: api::interning::Handle<ClipItemKey>,
         snap_outset: f32,
+        anti_aliased: bool,
     ) {
         let spatial_node_index = self.get_space(spatial_id);
-
-        let region_rect = clip.rect;
-
-        let item = ClipItemKey {
-            kind: ClipItemKeyKind::rounded_rect(
-                clip.radii,
-                clip.inset,
-                clip.mode,
-            ),
-        };
-
-        let handle = self
-            .interners
-            .clip
-            .intern(&item, || {
-                ClipInternData {
-                    key: item,
-                }
-            });
+        let handle = self.clip_handle(clip);
 
         self.clip_tree_builder.define_rounded_rect_clip(
             new_node_id,
@@ -2684,6 +2570,7 @@ impl<'a> SceneBuilder<'a> {
             spatial_node_index,
             region_rect,
             snap_outset,
+            anti_aliased,
         );
     }
 
@@ -2713,299 +2600,6 @@ impl<'a> SceneBuilder<'a> {
         );
         self.id_to_index_mapper_stack.last_mut().unwrap().add_spatial_node(new_node_id, node_index);
         node_index
-    }
-
-    pub fn add_line(
-        &mut self,
-        spatial_node_index: SpatialNodeIndex,
-        clip_node_id: ClipNodeId,
-        info: &LayoutPrimitiveInfo,
-        wavy_line_thickness: f32,
-        orientation: LineOrientation,
-        color: ColorF,
-        style: LineStyle,
-    ) {
-        self.add_primitive(
-            spatial_node_index,
-            clip_node_id,
-            &info,
-            LineDecoration {
-                style,
-                orientation,
-                wavy_line_thickness: Au::from_f32_px(wavy_line_thickness),
-                color: color.into(),
-            },
-        );
-    }
-
-    pub fn add_border(
-        &mut self,
-        spatial_node_index: SpatialNodeIndex,
-        clip_node_id: ClipNodeId,
-        info: &LayoutPrimitiveInfo,
-        border_item: &BorderDisplayItem,
-        gradient_stops: ItemRange<GradientStop>,
-    ) {
-        match border_item.details {
-            BorderDetails::NinePatch(ref border) => {
-                let nine_patch = NinePatchDescriptor {
-                    width: border.width,
-                    height: border.height,
-                    slice: border.slice,
-                    fill: border.fill,
-                    repeat_horizontal: border.repeat_horizontal,
-                    repeat_vertical: border.repeat_vertical,
-                    widths: border_item.widths.into(),
-                };
-
-                match border.source {
-                    NinePatchBorderSource::Image(key, rendering) => {
-                        let prim = ImageBorder {
-                            key,
-                            rendering,
-                            tile: None,
-                            nine_patch,
-                        };
-
-                        self.add_primitive(
-                            spatial_node_index,
-                            clip_node_id,
-                            info,
-                            prim,
-                        );
-                    }
-                    NinePatchBorderSource::Gradient(gradient) => {
-                        let prim = match linear_gradient_prim(
-                            info.rect,
-                            gradient.start_point,
-                            gradient.end_point,
-                            read_gradient_stops(gradient_stops),
-                            gradient.extend_mode,
-                            LayoutSize::new(border.height as f32, border.width as f32),
-                            LayoutSize::zero(),
-                            Some(Box::new(nine_patch)),
-                        ) {
-                            Some(prim) => prim,
-                            None => return,
-                        };
-
-                        self.add_primitive(
-                            spatial_node_index,
-                            clip_node_id,
-                            info,
-                            prim,
-                        );
-                    }
-                    NinePatchBorderSource::RadialGradient(gradient) => {
-                        let prim = radial_gradient_prim(
-                            info.rect,
-                            gradient.center,
-                            gradient.start_offset * gradient.radius.width,
-                            gradient.end_offset * gradient.radius.width,
-                            gradient.radius.width / gradient.radius.height,
-                            read_gradient_stops(gradient_stops),
-                            gradient.extend_mode,
-                            LayoutSize::new(border.height as f32, border.width as f32),
-                            LayoutSize::zero(),
-                            Some(Box::new(nine_patch)),
-                        );
-
-                        self.add_primitive(
-                            spatial_node_index,
-                            clip_node_id,
-                            info,
-                            prim,
-                        );
-                    }
-                    NinePatchBorderSource::ConicGradient(gradient) => {
-                        let prim = conic_gradient_prim(
-                            info.rect,
-                            gradient.center,
-                            gradient.angle,
-                            gradient.start_offset,
-                            gradient.end_offset,
-                            read_gradient_stops(gradient_stops),
-                            gradient.extend_mode,
-                            LayoutSize::new(border.height as f32, border.width as f32),
-                            LayoutSize::zero(),
-                            Some(Box::new(nine_patch)),
-                        );
-
-                        self.add_primitive(
-                            spatial_node_index,
-                            clip_node_id,
-                            info,
-                            prim,
-                        );
-                    }
-                };
-            }
-            BorderDetails::Normal(ref border) => {
-                self.add_normal_border(
-                    info,
-                    border,
-                    border_item.widths,
-                    spatial_node_index,
-                    clip_node_id,
-                );
-            }
-        }
-    }
-
-    pub fn add_text(
-        &mut self,
-        spatial_node_index: SpatialNodeIndex,
-        clip_node_id: ClipNodeId,
-        prim_info: &LayoutPrimitiveInfo,
-        font_instance_key: &FontInstanceKey,
-        text_color: &ColorF,
-        glyph_range: ItemRange<GlyphInstance>,
-        glyph_options: Option<GlyphOptions>,
-        shadow_mode: GlyphShadowMode,
-    ) {
-        let text_run = {
-            let shared_key = self.fonts.instance_keys.map_key(font_instance_key);
-            let font_instance = match self.fonts.instances.get_font_instance(shared_key) {
-                Some(instance) => instance,
-                None => {
-                    warn!("Unknown font instance key");
-                    debug!("key={:?} shared={:?}", font_instance_key, shared_key);
-                    return;
-                }
-            };
-
-            // Trivial early out checks
-            if font_instance.size <= FontSize::zero() {
-                return;
-            }
-
-            // TODO(gw): Use a proper algorithm to select
-            // whether this item should be rendered with
-            // subpixel AA!
-            let mut render_mode = self.config
-                .default_font_render_mode
-                .limit_by(font_instance.render_mode);
-            let mut flags = font_instance.flags;
-            if let Some(options) = glyph_options {
-                render_mode = render_mode.limit_by(options.render_mode);
-                flags |= options.flags;
-            }
-
-            let font = FontInstance::new(
-                font_instance,
-                (*text_color).into(),
-                render_mode,
-                flags,
-            );
-
-            // Glyph pen positions arrive already relative to the prim rect
-            // origin: the display-list builder relativizes them at record time
-            // (see `DisplayListBuilder::push_text`), which keeps the intern key
-            // stable across pre-scroll offset changes.
-            //
-            // TODO(gw): It'd be nice not to have to allocate here for creating
-            //           the primitive key, when the common case is that the
-            //           hash will match and we won't end up creating a new
-            //           primitive template.
-            let glyphs = glyph_range.iter().collect();
-
-            // Query the current requested raster space (stack handled by push/pop
-            // stacking context). A blurred shadow copy overrides this with
-            // `Local(1.0)`, matching the removed `TextRun::create_shadow`: the
-            // blur picture stays in screen space, but its shadow glyphs are
-            // rasterized in local space (with texture padding, no subpixel AA).
-            let requested_raster_space = match shadow_mode {
-                GlyphShadowMode::Blurred => RasterSpace::Local(1.0),
-                GlyphShadowMode::None | GlyphShadowMode::Unblurred => {
-                    self.raster_space_stack.last().cloned().unwrap()
-                }
-            };
-
-            TextRun {
-                glyphs,
-                font,
-                shadow: shadow_mode != GlyphShadowMode::None,
-                requested_raster_space,
-            }
-        };
-
-        self.add_primitive(
-            spatial_node_index,
-            clip_node_id,
-            prim_info,
-            text_run,
-        );
-    }
-
-    pub fn add_image(
-        &mut self,
-        spatial_node_index: SpatialNodeIndex,
-        clip_node_id: ClipNodeId,
-        info: &LayoutPrimitiveInfo,
-        stretch_size: StretchSizeKey,
-        mut tile_spacing: LayoutSize,
-        image_key: ImageKey,
-        image_rendering: ImageRendering,
-        alpha_type: AlphaType,
-        color: ColorF,
-    ) {
-        let mut prim_rect = info.rect;
-        // Resolve per-axis: axes that fill the prim use the unsnapped
-        // prim-rect size (`prim_rect` here is unsnapped at scene build).
-        let prim_size = prim_rect.size();
-        let stored: LayoutSize = stretch_size.size.into();
-        let stretch_size_for_simplify = LayoutSize::new(
-            if stretch_size.fills_width { prim_size.width } else { stored.width },
-            if stretch_size.fills_height { prim_size.height } else { stored.height },
-        );
-        simplify_repeated_primitive(&stretch_size_for_simplify, &mut tile_spacing, &mut prim_rect);
-        let info = LayoutPrimitiveInfo {
-            rect: prim_rect,
-            .. *info
-        };
-
-        self.add_primitive(
-            spatial_node_index,
-            clip_node_id,
-            &info,
-            Image {
-                key: image_key,
-                tile_spacing: tile_spacing.into(),
-                stretch_size,
-                color: color.into(),
-                image_rendering,
-                alpha_type,
-            },
-        );
-    }
-
-    pub fn add_yuv_image(
-        &mut self,
-        spatial_node_index: SpatialNodeIndex,
-        clip_node_id: ClipNodeId,
-        info: &LayoutPrimitiveInfo,
-        yuv_data: YuvData,
-        color_depth: ColorDepth,
-        color_space: YuvColorSpace,
-        color_range: ColorRange,
-        image_rendering: ImageRendering,
-    ) {
-        let format = yuv_data.get_format();
-        let yuv_key = yuv_planes(&yuv_data);
-
-        self.add_primitive(
-            spatial_node_index,
-            clip_node_id,
-            info,
-            YuvImage {
-                color_depth,
-                yuv_key,
-                format,
-                color_space,
-                color_range,
-                image_rendering,
-            },
-        );
     }
 
     fn add_primitive_instance_to_3d_root(
@@ -3039,15 +2633,13 @@ impl<'a> SceneBuilder<'a> {
         // (which is the common case). It will get resolved later during `finalize_picture`.
         let filter_spatial_node_index = SpatialNodeIndex::UNKNOWN;
 
-        self.make_current_slice_atomic_if_required();
-
         // Ensure we create a clip-chain for the capture primitive that matches
         // the render primitive, otherwise one might get culled while the other
         // is considered visible.
         self.clip_tree_builder.debug_check_clip_stack(clip_node_id);
 
-        // Create the backdrop prim - this is a placeholder which sets the size of resolve
-        // picture that reads from the backdrop root
+        // Create the backdrop prim - this is a placeholder which sets the size of the
+        // capture surface that the primitives behind the element are drawn into
         let backdrop_capture_instance = self.create_primitive(
             info,
             clip_node_id,
@@ -3057,6 +2649,7 @@ impl<'a> SceneBuilder<'a> {
 
         // Create a prim_list for this backdrop prim and add to a picture chain builder, which
         // is needed for the call to `wrap_prim_with_filters` below
+        let capture_instance_index = PrimitiveInstanceIndex(self.prim_instances.len() as u32);
         let mut prim_list = PrimitiveList::empty();
         prim_list.add_prim(
             backdrop_capture_instance,
@@ -3114,6 +2707,10 @@ impl<'a> SceneBuilder<'a> {
                 PrimitiveKind::Picture { pic_index, .. } => pic_index,
                 _ => panic!("bug: not a picture"),
             };
+            self.backdrop_chains.push(BackdropChain {
+                output_pic_index,
+                capture_instance_index,
+            });
 
             // Find which stacking context (or root tile cache) to add the
             // backdrop-filter chain to
@@ -3140,6 +2737,7 @@ impl<'a> SceneBuilder<'a> {
                         // A picture has no local clip rect of its own.
                         LayoutRect::max_rect(),
                         filter_spatial_node_index,
+                        spatial_node_index,
                         info.flags,
                         self.spatial_tree,
                         &self.quality_settings,
@@ -3435,11 +3033,11 @@ impl<'a> SceneBuilder<'a> {
                                 newnode.inputs = remapped_inputs;
                                 (newnode.clone(), op.clone())
                             },
-                            FilterGraphOp::SVGFEDisplacementMap { scale, .. } => {
+                            FilterGraphOp::SVGFEDisplacementMap { scale_x, scale_y, .. } => {
                                 assert!(remapped_inputs.len() == 2);
                                 let padding = LayoutSize::new(
-                                    scale.ceil(),
-                                    scale.ceil(),
+                                    scale_x.abs().ceil(),
+                                    scale_y.abs().ceil(),
                                 );
                                 // Add padding to both inputs for source and target
                                 // rects, we might be able to skip some of these,
@@ -3747,11 +3345,6 @@ impl<'a> SceneBuilder<'a> {
     }
 }
 
-
-pub trait IsVisible {
-    fn is_visible(&self) -> bool;
-}
-
 /// A primitive instance + some extra information about the primitive. This is
 /// stored when constructing 3d rendering contexts, which involve cutting
 /// primitive lists.
@@ -3968,33 +3561,6 @@ fn filter_datas_for_compositing(
     filter_datas
 }
 
-/// Image-specific stretch-size discriminator. Decided per-axis: if the
-/// gecko-specified `repeat_size` matches the prim rect on that axis (within an
-/// FP-noise epsilon), the axis is flagged `fills_*` and the effective extent is
-/// resolved against the snapped prim rect at frame-build. Otherwise the explicit
-/// per-axis value is stored verbatim. Per-axis rather than all-or-nothing, which
-/// matches `resolve_tile_size`: there too a width-matching tile with a
-/// non-matching height picks up the prim width on the axis that matches.
-fn process_image_stretch_size(
-    unsnapped_rect: &LayoutRect,
-    repeat_size: LayoutSize,
-) -> StretchSizeKey {
-    const EPSILON: f32 = 0.001;
-    let fills_width = repeat_size.width.approx_eq_eps(&unsnapped_rect.width(), &EPSILON);
-    let fills_height = repeat_size.height.approx_eq_eps(&unsnapped_rect.height(), &EPSILON);
-    // Normalise filling axes to zero so prims that fill both axes share
-    // an intern key regardless of their displayed size.
-    let stored = LayoutSize::new(
-        if fills_width { 0.0 } else { repeat_size.width },
-        if fills_height { 0.0 } else { repeat_size.height },
-    );
-    StretchSizeKey {
-        size: stored.into(),
-        fills_width,
-        fills_height,
-    }
-}
-
 /// Encode a gradient's per-tile stretch as a fraction of its prim_size.
 /// Per-axis: ratio = stretch_size / prim_size, clamped to [0, 1] (the upper
 /// bound matches the old `stretch_size.min(prim_size)` clamp on the radial
@@ -4007,15 +3573,6 @@ fn process_image_stretch_size(
 /// image_tiling::repetitions's `stride > 0` assertion (NaN width passes the
 /// finite-height needs_repetition check and reaches the assert before the
 /// NaN-aware intersection short-circuit fires).
-fn read_gradient_stops(stops: ItemRange<GradientStop>) -> Vec<GradientStopKey> {
-    stops.iter().map(|stop| {
-        GradientStopKey {
-            offset: stop.offset,
-            color: stop.color.into(),
-        }
-    }).collect()
-}
-
 /// Resource keys embedded in display items are only unique within the id
 /// namespace that minted them, and all namespaces of a window share a single
 /// `ResourceCache`. A key read out of a display item must be checked against
@@ -4045,29 +3602,12 @@ fn validate_resource_namespace(
     false
 }
 
-fn validate_image_key(key: ImageKey, namespace: IdNamespace) -> bool {
+pub(crate) fn validate_image_key(key: ImageKey, namespace: IdNamespace) -> bool {
     validate_resource_namespace(key.0, namespace, "image key")
 }
 
-/// The planes a `YuvData` actually references, padded with `ImageKey::DUMMY`.
-/// Shared by validation and `add_yuv_image` so that the set of keys checked is
-/// by construction the set of keys used.
-fn yuv_planes(yuv_data: &YuvData) -> [ImageKey; 3] {
-    match *yuv_data {
-        YuvData::NV12(p0, p1)
-        | YuvData::P010(p0, p1)
-        | YuvData::NV16(p0, p1)
-        | YuvData::P210(p0, p1) => [p0, p1, ImageKey::DUMMY],
-        YuvData::PlanarYCbCr(p0, p1, p2) => [p0, p1, p2],
-        YuvData::InterleavedYCbCr(p0) => [p0, ImageKey::DUMMY, ImageKey::DUMMY],
-    }
-}
 
-fn validate_yuv_data(yuv_data: &YuvData, namespace: IdNamespace) -> bool {
-    yuv_planes(yuv_data).iter().all(|key| validate_image_key(*key, namespace))
-}
-
-fn validate_font_instance_key(key: FontInstanceKey, namespace: IdNamespace) -> bool {
+pub(crate) fn validate_font_instance_key(key: FontInstanceKey, namespace: IdNamespace) -> bool {
     validate_resource_namespace(key.0, namespace, "font instance key")
 }
 
@@ -4098,7 +3638,6 @@ pub struct SceneRecycler {
     id_to_index_mapper_stack: Vec<NodeIdToIndexMapper>,
     sc_stack: Vec<FlattenedStackingContext>,
     containing_block_stack: Vec<SpatialNodeIndex>,
-    raster_space_stack: Vec<RasterSpace>,
     iframe_size: Vec<LayoutSize>,
 }
 
@@ -4120,7 +3659,6 @@ impl SceneRecycler {
             id_to_index_mapper_stack: Vec::new(),
             sc_stack: Vec::new(),
             containing_block_stack: Vec::new(),
-            raster_space_stack: Vec::new(),
             iframe_size: Vec::new(),
         }
     }

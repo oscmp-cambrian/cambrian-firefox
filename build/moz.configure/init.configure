@@ -820,9 +820,7 @@ set_config("OS_ARCH", target_variables.OS_ARCH)
 obsolete_config("CPU_ARCH", replacement="TARGET_CPU")
 set_config("INTEL_ARCHITECTURE", target_variables.INTEL_ARCHITECTURE)
 set_config("TARGET_CPU", target.cpu)
-set_config("TARGET_RAW_CPU", target.raw_cpu)
 set_config("TARGET_OS", target.os)
-set_config("TARGET_RAW_OS", target.raw_os)
 set_config("TARGET_KERNEL", target.kernel)
 set_config("TARGET_ENDIANNESS", target.endianness)
 
@@ -858,6 +856,21 @@ def host_is_windows(host):
 set_define("_WINDOWS", target_is_windows)
 set_define("WIN32", target_is_windows)
 set_define("XP_WIN", target_is_windows)
+
+
+@depends(target)
+def cpu_arch_macro_definition(target):
+    if target.cpu == "x86":
+        return "_X86_"
+    elif target.cpu == "x86_64":
+        return "_AMD64_"
+    elif target.cpu == "aarch64":
+        return "_ARM64_"
+    else:
+        return "_CPU_ARCH_NOT_DEFINED"
+
+
+set_define(cpu_arch_macro_definition, True, when=target_is_windows)
 
 
 @depends(target)
@@ -1040,12 +1053,10 @@ def version_path(path):
 # This is useful for performance profiling, as there are things that we don't
 # enable in release (like the background hang monitor) that can affect
 # performance.
-# "early-beta" and "late-beta" are deprecated aliases of "beta" (bug 2051729)
-# and will be removed.
 option(
     "--as-milestone",
     help="Build with another milestone configuration (e.g., as release)",
-    choices=("beta", "early-beta", "late-beta", "release"),
+    choices=("beta", "release"),
     default=None,
 )
 
@@ -1095,14 +1106,7 @@ def milestone(build_env, build_project, version_path, as_milestone, _):
         if "a1" not in versions[0]:
             # We could make this work with some effort
             die("--as-milestone only works on nightly builds")
-        as_milestone = as_milestone[0]
-        if as_milestone in ("early-beta", "late-beta"):
-            log.warning(
-                "--as-milestone=%s is deprecated now that the distinct early and "
-                "late beta periods are being phased out. Use --as-milestone=beta.",
-                as_milestone,
-            )
-        as_milestone_flag = "" if as_milestone == "release" else "b1"
+        as_milestone_flag = "" if as_milestone[0] == "release" else "b1"
         versions = [v.replace("a1", as_milestone_flag) for v in versions]
 
     milestone, firefox_version, firefox_version_display = versions[:3]
@@ -1137,9 +1141,6 @@ def milestone(build_env, build_project, version_path, as_milestone, _):
         symbolversion="%s%s" % (major_version, ab_patch),
         is_nightly=is_nightly,
         is_release_or_beta=is_release_or_beta,
-        # EARLY_BETA_OR_EARLIER is an alias for NIGHTLY_BUILD, pending its
-        # removal in bug 2052054.
-        is_early_beta_or_earlier=is_nightly,
         is_esr=app_version_display.endswith("esr") or None,
         app_version=app_version,
         app_version_display=app_version_display,
@@ -1170,8 +1171,6 @@ set_config("RELEASE_OR_BETA", milestone.is_release_or_beta)
 set_define("RELEASE_OR_BETA", milestone.is_release_or_beta)
 set_config("MOZ_ESR", milestone.is_esr)
 set_define("MOZ_ESR", milestone.is_esr)
-set_config("EARLY_BETA_OR_EARLIER", milestone.is_early_beta_or_earlier)
-set_define("EARLY_BETA_OR_EARLIER", milestone.is_early_beta_or_earlier)
 set_define("MOZILLA_VERSION", depends(milestone)(lambda m: '"%s"' % m.version))
 set_config("MOZILLA_VERSION", milestone.version)
 set_define("MOZILLA_UAVERSION", depends(milestone)(lambda m: '"%s"' % m.uaversion))
@@ -1227,20 +1226,6 @@ def mozillabuild_bin_paths(mozillabuild, shell, host_is_windows):
     paths.append(os.path.dirname(shell))
     paths.append(str(Path(mozillabuild[0]) / "bin"))
     return paths
-
-
-@depends(mozillabuild_bin_paths)
-@imports("os")
-def prefer_mozillabuild_path(mozillabuild_bin_paths):
-    return mozillabuild_bin_paths + os.environ["PATH"].split(os.pathsep)
-
-
-# milestone.is_nightly corresponds to cases NIGHTLY_BUILD is set.
-
-
-@depends(milestone)
-def enabled_in_nightly(milestone):
-    return milestone.is_nightly
 
 
 # Check if we need the 32-bit Linux SSE2 error dialog

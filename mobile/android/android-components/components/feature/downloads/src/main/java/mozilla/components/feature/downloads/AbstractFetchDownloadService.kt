@@ -6,6 +6,7 @@ package mozilla.components.feature.downloads
 
 import android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE
 import android.app.DownloadManager.EXTRA_DOWNLOAD_ID
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.Service
 import android.content.BroadcastReceiver
@@ -101,6 +102,8 @@ abstract class AbstractFetchDownloadService : Service() {
     protected open val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 
     protected open val notificationUpdateScope by lazy { CoroutineScope(mainDispatcher + SupervisorJob()) }
+
+    private val ioScope by lazy { CoroutineScope(ioDispatcher + SupervisorJob()) }
 
     protected abstract val httpClient: Client
 
@@ -204,10 +207,9 @@ abstract class AbstractFetchDownloadService : Service() {
                         } else {
                             setDownloadJobStatus(currentDownloadJobState, DOWNLOADING)
 
-                            currentDownloadJobState.job =
-                                CoroutineScope(ioDispatcher).launch {
-                                    startDownloadJob(currentDownloadJobState)
-                                }
+                            currentDownloadJobState.job = ioScope.launch {
+                                startDownloadJob(currentDownloadJobState)
+                            }
                         }
                         emitNotificationResumeFact()
                         logger.debug("ACTION_RESUME for ${currentDownloadJobState.state.id}")
@@ -228,10 +230,9 @@ abstract class AbstractFetchDownloadService : Service() {
                         currentDownloadJobState.createdTime = dateTimeProvider.currentTimeMillis()
                         setDownloadJobStatus(currentDownloadJobState, DOWNLOADING)
 
-                        currentDownloadJobState.job =
-                            CoroutineScope(ioDispatcher).launch {
-                                startDownloadJob(currentDownloadJobState)
-                            }
+                        currentDownloadJobState.job = ioScope.launch {
+                            startDownloadJob(currentDownloadJobState)
+                        }
 
                         emitNotificationTryAgainFact()
                         logger.debug("ACTION_TRY_AGAIN for ${currentDownloadJobState.state.id}")
@@ -332,10 +333,9 @@ abstract class AbstractFetchDownloadService : Service() {
         store.dispatch(DownloadAction.UpdateDownloadAction(downloadJobState.state))
 
         if (actualStatus == DOWNLOADING) {
-            downloadJobState.job =
-                CoroutineScope(ioDispatcher).launch {
-                    startDownloadJob(downloadJobState)
-                }
+            downloadJobState.job = ioScope.launch {
+                startDownloadJob(downloadJobState)
+            }
         }
 
         downloadJobs[download.id] = downloadJobState
@@ -419,7 +419,7 @@ abstract class AbstractFetchDownloadService : Service() {
     internal fun updateDownloadNotification(
         latestUIStatus: Status,
         download: DownloadJobState,
-        scope: CoroutineScope = CoroutineScope(ioDispatcher),
+        scope: CoroutineScope = ioScope,
     ) {
         val notification =
             when (latestUIStatus) {
@@ -508,6 +508,8 @@ abstract class AbstractFetchDownloadService : Service() {
             }
         }
         notificationManager.cancel(NOTIFICATION_DOWNLOAD_GROUP_ID)
+
+        ioScope.cancel()
     }
 
     @Suppress("TooGenericExceptionCaught")
@@ -528,7 +530,7 @@ abstract class AbstractFetchDownloadService : Service() {
     @VisibleForTesting
     internal fun addToDownloadSystemDatabaseCompat(
         download: DownloadState,
-        scope: CoroutineScope = CoroutineScope(ioDispatcher),
+        scope: CoroutineScope = ioScope,
     ) {
         if (!shouldUseScopedStorage()) {
             val fileName = download.fileName ?: throw IllegalStateException("A fileName for a download is required")
@@ -651,9 +653,22 @@ abstract class AbstractFetchDownloadService : Service() {
      * don't have more active downloads.
      */
     @VisibleForTesting
+    @Suppress("TooGenericExceptionCaught")
     internal fun setForegroundNotification() {
         val (notificationId, notification) = NOTIFICATION_DOWNLOAD_GROUP_ID to updateNotificationGroup()
-        startForeground(notificationId, notification)
+        try {
+            startForeground(notificationId, notification)
+        } catch (e: Exception) {
+            if (SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                // The app may no longer be allowed to start a foreground service, e.g. when it moved to the
+                // background before this service was started (or when retrying a download from the background).
+                // Keep running as a regular service instead of crashing: the download notification has already
+                // been posted, and the download continues for as long as the system keeps the service alive.
+                logger.error("Unable to start the download service in the foreground", e)
+            } else {
+                throw e
+            }
+        }
     }
 
     /**
@@ -759,7 +774,7 @@ abstract class AbstractFetchDownloadService : Service() {
         val throttleUpdateDownload =
             throttleLatest<Long>(
                 PROGRESS_UPDATE_INTERVAL,
-                coroutineScope = CoroutineScope(ioDispatcher),
+                coroutineScope = ioScope,
             ) { copiedBytes ->
                 val newState = downloadJobState.state.copy(currentBytesCopied = copiedBytes)
                 updateDownloadState(newState)

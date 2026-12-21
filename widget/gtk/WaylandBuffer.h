@@ -22,22 +22,36 @@
 namespace mozilla::widget {
 
 class WaylandBufferDMABUF;
-class SHMBufSurface;
-
 class BufferTransaction;
 
 class WaylandBuffer {
  public:
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(WaylandBuffer);
 
-  virtual already_AddRefed<gfx::DrawTarget> Lock() { return nullptr; };
-  virtual void* GetImageData() { return nullptr; }
-  virtual GLuint GetTexture() { return 0; }
-  virtual void DestroyGLResources() {};
-  virtual gfx::SurfaceFormat GetSurfaceFormat() = 0;
-  virtual WaylandBufferDMABUF* AsWaylandBufferDMABUF() { return nullptr; };
+  static already_AddRefed<WaylandBuffer> Create(RefPtr<BufferSurface> aSurface);
+  static already_AddRefed<WaylandBuffer> CreateDMABuf(
+      const LayoutDeviceIntSize& aSize, gl::GLContext* aGL,
+      RefPtr<DRMFormat> aFormat);
+  // Creates a DMABuf buffer which can be mapped by Lock() for CPU rendering.
+  static already_AddRefed<WaylandBuffer> CreateMappableDMABuf(
+      const LayoutDeviceIntSize& aSize, RefPtr<DRMFormat> aFormat);
+  static RefPtr<WaylandBuffer> CreateSHM(
+      const LayoutDeviceIntSize& aSize,
+      RefPtr<widget::DRMFormat> aFormat = nullptr);
 
-  LayoutDeviceIntSize GetSize() const { return mSize; };
+  already_AddRefed<gfx::DrawTarget> Lock();
+  void* GetImageData();
+  int32_t GetStride() const { return mBufferSurface->GetStride(); }
+  GLuint GetTexture() { return mBufferSurface->GetTexture(); }
+  void DestroyGLResources() { mBufferSurface->ReleaseTextures(); }
+  gfx::SurfaceFormat GetSurfaceFormat() { return mBufferSurface->GetFormat(); }
+
+  BufferSurface* GetSurface() { return mBufferSurface; }
+  DMABufSurface* GetDMABufSurface() {
+    return mBufferSurface->GetAsDMABufSurface();
+  }
+
+  LayoutDeviceIntSize GetSize() const { return mSize; }
   bool IsMatchingSize(const LayoutDeviceIntSize& aSize) const {
     return aSize == mSize;
   }
@@ -47,27 +61,33 @@ class WaylandBuffer {
   void RemoveTransaction(const WaylandSurfaceLock& aSurfaceLock,
                          RefPtr<BufferTransaction> aTransaction);
 
+  size_t GetBufferAge() const { return mBufferAge; }
+  void IncrementBufferAge() { mBufferAge++; }
+  void ResetBufferAge() { mBufferAge = 0; }
+
 #ifdef MOZ_LOGGING
-  virtual void DumpToFile(const char* aHint) = 0;
+  void DumpToFile(const char* aHint);
 #endif
 
   // Create and return wl_buffer for underlying memory buffer if it's missing.
-  virtual wl_buffer* CreateWlBuffer() = 0;
+  wl_buffer* CreateWlBuffer();
 
   // Set wl_buffer from external source (WaylandBufferDMABUFHolder).
   void SetExternalWLBuffer(wl_buffer* aWLBuffer);
 
  protected:
   explicit WaylandBuffer(const LayoutDeviceIntSize& aSize);
-  virtual ~WaylandBuffer() = default;
+  virtual ~WaylandBuffer();
 
   // if set the wl_buffer is managed by someone else
-  // (for instance WaylandBufferDMABUFHolder)
+  // (for instance WaylandBufferHolder)
   // and WaylandBuffer can't destroy it.
   wl_buffer* mExternalWlBuffer = nullptr;
   AutoTArray<RefPtr<BufferTransaction>, 3> mBufferTransactions;
   LayoutDeviceIntSize mSize;
   static gfx::SurfaceFormat sFormat;
+  RefPtr<BufferSurface> mBufferSurface;
+  size_t mBufferAge = 0;
 
 #ifdef MOZ_LOGGING
   static int mDumpSerial;
@@ -75,79 +95,39 @@ class WaylandBuffer {
 #endif
 };
 
-// Holds actual graphics data for wl_surface
-class WaylandBufferSHM final : public WaylandBuffer {
+class WaylandBufferHolder final {
  public:
-  static RefPtr<WaylandBufferSHM> Create(
-      const LayoutDeviceIntSize& aSize,
-      RefPtr<widget::DRMFormat> aFormat = nullptr);
-
-  already_AddRefed<gfx::DrawTarget> Lock() override;
-  void* GetImageData() override;
-
-  gfx::SurfaceFormat GetSurfaceFormat() override;
-
-  void Clear();
-  size_t GetBufferAge() const { return mBufferAge; };
-  void IncrementBufferAge() { mBufferAge++; };
-  void ResetBufferAge() { mBufferAge = 0; };
-
-#ifdef MOZ_LOGGING
-  void DumpToFile(const char* aHint) override;
-#endif
-
-  wl_buffer* CreateWlBuffer() override;
-
- private:
-  explicit WaylandBufferSHM(const LayoutDeviceIntSize& aSize);
-  ~WaylandBufferSHM() override;
-
-  // SHMBufSurface provides actual shared memory we draw into.
-  RefPtr<SHMBufSurface> mSHMBufSurface;
-  size_t mBufferAge = 0;
-};
-
-class WaylandBufferDMABUF final : public WaylandBuffer {
- public:
-  static already_AddRefed<WaylandBufferDMABUF> CreateRGBA(
-      const LayoutDeviceIntSize& aSize, gl::GLContext* aGL,
-      RefPtr<DRMFormat> aFormat);
-  static already_AddRefed<WaylandBufferDMABUF> CreateExternal(
-      RefPtr<DMABufSurface> aSurface);
-
-  WaylandBufferDMABUF* AsWaylandBufferDMABUF() override { return this; };
-
-  GLuint GetTexture() override { return mDMABufSurface->GetTexture(); };
-  void DestroyGLResources() override { mDMABufSurface->ReleaseTextures(); };
-  gfx::SurfaceFormat GetSurfaceFormat() override {
-    return mDMABufSurface->GetFormat();
-  }
-  DMABufSurface* GetSurface() { return mDMABufSurface; }
-
-#ifdef MOZ_LOGGING
-  void DumpToFile(const char* aHint) override;
-#endif
-
-  wl_buffer* CreateWlBuffer() override;
-
- private:
-  explicit WaylandBufferDMABUF(const LayoutDeviceIntSize& aSize);
-  ~WaylandBufferDMABUF();
-
-  RefPtr<DMABufSurface> mDMABufSurface;
-};
-
-class WaylandBufferDMABUFHolder final {
- public:
-  bool Matches(DMABufSurface* aSurface) const;
+  bool CanRecycle(const WaylandSurfaceLock& aSurfaceLock,
+                  BufferSurface* aSurface);
+  bool Matches(const WaylandSurfaceLock& aSurfaceLock,
+               WaylandBuffer* aWaylandBuffer) const;
 
   wl_buffer* GetWLBuffer() { return mWLBuffer; }
+  void SetTransaction(const WaylandSurfaceLock& aSurfaceLock,
+                      RefPtr<BufferTransaction> aTransaction) {
+    mTransaction = aTransaction;
+  }
+  bool CheckForRecycle(const WaylandSurfaceLock& aSurfaceLock);
+  void Recycle(const WaylandSurfaceLock& aSurfaceLock,
+               RefPtr<WaylandBuffer> aWaylandBuffer);
 
-  WaylandBufferDMABUFHolder(DMABufSurface* aSurface, wl_buffer* aWLBuffer);
-  ~WaylandBufferDMABUFHolder();
+  WaylandBufferHolder(BufferSurface* aSurface, wl_buffer* aWLBuffer,
+                      RefPtr<WaylandBuffer> aWaylandBuffer);
+  ~WaylandBufferHolder();
+
+  // Disable WaylandBufferHolder copy as we hold raw pointer
+  // to wl_buffer.
+  WaylandBufferHolder(const WaylandBufferHolder&) = delete;
+  WaylandBufferHolder& operator=(const WaylandBufferHolder&) = delete;
 
  private:
+  // we own the wl_buffer and are responsible for its destruction
   wl_buffer* mWLBuffer = nullptr;
+  // We borrowed the wl_buffer to this transaction/buffer,
+  // we can delete the buffer only when the transaction is finished.
+  RefPtr<BufferTransaction> mTransaction;
+  RefPtr<WaylandBuffer> mWaylandBuffer;
+  // DMABufSurface ID's for buffer recycling.
   uint32_t mUID = 0;
   uint32_t mPID = 0;
 };

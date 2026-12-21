@@ -2,15 +2,20 @@
 
 // This test checks whether the new tab page color properties work per-window.
 
-// @nova-cleanup(remove-conditional): Remove novaEnabled check; always use .nova-outer-wrapper
-const outerWrapperClass = Services.prefs.getBoolPref(
-  "browser.newtabpage.activity-stream.nova.enabled",
-  false
-)
-  ? ".nova-outer-wrapper"
-  : ".outer-wrapper";
+const outerWrapperClass = ".nova-outer-wrapper";
 
 add_setup(async function () {
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      // Tests get no default Top Sites, but this test needs at least one tile
+      // to read the card background colors from.
+      [
+        "browser.newtabpage.activity-stream.default.sites",
+        "https://example.com/",
+      ],
+    ],
+  });
+
   SpecialPowers.registerConsoleListener(function onConsoleMessage(msg) {
     if (msg.isWarning || !msg.errorMessage) {
       // Ignore warnings and non-errors.

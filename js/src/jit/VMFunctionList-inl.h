@@ -8,6 +8,7 @@
 #include "mozilla/MacroArgs.h"  // MOZ_CONCAT
 
 #include "builtin/Eval.h"
+#include "builtin/MapObject.h"
 #include "builtin/ModuleObject.h"  // js::GetOrCreateModuleMetaObject
 #include "builtin/Object.h"        // js::ObjectCreateWithTemplate
 #include "builtin/Promise.h"       // js::AsyncFunctionAwait
@@ -307,6 +308,7 @@ namespace jit {
   _(RegExpHasCaptureGroups, js::RegExpHasCaptureGroups)                        \
   _(RegExpMatcherRaw, js::RegExpMatcherRaw)                                    \
   _(RegExpSearcherRaw, js::RegExpSearcherRaw)                                  \
+  _(ResumeGeneratorFromJit, js::jit::ResumeGeneratorFromJit)                   \
   _(SameValue, js::SameValue)                                                  \
   _(SetArrayLength, js::jit::SetArrayLength)                                   \
   _(SetElementMegamorphicNoCache, js::jit::SetElementMegamorphic<false>)       \

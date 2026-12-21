@@ -19,7 +19,6 @@ import android.content.res.Configuration;
 import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.drawable.BitmapDrawable;
@@ -29,6 +28,7 @@ import android.location.Criteria;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -40,6 +40,7 @@ import android.os.Debug;
 import android.os.LocaleList;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
@@ -48,6 +49,7 @@ import android.view.ContextThemeWrapper;
 import android.view.Display;
 import android.view.Display.HdrCapabilities;
 import android.view.InputDevice;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.InputMethodSubtype;
@@ -180,7 +182,6 @@ public class GeckoAppShell {
    */
   private static final int ADDITIONAL_SEARCH_HEADER_RAM_THRESHOLD_MEGABYTES = 1024;
 
-  private static int sScreenDepth;
   private static boolean sUseMaxScreenDepth;
   private static Float sScreenRefreshRate;
 
@@ -320,6 +321,7 @@ public class GeckoAppShell {
 
   // Permissions are explicitly checked when requesting content permission.
   @SuppressLint("MissingPermission")
+  @SuppressWarnings("deprecation")
   private static synchronized boolean updateLocationListeners() {
     final boolean shouldListen = locationListeningRequested && !locationPaused;
     final LocationManager lm = getLocationManager(getApplicationContext());
@@ -439,6 +441,7 @@ public class GeckoAppShell {
     public void onProviderEnabled(final String provider) {}
 
     @Override
+    @SuppressWarnings("deprecation")
     public void onStatusChanged(final String provider, final int status, final Bundle extras) {}
   }
 
@@ -460,6 +463,9 @@ public class GeckoAppShell {
 
   static final int WAKE_LOCKS_COUNT = 2;
 
+  @SuppressWarnings("deprecation")
+  private static final int SCREEN_BRIGHT_WAKE_LOCK = PowerManager.SCREEN_BRIGHT_WAKE_LOCK;
+
   /** No one holds the wake-lock. */
   static final int WAKE_LOCK_STATE_UNLOCKED = 0;
 
@@ -469,8 +475,8 @@ public class GeckoAppShell {
   /** The wake-lock is held by a background window. */
   static final int WAKE_LOCK_STATE_LOCKED_BACKGROUND = 2;
 
-  @SuppressLint("Wakelock") // We keep the wake lock independent from the function
-  // scope, so we need to suppress the linter warning.
+  // Gecko acquires and releases these locks in separate calls, for as long as it needs them.
+  @SuppressLint({"Wakelock", "WakelockTimeout"})
   private static void setWakeLockState(final String lock, final int state) {
     if (sWakeLocks == null) {
       sWakeLocks = new SimpleArrayMap<>(WAKE_LOCKS_COUNT);
@@ -492,9 +498,7 @@ public class GeckoAppShell {
       } else if (WAKE_LOCK_SCREEN.equals(lock) || WAKE_LOCK_VIDEO_PLAYING.equals(lock)) {
         // ON_AFTER_RELEASE is set, the user activity timer will be reset when the
         // WakeLock is released, causing the illumination to remain on a bit longer.
-        wl =
-            pm.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, lock);
+        wl = pm.newWakeLock(SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, lock);
       } else {
         Log.w(LOGTAG, "Unsupported wake-lock: " + lock);
         return;
@@ -546,7 +550,13 @@ public class GeckoAppShell {
   private static native void notifyAlertListener(
       String name, String topic, String action, String origin);
 
-  /** Called by the NotificationListener to notify Gecko that a notification has shown. */
+  /**
+   * Called by the NotificationListener to notify Gecko that a notification has shown.
+   *
+   * @param name the notification name
+   * @param cookie the notification cookie
+   * @param origin the origin that created the notification
+   */
   public static void onNotificationShow(
       final String name, final String cookie, @NotNull final String origin) {
     if (GeckoThread.isRunning()) {
@@ -557,6 +567,9 @@ public class GeckoAppShell {
   /**
    * Called by the NotificationListener to notify Gecko that a previously shown notification has
    * been closed.
+   *
+   * @param name the notification name
+   * @param origin the origin that created the notification
    */
   public static void onNotificationClose(@NotNull final String name, @NotNull final String origin) {
     if (GeckoThread.isRunning()) {
@@ -567,6 +580,10 @@ public class GeckoAppShell {
   /**
    * Called by the NotificationListener to notify Gecko that a previously shown notification has
    * been clicked on.
+   *
+   * @param name the notification name
+   * @param action the action that was clicked, or null for the notification itself
+   * @param origin the origin that created the notification
    */
   public static void onNotificationClick(
       @NotNull final String name, @Nullable final String action, @NotNull final String origin) {
@@ -656,21 +673,12 @@ public class GeckoAppShell {
   /**
    * Returns the colour depth of the default screen. This will typically be 24 as by default it only
    * includes the bits used for color values, not alpha. However, if useMaxScreenDepth() has been
-   * enabled this will return the full depth.
+   * enabled this will return the full depth of 32, as Android screens always use RGBA_8888. See
+   * https://developer.android.com/reference/android/view/Display#getPixelFormat()
    */
   @WrapForJNI(calledFrom = "gecko")
   public static synchronized int getScreenDepth() {
-    if (sScreenDepth == 0) {
-      sScreenDepth = 24;
-      final Context applicationContext = getApplicationContext();
-      final PixelFormat info = new PixelFormat();
-      PixelFormat.getPixelFormatInfo(sScreenCompat.getDisplay(sDisplayId).getPixelFormat(), info);
-      if (info.bitsPerPixel >= 24) {
-        sScreenDepth = sUseMaxScreenDepth ? info.bitsPerPixel : 24;
-      }
-    }
-
-    return sScreenDepth;
+    return sUseMaxScreenDepth ? 32 : 24;
   }
 
   @WrapForJNI(calledFrom = "gecko")
@@ -725,7 +733,7 @@ public class GeckoAppShell {
   }
 
   private static Vibrator vibrator() {
-    return (Vibrator) getApplicationContext().getSystemService(Context.VIBRATOR_SERVICE);
+    return getApplicationContext().getSystemService(Vibrator.class);
   }
 
   @SuppressLint("MissingPermission")
@@ -733,9 +741,12 @@ public class GeckoAppShell {
   private static void vibrate(final long milliseconds) {
     sVibrationEndTime = System.nanoTime() + milliseconds * 1000000;
     try {
-      vibrator().vibrate(milliseconds);
+      vibrator()
+          .vibrate(VibrationEffect.createOneShot(milliseconds, VibrationEffect.DEFAULT_AMPLITUDE));
     } catch (final SecurityException ignore) {
       Log.w(LOGTAG, "No VIBRATE permission");
+    } catch (final IllegalArgumentException e) {
+      Log.e(LOGTAG, "Invalid vibration", e);
     }
   }
 
@@ -752,9 +763,11 @@ public class GeckoAppShell {
 
     sVibrationEndTime = System.nanoTime() + vibrationDuration * 1000000;
     try {
-      vibrator().vibrate(pattern, repeat);
+      vibrator().vibrate(VibrationEffect.createWaveform(pattern, repeat));
     } catch (final SecurityException ignore) {
       Log.w(LOGTAG, "No VIBRATE permission");
+    } catch (final IllegalArgumentException e) {
+      Log.e(LOGTAG, "Invalid vibration", e);
     }
   }
 
@@ -977,9 +990,10 @@ public class GeckoAppShell {
   @WrapForJNI(calledFrom = "gecko")
   private static boolean getShowPasswordSetting() {
     try {
+      @SuppressWarnings("deprecation")
+      final String setting = Settings.System.TEXT_SHOW_PASSWORD;
       final int showPassword =
-          Settings.System.getInt(
-              getApplicationContext().getContentResolver(), Settings.System.TEXT_SHOW_PASSWORD, 1);
+          Settings.System.getInt(getApplicationContext().getContentResolver(), setting, 1);
       return (showPassword > 0);
     } catch (final Exception e) {
       return true;
@@ -987,6 +1001,7 @@ public class GeckoAppShell {
   }
 
   private static Context sApplicationContext;
+  private static ViewConfiguration sViewConfiguration;
   private static Boolean sIs24HourFormat = true;
 
   @WrapForJNI
@@ -1250,6 +1265,7 @@ public class GeckoAppShell {
     }
 
     @Override
+    @SuppressWarnings("deprecation")
     public Rect getScreenSize(final int displayId) {
       final Display disp = getDisplay(displayId);
       final Point size = new Point();
@@ -1313,6 +1329,7 @@ public class GeckoAppShell {
           }
 
           @Override
+          @SuppressWarnings("deprecation")
           public void onLowMemory() {}
         };
 
@@ -1461,48 +1478,6 @@ public class GeckoAppShell {
   }
 
   @WrapForJNI(calledFrom = "any")
-  public static int getAudioOutputFramesPerBuffer() {
-    if (BuildConfig.DEBUG_BUILD && isIsolatedProcess()) {
-      // AudioManager.getProperty won't return on isolated process
-      throw new UnsupportedOperationException(
-          "getAudioOutputFramesPerBuffer is not supported in isolated processes");
-    }
-    final int DEFAULT = 512;
-
-    final AudioManager am =
-        (AudioManager) getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
-    if (am == null) {
-      return DEFAULT;
-    }
-    final String prop = am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER);
-    if (prop == null) {
-      return DEFAULT;
-    }
-    return Integer.parseInt(prop);
-  }
-
-  @WrapForJNI(calledFrom = "any")
-  public static int getAudioOutputSampleRate() {
-    if (BuildConfig.DEBUG_BUILD && isIsolatedProcess()) {
-      // AudioManager.getProperty won't return on isolated process
-      throw new UnsupportedOperationException(
-          "getAudioOutputSampleRate is not supported in isolated processes");
-    }
-    final int DEFAULT = 44100;
-
-    final AudioManager am =
-        (AudioManager) getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
-    if (am == null) {
-      return DEFAULT;
-    }
-    final String prop = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE);
-    if (prop == null) {
-      return DEFAULT;
-    }
-    return Integer.parseInt(prop);
-  }
-
-  @WrapForJNI(calledFrom = "any")
   public static void setCommunicationAudioModeOn(final boolean on) {
     final AudioManager am =
         (AudioManager) getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
@@ -1511,19 +1486,52 @@ public class GeckoAppShell {
     }
 
     try {
-      if (on) {
-        Log.e(LOGTAG, "Setting communication mode ON");
-        // This shouldn't throw, but does throw NullPointerException on a very
-        // small number of devices.
-        am.startBluetoothSco();
-        am.setBluetoothScoOn(true);
+      Log.i(LOGTAG, "Setting communication mode " + (on ? "ON" : "OFF"));
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        setBluetoothCommunicationDevice(am, on);
       } else {
-        Log.e(LOGTAG, "Setting communication mode OFF");
-        am.stopBluetoothSco();
-        am.setBluetoothScoOn(false);
+        setBluetoothSco(am, on);
       }
-    } catch (final SecurityException | NullPointerException e) {
+    } catch (final SecurityException | NullPointerException | IllegalArgumentException e) {
       Log.e(LOGTAG, "could not set communication mode", e);
+    }
+  }
+
+  private static final Object sCommunicationDeviceLock = new Object();
+  private static boolean sBluetoothScoRequested;
+
+  @RequiresApi(Build.VERSION_CODES.S)
+  private static void setBluetoothCommunicationDevice(final AudioManager am, final boolean on) {
+    synchronized (sCommunicationDeviceLock) {
+      if (!on) {
+        if (sBluetoothScoRequested) {
+          final AudioDeviceInfo device = am.getCommunicationDevice();
+          if (device != null && device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+            am.clearCommunicationDevice();
+          }
+          sBluetoothScoRequested = false;
+        }
+        return;
+      }
+      for (final AudioDeviceInfo device : am.getAvailableCommunicationDevices()) {
+        if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+          sBluetoothScoRequested |= am.setCommunicationDevice(device);
+          return;
+        }
+      }
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void setBluetoothSco(final AudioManager am, final boolean on) {
+    if (on) {
+      // This shouldn't throw, but does throw NullPointerException on a very
+      // small number of devices.
+      am.startBluetoothSco();
+      am.setBluetoothScoOn(true);
+    } else {
+      am.stopBluetoothSco();
+      am.setBluetoothScoOn(false);
     }
   }
 
@@ -1545,6 +1553,18 @@ public class GeckoAppShell {
   @WrapForJNI
   public static boolean getIs24HourFormat() {
     return sIs24HourFormat;
+  }
+
+  @WrapForJNI
+  private static int getTextCursorBlinkIntervalMillis() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA
+        || Build.VERSION.SDK_INT_FULL < Build.VERSION_CODES_FULL.BAKLAVA_1) {
+      return 500;
+    }
+    if (sViewConfiguration == null) {
+      sViewConfiguration = ViewConfiguration.get(getApplicationContext());
+    }
+    return sViewConfiguration.getTextCursorBlinkIntervalMillis();
   }
 
   @WrapForJNI

@@ -23,7 +23,7 @@ use crate::values::AtomIdent;
 use crate::values::computed::{Display, TreeCountingResult};
 use crate::{LocalName, Namespace, WeakAtom};
 use dom::ElementState;
-use selectors::matching::{ElementSelectorFlags, QuirksMode, VisitedHandlingMode};
+use selectors::matching::{ElementSelectorFlags, QuirksMode};
 use selectors::sink::Push;
 use selectors::{Element as SelectorsElement, OpaqueElement};
 use servo_arc::{Arc, ArcBorrow};
@@ -314,10 +314,9 @@ fn fmt_with_data<N: TNode>(f: &mut fmt::Formatter, n: N) -> fmt::Result {
     if let Some(el) = n.as_element() {
         write!(
             f,
-            "{:?} dd={} aodd={} data={:?}",
+            "{:?} dd={} data={:?}",
             el,
             el.has_dirty_descendants(),
-            el.has_animation_only_dirty_descendants(),
             el.borrow_data(),
         )
     } else {
@@ -329,14 +328,9 @@ fn fmt_with_data<N: TNode>(f: &mut fmt::Formatter, n: N) -> fmt::Result {
 fn fmt_with_data_and_primary_values<N: TNode>(f: &mut fmt::Formatter, n: N) -> fmt::Result {
     if let Some(el) = n.as_element() {
         let dd = el.has_dirty_descendants();
-        let aodd = el.has_animation_only_dirty_descendants();
         let data = el.borrow_data();
         let values = data.as_ref().and_then(|d| d.styles.get_primary());
-        write!(
-            f,
-            "{:?} dd={} aodd={} data={:?} values={:?}",
-            el, dd, aodd, &data, values
-        )
+        write!(f, "{:?} dd={} data={:?} values={:?}", el, dd, &data, values)
     } else {
         write!(f, "{:?}", n)
     }
@@ -491,41 +485,6 @@ pub trait TElement:
         false
     }
 
-    /// Returns the bloom filter for this element's subtree, used for fast
-    /// querySelector optimization by allowing subtrees to be skipped.
-    /// Each element's filter includes hashes for all of it's class names and
-    /// attribute names (not values), along with the names for all descendent
-    /// elements.
-    ///
-    /// The default implementation returns all bits set, meaning the bloom filter
-    /// never filters anything.
-    fn subtree_bloom_filter(&self) -> u64 {
-        u64::MAX
-    }
-
-    /// Check if this element's subtree may contain elements with the given bloom hash.
-    fn bloom_may_have_hash(&self, bloom_hash: u64) -> bool {
-        let bloom = self.subtree_bloom_filter();
-        (bloom & bloom_hash) == bloom_hash
-    }
-
-    /// Convert a 32-bit atom hash to a bloom filter value using k=2 hash functions.
-    /// This must match the C++ implementation of AttrArray::HashForBloomFilter.
-    fn hash_for_bloom_filter(hash: u32) -> u64 {
-        // On 32-bit platforms, we have 31 bits available + 1 tag bit.
-        // On 64-bit platforms, we have 63 bits available + 1 tag bit.
-        #[cfg(target_pointer_width = "32")]
-        const BLOOM_BITS: u32 = 31;
-
-        #[cfg(target_pointer_width = "64")]
-        const BLOOM_BITS: u32 = 63;
-
-        let mut filter = 1u64;
-        filter |= 1u64 << (1 + (hash % BLOOM_BITS));
-        filter |= 1u64 << (1 + ((hash >> 6) % BLOOM_BITS));
-        filter
-    }
-
     /// Return the list of slotted nodes of this node.
     fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
         &[]
@@ -626,7 +585,7 @@ pub trait TElement:
             pseudo.is_eager(),
             "Someone called may_generate_pseudo with a non-eager pseudo."
         );
-        true
+        !pseudo.is_first_line() || crate::pref!("layout.css.first-line.enabled", gecko = true)
     }
 
     /// Returns true if this element may have a descendant needing style processing.
@@ -646,6 +605,13 @@ pub trait TElement:
 
     /// Flags this element as having handled already its snapshot.
     unsafe fn set_handled_snapshot(&self);
+
+    /// A unique value for the element to use in the generation of random base values
+    /// for element-scoped CSS `random()` functions.
+    fn random_seed(&self) -> u64 {
+        // By default, use the element's own address as the random-influencing value.
+        self.opaque().to_ptr().as_ptr() as u64
+    }
 
     /// Returns whether the element's styles are up-to-date after traversal
     /// (i.e. in post traversal).
@@ -679,28 +645,10 @@ pub trait TElement:
     /// Only safe to call with exclusive access to the element.
     unsafe fn unset_dirty_descendants(&self);
 
-    /// Similar to the dirty_descendants but for representing a descendant of
-    /// the element needs to be updated in animation-only traversal.
-    fn has_animation_only_dirty_descendants(&self) -> bool {
-        false
-    }
-
-    /// Flag that this element has a descendant for animation-only restyle
-    /// processing.
-    ///
-    /// Only safe to call with exclusive access to the element.
-    unsafe fn set_animation_only_dirty_descendants(&self) {}
-
-    /// Flag that this element has no descendant for animation-only restyle processing.
-    ///
-    /// Only safe to call with exclusive access to the element.
-    unsafe fn unset_animation_only_dirty_descendants(&self) {}
-
     /// Clear all bits related describing the dirtiness of descendants.
     ///
-    /// In Gecko, this corresponds to the regular dirty descendants bit, the
-    /// animation-only dirty descendants bit, and the lazy frame construction
-    /// descendants bit.
+    /// In Gecko, this corresponds to the regular dirty descendants bit and the
+    /// lazy frame construction descendants bit.
     unsafe fn clear_descendant_bits(&self) {
         unsafe {
             self.unset_dirty_descendants();
@@ -759,10 +707,15 @@ pub trait TElement:
     /// native anonymous content can opt out of this style fixup.)
     fn skip_item_display_fixup(&self) -> bool;
 
-    /// In Gecko, element has a flag that represents the element may have
-    /// any type of animations or not to bail out animation stuff early.
-    /// Whereas Servo doesn't have such flag.
+    /// Element has a flag that represents whether the element may have any type
+    /// of animations or not to bail out animation stuff early.
     fn may_have_animations(&self) -> bool;
+
+    /// Called when an animation or transition set is stored for this element or one of its
+    /// pseudo-elements. Embedder should set `may_have_animations` flag on the element to true.
+    /// Gecko manages animation state itself, so only Servo embedders implement it.
+    #[cfg(feature = "servo")]
+    fn set_may_have_animations(&self);
 
     /// Creates a task to update various animation state on a given (pseudo-)element.
     #[cfg(feature = "gecko")]
@@ -794,15 +747,6 @@ pub trait TElement:
         context: &SharedStyleContext,
         pseudo_element: Option<PseudoElement>,
     ) -> bool;
-
-    /// Returns true if the element has animation restyle hints.
-    fn has_animation_restyle_hints(&self) -> bool {
-        let data = match self.borrow_data() {
-            Some(d) => d,
-            None => return false,
-        };
-        data.hint.has_animation_hint()
-    }
 
     /// Called when a highlight pseudo-element (::selection, ::highlight,
     /// ::target-text) style is invalidated. These pseudos need explicit repaint
@@ -935,13 +879,15 @@ pub trait TElement:
     /// document it is on.
     fn is_html_document_body_element(&self) -> bool;
 
+    /// Whether this element's presentational hints prevent style sharing.
+    fn has_unique_presentational_hints(&self) -> bool {
+        false
+    }
+
     /// Generate the proper applicable declarations due to presentational hints,
     /// and insert them into `hints`.
-    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
-        &self,
-        visited_handling: VisitedHandlingMode,
-        hints: &mut V,
-    ) where
+    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(&self, hints: &mut V)
+    where
         V: Push<ApplicableDeclarationBlock<'a>>,
         Self: 'a;
 
@@ -1027,6 +973,10 @@ pub trait ElementContext {
     /// Opaque handle to the element's parent node.
     fn opaque_parent(&self) -> Option<OpaqueNode>;
 
+    /// A unique value for the element to use in the generation of random base values
+    /// for element-scoped `random()` functions.
+    fn random_seed(&self) -> Option<u64>;
+
     /// Return the value of the given custom attribute if it exists.
     fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
 
@@ -1043,6 +993,10 @@ impl<T: TElement> ElementContext for T {
 
     fn opaque_parent(&self) -> Option<OpaqueNode> {
         self.as_node().parent_node().map(|n| n.opaque())
+    }
+
+    fn random_seed(&self) -> Option<u64> {
+        Some(TElement::random_seed(self))
     }
 
     fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String> {
@@ -1117,6 +1071,10 @@ impl ElementContext for DummyElementContext {
     }
 
     fn opaque_parent(&self) -> Option<OpaqueNode> {
+        None
+    }
+
+    fn random_seed(&self) -> Option<u64> {
         None
     }
 

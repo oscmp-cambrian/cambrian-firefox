@@ -211,26 +211,6 @@ add_task(async function observe_domwindowopened_withLoadEvent() {
   sandbox.restore();
 });
 
-add_task(async function observe_domwindowopened() {
-  const sandbox = sinon.createSandbox();
-  let stub = sandbox.stub(InfoBar, "showInfoBarMessage").resolves();
-
-  InfoBar._activeInfobar = {
-    message: { content: { type: "universal" } },
-    dispatch: sandbox.stub(),
-  };
-
-  let win = BrowserWindowTracker.getTopWindow();
-  InfoBar.observe(win, "domwindowopened");
-
-  Assert.ok(stub.calledOnce);
-  Assert.equal(stub.firstCall.args[3], true);
-
-  // Cleanup
-  cleanupInfobars();
-  sandbox.restore();
-});
-
 add_task(async function observe_skips_nonUniversal() {
   const sandbox = sinon.createSandbox();
   let stub = sandbox.stub(InfoBar, "showInfoBarMessage").resolves();
@@ -322,9 +302,7 @@ add_task(async function universalInfobar_persists_original_window_closure() {
     message: UNIVERSAL_MESSAGE,
     dispatch: sandbox.stub(),
   };
-  InfoBar._universalInfobars = [
-    { box: { documentGlobal: fakeWindow }, notification: {} },
-  ];
+  InfoBar._universalInfobars = [{ box: {}, notification: {}, win: fakeWindow }];
 
   Assert.ok(InfoBar._activeInfobar, "Got a universal infobar");
 
@@ -337,6 +315,7 @@ add_task(async function universalInfobar_persists_original_window_closure() {
   );
 
   let fakeNewWindow = makeFakeWin({ selectedBrowser: "win2" });
+  fakeNewWindow.addEventListener = (event, cb) => cb();
 
   makeFakeWin({ selectedBrowser: "win2" });
 

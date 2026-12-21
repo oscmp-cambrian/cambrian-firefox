@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include "ActiveLayerTracker.h"
@@ -22,6 +23,7 @@
 #include "StickyScrollContainer.h"
 #include "TextDrawTarget.h"
 #include "UnitTransforms.h"
+#include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "gfxMatrix.h"
 #include "gfxUtils.h"
@@ -64,6 +66,8 @@
 #include "mozilla/dom/PerformanceMainThread.h"
 #include "mozilla/dom/RemoteBrowser.h"
 #include "mozilla/dom/SVGElement.h"
+#include "mozilla/dom/SVGGeometryElement.h"
+#include "mozilla/dom/SVGPathData.h"
 #include "mozilla/dom/Selection.h"
 #include "mozilla/dom/ServiceWorkerRegistrar.h"
 #include "mozilla/dom/ServiceWorkerRegistration.h"
@@ -86,6 +90,7 @@
 #include "mozilla/layers/WebRenderScrollData.h"
 #include "nsCSSProps.h"
 #include "nsCSSRendering.h"
+#include "nsCSSRenderingBorders.h"
 #include "nsCSSRenderingGradients.h"
 #include "nsCanvasFrame.h"
 #include "nsCaret.h"
@@ -394,52 +399,83 @@ static uint64_t AddAnimationsForWebRender(
   return animationsId;
 }
 
-static bool GenerateAndPushTextMask(nsIFrame* aFrame, gfxContext* aContext,
-                                    const nsRect& aFillRect,
-                                    nsDisplayListBuilder* aBuilder) {
+static bool NeedsBorderAreaMask(nsIFrame* aFrame, StyleBackgroundClip aClip) {
+  if (!BackgroundClipIncludesBorderArea(aClip)) {
+    return false;
+  }
+  for (auto side : AllPhysicalSides()) {
+    if (!aFrame->StyleBorder()->GetComputedBorderWidth(side)) {
+      continue;
+    }
+    switch (aFrame->StyleBorder()->GetBorderStyle(side)) {
+      case StyleBorderStyle::Dashed:
+      case StyleBorderStyle::Dotted:
+      case StyleBorderStyle::Double:
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+enum class MaskStatus { NotNeeded, DontPaint, Pushed };
+static MaskStatus GenerateAndPushBackgroundMaskIfNeeded(
+    nsIFrame* aFrame, StyleBackgroundClip aClip, gfxContext* aContext,
+    const nsRect& aBackgroundRect, nsDisplayListBuilder* aBuilder) {
+  const bool includesText = BackgroundClipIncludesText(aClip);
+  if (!includesText && !NeedsBorderAreaMask(aFrame, aClip)) {
+    return MaskStatus::NotNeeded;
+  }
   if (aBuilder->IsForGenerateGlyphMask()) {
-    return false;
+    return MaskStatus::DontPaint;
   }
-
-  SVGObserverUtils::GetAndObserveBackgroundClip(aFrame);
-
-  // The main function of enabling background-clip:text property value.
-  // When a nsDisplayBackgroundImage detects "text" bg-clip style, it will call
-  // this function to
-  // 1. Generate a mask by all descendant text frames
-  // 2. Push the generated mask into aContext.
-
-  gfxContext* sourceCtx = aContext;
-  LayoutDeviceRect bounds = LayoutDeviceRect::FromAppUnits(
-      aFillRect, aFrame->PresContext()->AppUnitsPerDevPixel());
-
-  // Create a mask surface.
-  RefPtr<DrawTarget> sourceTarget = sourceCtx->GetDrawTarget();
-  RefPtr<DrawTarget> maskDT = sourceTarget->CreateClippedDrawTarget(
-      bounds.ToUnknownRect(), SurfaceFormat::A8);
+  auto bounds = LayoutDeviceRect::FromAppUnits(
+      aBackgroundRect, aFrame->PresContext()->AppUnitsPerDevPixel());
+  RefPtr<DrawTarget> maskDT =
+      aContext->GetDrawTarget()->CreateClippedDrawTarget(bounds.ToUnknownRect(),
+                                                         SurfaceFormat::A8);
   if (!maskDT || !maskDT->IsValid()) {
-    return false;
+    return MaskStatus::DontPaint;
   }
-  gfxContext maskCtx(maskDT, /* aPreserveTransform */ true);
-  maskCtx.Multiply(Matrix::Translation(bounds.TopLeft().ToUnknownPoint()));
 
-  // Shade text shape into mask A8 surface.
-  nsLayoutUtils::PaintFrame(
-      &maskCtx, aFrame, nsRect(nsPoint(0, 0), aFrame->GetSize()),
-      NS_RGB(255, 255, 255), nsDisplayListBuilderMode::GenerateGlyph);
+  if (BackgroundClipIncludesBorderArea(aClip)) {
+    nsStyleBorder border(*aFrame->StyleBorder());
+    const auto kOpaqueMaskColor = StyleColor::FromColor(NS_RGB(255, 255, 255));
+    for (auto side : AllPhysicalSides()) {
+      border.BorderColorFor(side) = kOpaqueMaskColor;
+    }
+    auto renderer = nsCSSRendering::CreateNullBorderRendererWithStyleBorder(
+        aFrame->PresContext(), maskDT, aFrame, aBackgroundRect, aBackgroundRect,
+        border, aFrame->Style(), nullptr, aFrame->GetSkipSides());
+    if (renderer) {
+      renderer->DrawBorders();
+    }
+  }
 
-  // Push the generated mask into aContext, so that the caller can pop and
-  // blend with it.
+  if (includesText) {
+    SVGObserverUtils::GetAndObserveBackgroundClip(aFrame);
 
-  Matrix currentMatrix = sourceCtx->CurrentMatrix();
-  Matrix invCurrentMatrix = currentMatrix;
-  invCurrentMatrix.Invert();
+    gfxContext maskCtx(maskDT, /* aPreserveTransform */ true);
+    maskCtx.Multiply(Matrix::Translation(bounds.TopLeft().ToUnknownPoint()));
 
-  RefPtr<SourceSurface> maskSurface = maskDT->Snapshot();
-  sourceCtx->PushGroupForBlendBack(gfxContentType::COLOR_ALPHA, 1.0,
-                                   maskSurface, invCurrentMatrix);
+    // Shade text shape into mask A8 surface.
+    nsLayoutUtils::PaintFrame(&maskCtx, aFrame, aFrame->GetRectRelativeToSelf(),
+                              NS_RGB(255, 255, 255),
+                              nsDisplayListBuilderMode::GenerateGlyph);
+  }
 
-  return true;
+  Matrix inverse = aContext->CurrentMatrix();
+  if (!inverse.Invert()) {
+    return MaskStatus::DontPaint;
+  }
+  RefPtr<SourceSurface> mask = maskDT->Snapshot();
+  if (!mask) {
+    return MaskStatus::DontPaint;
+  }
+  aContext->PushGroupForBlendBack(gfxContentType::COLOR_ALPHA, 1.0, mask,
+                                  inverse);
+  return MaskStatus::Pushed;
 }
 
 nsDisplayWrapper* nsDisplayWrapList::CreateShallowCopy(
@@ -684,35 +720,40 @@ nsRect nsDisplayListBuilder::OutOfFlowDisplayData::ComputeVisibleRectForFrame(
   if (MOZ_LIKELY(StaticPrefs::apz_allow_zooming()) &&
       aBuilder->IsPaintingToWindow() && !inPartialUpdate &&
       DisplayPortUtils::IsFixedPosFrameInDisplayPort(aFrame)) {
+    // Start with the entire ViewportFrame's rect.
+    MOZ_ASSERT(aFrame->GetParent()->IsViewportFrame());
     dirtyRectRelativeToDirtyFrame =
-        nsRect(nsPoint(0, 0), aFrame->GetParent()->GetSize());
+        aFrame->GetParent()->GetRectRelativeToSelf();
 
     // If there's a visual viewport size set, restrict the amount of the
-    // fixed-position element we paint to the visual viewport. (In general
-    // the fixed-position element can be as large as the layout viewport,
-    // which at a high zoom level can cause us to paint too large of an
-    // area.)
+    // fixed-position element we paint to the displayport, so that
+    // async-scrolling the visual viewport within the layout viewport will not
+    // checkerboard. (In general the fixed-position element can be as large as
+    // the layout viewport, which at a high zoom level can cause us to paint too
+    // large of an area.) Don't restrict when the frame should cover the root
+    // scrollbars and scrollbar-gutter, because the displayport is clamped to
+    // the root scroll port, which doesn't include those areas.
     PresShell* presShell = aFrame->PresShell();
-    if (presShell->IsVisualViewportSizeSet()) {
-      dirtyRectRelativeToDirtyFrame =
-          nsRect(presShell->GetVisualViewportOffsetRelativeToLayoutViewport(),
-                 presShell->GetVisualViewportSize());
-      // But if we have a displayport, expand it to the displayport, so
-      // that async-scrolling the visual viewport within the layout viewport
-      // will not checkerboard.
-      if (nsIFrame* rootScrollContainerFrame =
-              presShell->GetRootScrollContainerFrame()) {
-        nsRect displayport;
-        // Note that the displayport here is already in the right coordinate
-        // space: it's relative to the scroll port (= layout viewport), but
-        // covers the visual viewport with some margins around it, which is
-        // exactly what we want.
-        if (DisplayPortUtils::GetDisplayPort(
-                rootScrollContainerFrame->GetContent(), &displayport,
-                DisplayPortOptions().With(ContentGeometryType::Fixed))) {
-          dirtyRectRelativeToDirtyFrame = displayport;
-        }
-      }
+    if (presShell->IsVisualViewportSizeSet() &&
+        !ViewportFrame::ShouldCoverScrollbars(aFrame)) {
+      const ScrollContainerFrame* rootScrollContainerFrame =
+          presShell->GetRootScrollContainerFrame();
+      MOZ_ASSERT(rootScrollContainerFrame,
+                 "DisplayPortUtils::IsFixedPosFrameInDisplayPort() guarantees "
+                 "that the root scroll container frame exists!");
+
+      // Note that the displayport here is in the right coordinate space: it's
+      // relative to the root scroll container frame, and covers the visual
+      // viewport with some margins around it, which is exactly what we want.
+      DebugOnly<bool> hasDisplayPort = DisplayPortUtils::GetDisplayPort(
+          rootScrollContainerFrame->GetContent(),
+          &dirtyRectRelativeToDirtyFrame,
+          DisplayPortOptions()
+              .With(DisplayportRelativeTo::ScrollFrame)
+              .With(ContentGeometryType::Fixed));
+      MOZ_ASSERT(hasDisplayPort,
+                 "DisplayPortUtils::IsFixedPosFrameInDisplayPort() guarantees "
+                 "that the displayport exists!");
     }
     visible = dirtyRectRelativeToDirtyFrame;
     if (StaticPrefs::apz_test_logging_enabled() &&
@@ -833,6 +874,11 @@ nsDisplayListBuilder::Linkifier::Linkifier(nsDisplayListBuilder* aBuilder,
     return;
   }
 
+  nsPoint offset;
+  aBuilder->mLinkReferenceFrame =
+      aBuilder->FindReferenceFrameFor(aFrame, &offset);
+  aBuilder->mLinkBounds = nsRect(offset, aFrame->GetSize());
+
   // Record that we need to reset the builder's state on destruction.
   mBuilderToReset = aBuilder;
 }
@@ -842,12 +888,25 @@ void nsDisplayListBuilder::Linkifier::MaybeAppendLink(
   // Note that we may generate a link here even if the constructor bailed out
   // without updating aBuilder->mLinkURI/Dest, because it may have been set by
   // an ancestor that was associated with a link element.
-  if (!aBuilder->mLinkURI.IsEmpty() || !aBuilder->mLinkDest.IsEmpty()) {
-    auto* link = MakeDisplayItem<nsDisplayLink>(
-        aBuilder, aFrame, aBuilder->mLinkDest.get(), aBuilder->mLinkURI.get(),
-        aFrame->GetRect());
-    mList->AppendToTop(link);
+  if (aBuilder->mLinkURI.IsEmpty() && aBuilder->mLinkDest.IsEmpty()) {
+    return;
   }
+  if (!mBuilderToReset) {
+    // mBuilderToReset is only set for the link element's frame, so this is a
+    // descendant of that frame. If it is entirely covered by that frame, a link
+    // for it would be redundant.
+    nsPoint offset;
+    const nsIFrame* referenceFrame =
+        aBuilder->FindReferenceFrameFor(aFrame, &offset);
+    if (referenceFrame == aBuilder->mLinkReferenceFrame &&
+        aBuilder->mLinkBounds.Contains(nsRect(offset, aFrame->GetSize()))) {
+      return;
+    }
+  }
+  auto* link = MakeDisplayItem<nsDisplayLink>(
+      aBuilder, aFrame, aBuilder->mLinkDest.get(), aBuilder->mLinkURI.get(),
+      aFrame->GetRect());
+  mList->AppendToTop(link);
 }
 
 uint32_t nsDisplayListBuilder::sPaintSequenceNumber(1);
@@ -905,8 +964,7 @@ nsDisplayListBuilder::nsDisplayListBuilder(nsIFrame* aReferenceFrame,
       mBuildAsyncZoomContainer(false),
       mIsRelativeToLayoutViewport(false),
       mUseOverlayScrollbars(false),
-      mAlwaysLayerizeScrollbars(false),
-      mIsDestroying(false) {
+      mAlwaysLayerizeScrollbars(false) {
   MOZ_COUNT_CTOR(nsDisplayListBuilder);
 
   ShouldRebuildDisplayListDueToPrefChange();
@@ -1160,6 +1218,7 @@ nsDisplayListBuilder::~nsDisplayListBuilder() {
   while (c) {
     DisplayItemClipChain* next = c->mNextClipChainToDestroy;
     c->DisplayItemClipChain::~DisplayItemClipChain();
+    DisplayListArena::Free(DisplayListArenaObjectId::CLIPCHAIN, c);
     c = next;
   }
 
@@ -1401,7 +1460,10 @@ void nsDisplayListBuilder::LeavePresShell(const nsIFrame* aReferenceFrame,
       }
     }
     nsRootPresContext* rootPresContext = pc->GetRootPresContext();
-    if (!pc->HasStoppedGeneratingLCP() && rootPresContext) {
+    // NotifyContentfulPaint is responsible for dropping LCP entries that
+    // arrive after scroll.
+    if (rootPresContext &&
+        (!pc->HadFirstContentfulPaint() || !pc->HasStoppedGeneratingLCP())) {
       if (!CurrentPresShellState()->mIsBackgroundOnly) {
         if (pc->HasEverBuiltInvisibleText() ||
             DisplayListIsContentful(this, aPaintedContents)) {
@@ -1441,7 +1503,7 @@ void nsDisplayListBuilder::FreeClipChains() {
 
       mClipDeduplicator.erase(*indirect);
       (*indirect)->DisplayItemClipChain::~DisplayItemClipChain();
-      Destroy(DisplayListArenaObjectId::CLIPCHAIN, *indirect);
+      DisplayListArena::Free(DisplayListArenaObjectId::CLIPCHAIN, *indirect);
 
       *indirect = next;
     } else {
@@ -1617,8 +1679,8 @@ const DisplayItemClipChain* nsDisplayListBuilder::AllocateDisplayItemClipChain(
     const DisplayItemClip& aClip, const ActiveScrolledRoot* aASR,
     const DisplayItemClipChain* aParent) {
   MOZ_DIAGNOSTIC_ASSERT(!(aParent && aParent->mOnStack));
-  void* p = Allocate(sizeof(DisplayItemClipChain),
-                     DisplayListArenaObjectId::CLIPCHAIN);
+  void* p = DisplayListArena::Allocate(DisplayListArenaObjectId::CLIPCHAIN,
+                                       sizeof(DisplayItemClipChain));
   DisplayItemClipChain* c = new (KnownNotNull, p)
       DisplayItemClipChain(aClip, aASR, aParent, mFirstClipChainToDestroy);
 #if defined(DEBUG) || defined(MOZ_DIAGNOSTIC_ASSERT_ENABLED)
@@ -1632,7 +1694,7 @@ const DisplayItemClipChain* nsDisplayListBuilder::AllocateDisplayItemClipChain(
     // collapse into the same clip chain object, because clip chains do not keep
     // track of the reference frame that they were created in.
     c->DisplayItemClipChain::~DisplayItemClipChain();
-    Destroy(DisplayListArenaObjectId::CLIPCHAIN, c);
+    DisplayListArena::Free(DisplayListArenaObjectId::CLIPCHAIN, c);
     return *(result.first);
   }
   mFirstClipChainToDestroy = c;
@@ -1968,8 +2030,6 @@ void nsDisplayTransform::AddSizeOfExcludingThis(nsWindowSizes& aSizes) const {
 }
 
 void nsDisplayListBuilder::AddSizeOfExcludingThis(nsWindowSizes& aSizes) const {
-  mPool.AddSizeOfExcludingThis(aSizes, Arena::ArenaKind::DisplayList);
-
   size_t n = 0;
   MallocSizeOf mallocSizeOf = aSizes.mState.mMallocSizeOf;
   n += mRetainedWindowDraggingRegion.SizeOfExcludingThis(mallocSizeOf);
@@ -2002,10 +2062,6 @@ size_t nsDisplayListBuilder::WeakFrameRegion::SizeOfExcludingThis(
     MallocSizeOf aMallocSizeOf) const {
   size_t n = 0;
   n += mFrames.ShallowSizeOfExcludingThis(aMallocSizeOf);
-  for (const auto& frame : mFrames) {
-    const UniquePtr<WeakFrame>& weakFrame = frame.mWeakFrame;
-    n += aMallocSizeOf(weakFrame.get());
-  }
   n += mRects.ShallowSizeOfExcludingThis(aMallocSizeOf);
   return n;
 }
@@ -2020,13 +2076,13 @@ void nsDisplayListBuilder::WeakFrameRegion::RemoveModifiedFramesAndRects() {
   uint32_t length = mFrames.Length();
 
   while (i < length) {
-    auto& wrapper = mFrames[i];
+    auto& [weakFrame, rawFrame] = mFrames[i];
 
-    if (!wrapper.mWeakFrame->IsAlive() ||
-        AnyContentAncestorModified(wrapper.mWeakFrame->GetFrame())) {
+    if (!weakFrame.IsAlive() ||
+        AnyContentAncestorModified(weakFrame.GetFrame())) {
       // To avoid multiple O(n) shifts in the array, move the last element of
       // the array to the current position and decrease the array length.
-      mFrameSet.Remove(wrapper.mFrame);
+      mFrameSet.Remove(rawFrame);
       mFrames[i] = std::move(mFrames[length - 1]);
       mRects[i] = std::move(mRects[length - 1]);
       length--;
@@ -2144,15 +2200,6 @@ void nsDisplayListBuilder::ReuseDisplayItem(nsDisplayItem* aItem) {
   }
 
   aItem->SetReusedItem();
-}
-
-void nsDisplayListSet::CopyTo(const nsDisplayListSet& aDestination) const {
-  for (size_t i = 0; i < mLists.size(); ++i) {
-    auto* from = mLists[i];
-    auto* to = aDestination.mLists[i];
-
-    from->CopyTo(to);
-  }
 }
 
 void nsDisplayListSet::MoveTo(const nsDisplayListSet& aDestination) const {
@@ -2779,7 +2826,6 @@ nsDisplayContainer::nsDisplayContainer(
     const ActiveScrolledRoot* aActiveScrolledRoot,
     ContainerASRType aContainerASRType, nsDisplayList* aList)
     : nsDisplayItem(aBuilder, aFrame, aActiveScrolledRoot),
-      mChildren(aBuilder),
       mFrameASR(aContainerASRType == ContainerASRType::AncestorOfContained
                     ? aBuilder->CurrentActiveScrolledRoot()
                     : nullptr),
@@ -3050,13 +3096,17 @@ static void SetBackgroundClipRegion(
       aLayer, aFrame, *aFrame->StyleBorder(), aBackgroundRect, aBackgroundRect,
       aWillPaintBorder, aFrame->PresContext()->AppUnitsPerDevPixel(), &clip);
 
+  // Prevent applying the border-radius clip if we have a border-area mask.
+  // It would be redundant and just cause extra antialiasing seams.
+  const auto* radii =
+      clip.mHasRoundedCorners && !NeedsBorderAreaMask(aFrame, aLayer.mClip)
+          ? &clip.mRadii
+          : nullptr;
   if (clip.mHasAdditionalBGClipArea) {
-    aClipState.ClipContentDescendants(
-        clip.mAdditionalBGClipArea, clip.mBGClipArea,
-        clip.mHasRoundedCorners ? &clip.mRadii : nullptr);
+    aClipState.ClipContentDescendants(clip.mAdditionalBGClipArea,
+                                      clip.mBGClipArea, radii);
   } else {
-    aClipState.ClipContentDescendants(
-        clip.mBGClipArea, clip.mHasRoundedCorners ? &clip.mRadii : nullptr);
+    aClipState.ClipContentDescendants(clip.mBGClipArea, radii);
   }
 }
 
@@ -3218,6 +3268,12 @@ AppendedBackgroundType nsDisplayBackgroundImage::AppendBackgroundItemsToTop(
     return AppendedBackgroundType::None;
   }
 
+  // The WebVTT cue background box inherits and paints the ::cue background.
+  // https://w3c.github.io/webvtt/#the-cue-pseudo-element
+  if (bgSC->GetPseudoType() == PseudoStyleType::Cue) {
+    return AppendedBackgroundType::None;
+  }
+
   bool drawBackgroundColor = false;
   bool drawBackgroundImage = false;
   nscolor color = NS_RGBA(0, 0, 0, 0);
@@ -3254,7 +3310,7 @@ AppendedBackgroundType nsDisplayBackgroundImage::AppendBackgroundItemsToTop(
   // An auxiliary list is necessary in case we have background blending; if that
   // is the case, background items need to be wrapped by a blend container to
   // isolate blending to the background
-  nsDisplayList bgItemList(aBuilder);
+  nsDisplayList bgItemList;
   // Even if we don't actually have a background color to paint, we may still
   // need to create an item for hit testing and we still need to create an item
   // for background-color animations.
@@ -3285,7 +3341,8 @@ AppendedBackgroundType nsDisplayBackgroundImage::AppendBackgroundItemsToTop(
       if (clip.mHasAdditionalBGClipArea) {
         bgColorRect = bgColorRect.Intersect(clip.mAdditionalBGClipArea);
       }
-      if (clip.mHasRoundedCorners) {
+      if (clip.mHasRoundedCorners &&
+          !NeedsBorderAreaMask(aFrame, bg->BottomLayer().mClip)) {
         clipState.emplace(aBuilder);
         clipState->ClipContentDescendants(clip.mBGClipArea, &clip.mRadii);
       }
@@ -3352,7 +3409,7 @@ AppendedBackgroundType nsDisplayBackgroundImage::AppendBackgroundItemsToTop(
                               willPaintBorder);
     }
 
-    nsDisplayList thisItemList(aBuilder);
+    nsDisplayList thisItemList;
     nsDisplayBackgroundImage::InitData bgData =
         nsDisplayBackgroundImage::GetInitData(aBuilder, aFrame, i, bgOriginRect,
                                               bgSC);
@@ -3488,8 +3545,12 @@ bool nsDisplayBackgroundImage::CanApplyOpacity(
 
 bool nsDisplayBackgroundImage::CanBuildWebRenderDisplayItems(
     WebRenderLayerManager* aManager, nsDisplayListBuilder* aBuilder) const {
-  return mBackgroundStyle->StyleBackground()->mImage.mLayers[mLayer].mClip !=
-             StyleBackgroundClip::Text &&
+  return !BackgroundClipIncludesText(mBackgroundStyle->StyleBackground()
+                                         ->mImage.mLayers[mLayer]
+                                         .mClip) &&
+         // TODO(bug 2091458): clip by the border-shape outer path with a
+         // WebRender path clip instead of falling back.
+         StyleFrame()->StyleBorder()->mBorderShape.IsNone() &&
          nsCSSRendering::CanBuildWebRenderDisplayItemsForStyleImageLayer(
              aManager, *StyleFrame()->PresContext(), StyleFrame(),
              mBackgroundStyle->StyleBackground(), mLayer,
@@ -3533,6 +3594,20 @@ static void PushBorderAreaClipOut(
   nsRectCornerRadii radii;
   if (!GetBorderAreaExclusion(aFrame, aLayer, aBackgroundRect, rect, radii)) {
     return;
+  }
+
+  if (NeedsBorderAreaMask(aFrame, aLayer.mClip)) {
+    auto renderer = nsCSSRendering::CreateNullBorderRendererWithStyleBorder(
+        aFrame->PresContext(), nullptr, aFrame, aBackgroundRect,
+        aBackgroundRect, *aFrame->StyleBorder(), aFrame->Style(), nullptr,
+        aFrame->GetSkipSides());
+    if (renderer) {
+      wr::WrClipId clipId = renderer->CreateWebRenderClip(aBuilder);
+      wr::WrClipChainId chain = aBuilder.DefineClipChain(
+          {&clipId, 1}, aBuilder.CurrentClipChainIdIfNotRoot());
+      aClipHelper.emplace(aBuilder, chain);
+      return;
+    }
   }
 
   wr::ComplexClipRegion region = wr::ToComplexClipRegion(
@@ -3702,20 +3777,15 @@ nsRegion nsDisplayBackgroundImage::GetOpaqueRegion(
         layer.mClip != StyleBackgroundClip::Text &&
         // 'border-area' leaves a hole in the middle, so nothing is reliably
         // opaque.
-        layer.mClip != StyleBackgroundClip::BorderArea) {
+        layer.mClip != StyleBackgroundClip::BorderArea &&
+        layer.mClip != StyleBackgroundClip::BorderAreaText &&
+        // border-shape clips the background to an arbitrary path.
+        mFrame->StyleBorder()->mBorderShape.IsNone()) {
       result = GetInsideClipRect(this, layer.mClip, mBounds, mBackgroundRect);
     }
   }
 
   return result;
-}
-
-Maybe<nscolor> nsDisplayBackgroundImage::IsUniform(
-    nsDisplayListBuilder* aBuilder) const {
-  if (!mBackgroundStyle) {
-    return Some(NS_RGBA(0, 0, 0, 0));
-  }
-  return Nothing();
 }
 
 nsRect nsDisplayBackgroundImage::GetPositioningArea() const {
@@ -3762,15 +3832,14 @@ void nsDisplayBackgroundImage::PaintInternal(nsDisplayListBuilder* aBuilder,
   const nsStyleImageLayers::Layer& layer =
       mBackgroundStyle->StyleBackground()->mImage.mLayers[mLayer];
   StyleBackgroundClip clip = layer.mClip;
-  if (clip == StyleBackgroundClip::Text) {
-    if (!GenerateAndPushTextMask(StyleFrame(), aCtx, mBackgroundRect,
-                                 aBuilder)) {
-      return;
-    }
+  const auto maskStatus = GenerateAndPushBackgroundMaskIfNeeded(
+      StyleFrame(), clip, ctx, mBackgroundRect, aBuilder);
+  if (maskStatus == MaskStatus::DontPaint) {
+    return;
   }
-
-  auto popTextGroup = MakeScopeExit([&] {
-    if (clip == StyleBackgroundClip::Text) {
+  const bool needsMask = maskStatus == MaskStatus::Pushed;
+  auto popMaskGroup = MakeScopeExit([&] {
+    if (needsMask) {
       ctx->PopGroupAndBlend();
     }
   });
@@ -3779,9 +3848,17 @@ void nsDisplayBackgroundImage::PaintInternal(nsDisplayListBuilder* aBuilder,
   // painted by the border). The outer border-box clip is applied by the
   // display item's clip.
   Maybe<gfxContextAutoSaveRestore> borderAreaClip;
-  if (clip == StyleBackgroundClip::BorderArea) {
+  if (clip == StyleBackgroundClip::BorderArea && !needsMask) {
     borderAreaClip.emplace(ctx);
     ClipBackgroundToBorderArea(ctx, StyleFrame(), layer, mBackgroundRect);
+  }
+
+  Maybe<gfxContextAutoSaveRestore> borderShapeClip;
+  if (RefPtr<Path> shapePath = nsCSSRendering::BorderShapeOuterPath(
+          StyleFrame(), nsRect(ToReferenceFrame(), mFrame->GetSize()),
+          ctx->GetDrawTarget())) {
+    borderShapeClip.emplace(ctx);
+    ctx->Clip(shapePath);
   }
 
   nsCSSRendering::PaintBGParams params =
@@ -3934,11 +4011,6 @@ nsRegion nsDisplayThemedBackground::GetOpaqueRegion(
   return result;
 }
 
-Maybe<nscolor> nsDisplayThemedBackground::IsUniform(
-    nsDisplayListBuilder* aBuilder) const {
-  return Nothing();
-}
-
 nsRect nsDisplayThemedBackground::GetPositioningArea() const {
   return mBackgroundRect;
 }
@@ -4065,6 +4137,12 @@ WebRenderCommandsResult nsDisplayBackgroundColor::CreateWebRenderCommands(
     return Err("background-clip: text is not supported");
   }
 
+  // TODO(bug 2091458): clip by the border-shape outer path with a WebRender
+  // path clip instead of falling back.
+  if (!mFrame->StyleBorder()->mBorderShape.IsNone()) {
+    return Err("border-shape clips the background with an arbitrary path");
+  }
+
   uint64_t animationsId = 0;
   // We don't support background-color animations on table elements yet.
   if (GetType() == DisplayItemType::TYPE_BACKGROUND_COLOR) {
@@ -4103,6 +4181,7 @@ void nsDisplayBackgroundColor::PaintWithClip(nsDisplayListBuilder* aBuilder,
                                              const DisplayItemClip& aClip) {
   MOZ_ASSERT(!HasBackgroundClipText());
   MOZ_ASSERT(mBottomLayerClip != StyleBackgroundClip::BorderArea);
+  MOZ_ASSERT(mFrame->StyleBorder()->mBorderShape.IsNone());
 
   if (mColor == sRGBColor()) {
     return;
@@ -4151,54 +4230,42 @@ void nsDisplayBackgroundColor::Paint(nsDisplayListBuilder* aBuilder,
     return;
   }
 
-#if 0
-  // See https://bugzilla.mozilla.org/show_bug.cgi?id=1148418#c21 for why this
-  // results in a precision induced rounding issue that makes the rect one
-  // pixel shorter in rare cases. Disabled in favor of the old code for now.
-  // Note that the pref layout.css.devPixelsPerPx needs to be set to 1 to
-  // reproduce the bug.
-  //
-  // TODO:
-  // This new path does not include support for background-clip:text; need to
-  // be fixed if/when we switch to this new code path.
-
-  DrawTarget& aDrawTarget = *aCtx->GetDrawTarget();
-
-  Rect rect = NSRectToSnappedRect(mBackgroundRect,
-                                  mFrame->PresContext()->AppUnitsPerDevPixel(),
-                                  aDrawTarget);
-  ColorPattern color(ToDeviceColor(mColor));
-  aDrawTarget.FillRect(rect, color);
-#else
   gfxContext* ctx = aCtx;
   gfxRect bounds = nsLayoutUtils::RectToGfxRect(
       mBackgroundRect, mFrame->PresContext()->AppUnitsPerDevPixel());
 
-  if (HasBackgroundClipText()) {
-    if (!GenerateAndPushTextMask(mFrame, aCtx, mBackgroundRect, aBuilder)) {
-      return;
-    }
-
-    ctx->SetColor(mColor);
-    ctx->NewPath();
-    ctx->SnappedRectangle(bounds);
-    ctx->Fill();
-    ctx->PopGroupAndBlend();
+  const auto maskStatus = GenerateAndPushBackgroundMaskIfNeeded(
+      mFrame, mBottomLayerClip, ctx, mBackgroundRect, aBuilder);
+  if (maskStatus == MaskStatus::DontPaint) {
     return;
   }
+  const bool needsMask = maskStatus == MaskStatus::Pushed;
+
+  auto popMaskGroup = MakeScopeExit([&] {
+    if (needsMask) {
+      ctx->PopGroupAndBlend();
+    }
+  });
 
   Maybe<gfxContextAutoSaveRestore> borderAreaClip;
-  if (mBottomLayerClip == StyleBackgroundClip::BorderArea) {
+  if (mBottomLayerClip == StyleBackgroundClip::BorderArea && !needsMask) {
     borderAreaClip.emplace(ctx);
     ClipBackgroundToBorderArea(
         ctx, mFrame, mFrame->StyleBackground()->BottomLayer(), mBackgroundRect);
+  }
+
+  Maybe<gfxContextAutoSaveRestore> borderShapeClip;
+  if (RefPtr<Path> shapePath = nsCSSRendering::BorderShapeOuterPath(
+          mFrame, nsRect(ToReferenceFrame(), mFrame->GetSize()),
+          ctx->GetDrawTarget())) {
+    borderShapeClip.emplace(ctx);
+    ctx->Clip(shapePath);
   }
 
   ctx->SetColor(mColor);
   ctx->NewPath();
   ctx->SnappedRectangle(bounds);
   ctx->Fill();
-#endif
 }
 
 nsRegion nsDisplayBackgroundColor::GetOpaqueRegion(
@@ -4215,18 +4282,15 @@ nsRegion nsDisplayBackgroundColor::GetOpaqueRegion(
   }
 
   if (!mHasStyle || HasBackgroundClipText() ||
-      mBottomLayerClip == StyleBackgroundClip::BorderArea) {
+      mBottomLayerClip == StyleBackgroundClip::BorderArea ||
+      // border-shape clips the background to an arbitrary path.
+      !mFrame->StyleBorder()->mBorderShape.IsNone()) {
     return nsRegion();
   }
 
   *aSnap = true;
   return GetInsideClipRect(this, mBottomLayerClip, mBackgroundRect,
                            mBackgroundRect);
-}
-
-Maybe<nscolor> nsDisplayBackgroundColor::IsUniform(
-    nsDisplayListBuilder* aBuilder) const {
-  return Some(mColor.ToABGR());
 }
 
 void nsDisplayBackgroundColor::HitTest(nsDisplayListBuilder* aBuilder,
@@ -4438,12 +4502,19 @@ nsDisplayBorder::nsDisplayBorder(nsDisplayListBuilder* aBuilder,
   mBounds = CalculateBounds<nsRect>(*mFrame->StyleBorder());
 }
 
+nsRect nsDisplayBorder::CalculateBorderShapeBounds() const {
+  nsRect bounds(ToReferenceFrame(), mFrame->GetSize());
+  bounds.Inflate(nsCSSRendering::BorderShapePaintOverflow(mFrame));
+  return bounds;
+}
+
 bool nsDisplayBorder::IsInvisibleInRect(const nsRect& aRect) const {
   nsRect paddingRect = GetPaddingRect();
   const nsStyleBorder* styleBorder;
   if (paddingRect.Contains(aRect) &&
       !(styleBorder = mFrame->StyleBorder())->IsBorderImageSizeAvailable() &&
-      !nsLayoutUtils::HasNonZeroCorner(styleBorder->mBorderRadius)) {
+      !nsLayoutUtils::HasNonZeroCorner(styleBorder->mBorderRadius) &&
+      styleBorder->mBorderShape.IsNone()) {
     // aRect is entirely inside the content rect, and no part
     // of the border is rendered inside the content rect, so we are not
     // visible
@@ -4836,7 +4907,6 @@ nsDisplayWrapList::nsDisplayWrapList(
     const ActiveScrolledRoot* aActiveScrolledRoot,
     ContainerASRType aContainerASRType, bool aClearClipChain)
     : nsPaintedDisplayItem(aBuilder, aFrame, aActiveScrolledRoot),
-      mList(aBuilder),
       mFrameASR(aContainerASRType == ContainerASRType::AncestorOfContained
                     ? aBuilder->CurrentActiveScrolledRoot()
                     : nullptr),
@@ -4857,7 +4927,6 @@ nsDisplayWrapList::nsDisplayWrapList(
 nsDisplayWrapList::nsDisplayWrapList(nsDisplayListBuilder* aBuilder,
                                      nsIFrame* aFrame, nsDisplayItem* aItem)
     : nsPaintedDisplayItem(aBuilder, aFrame),
-      mList(aBuilder),
       mOverrideZIndex(0),
       mHasZIndexOverride(false) {
   MOZ_COUNT_CTOR(nsDisplayWrapList);
@@ -4904,12 +4973,6 @@ nsRegion nsDisplayWrapList::GetOpaqueRegion(nsDisplayListBuilder* aBuilder,
                                     GetBounds(aBuilder, &snap));
 }
 
-Maybe<nscolor> nsDisplayWrapList::IsUniform(
-    nsDisplayListBuilder* aBuilder) const {
-  // We could try to do something but let's conservatively just return Nothing.
-  return Nothing();
-}
-
 void nsDisplayWrapper::Paint(nsDisplayListBuilder* aBuilder, gfxContext* aCtx) {
   NS_ERROR("nsDisplayWrapper should have been flattened away for painting");
 }
@@ -4928,79 +4991,6 @@ nsDisplayWrapList::CreateWebRenderCommandsNewClipListOption(
       GetChildren(), this, aDisplayListBuilder, aSc, aBuilder, aResources,
       aNewClipList);
   return Ok();
-}
-
-static nsresult WrapDisplayList(nsDisplayListBuilder* aBuilder,
-                                nsIFrame* aFrame, nsDisplayList* aList,
-                                nsDisplayItemWrapper* aWrapper) {
-  if (!aList->GetTop()) {
-    return NS_OK;
-  }
-  nsDisplayItem* item = aWrapper->WrapList(aBuilder, aFrame, aList);
-  if (!item) {
-    return NS_ERROR_OUT_OF_MEMORY;
-  }
-  // aList was emptied
-  aList->AppendToTop(item);
-  return NS_OK;
-}
-
-static nsresult WrapEachDisplayItem(nsDisplayListBuilder* aBuilder,
-                                    nsDisplayList* aList,
-                                    nsDisplayItemWrapper* aWrapper) {
-  for (nsDisplayItem* item : aList->TakeItems()) {
-    item = aWrapper->WrapItem(aBuilder, item);
-    if (!item) {
-      return NS_ERROR_OUT_OF_MEMORY;
-    }
-    aList->AppendToTop(item);
-  }
-  // aList was emptied
-  return NS_OK;
-}
-
-nsresult nsDisplayItemWrapper::WrapLists(nsDisplayListBuilder* aBuilder,
-                                         nsIFrame* aFrame,
-                                         const nsDisplayListSet& aIn,
-                                         const nsDisplayListSet& aOut) {
-  nsresult rv = WrapListsInPlace(aBuilder, aFrame, aIn);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  if (&aOut == &aIn) {
-    return NS_OK;
-  }
-  aOut.BorderBackground()->AppendToTop(aIn.BorderBackground());
-  aOut.BlockBorderBackgrounds()->AppendToTop(aIn.BlockBorderBackgrounds());
-  aOut.Floats()->AppendToTop(aIn.Floats());
-  aOut.Content()->AppendToTop(aIn.Content());
-  aOut.PositionedDescendants()->AppendToTop(aIn.PositionedDescendants());
-  aOut.Outlines()->AppendToTop(aIn.Outlines());
-  return NS_OK;
-}
-
-nsresult nsDisplayItemWrapper::WrapListsInPlace(
-    nsDisplayListBuilder* aBuilder, nsIFrame* aFrame,
-    const nsDisplayListSet& aLists) {
-  nsresult rv;
-  if (WrapBorderBackground()) {
-    // Our border-backgrounds are in-flow
-    rv = WrapDisplayList(aBuilder, aFrame, aLists.BorderBackground(), this);
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
-  // Our block border-backgrounds are in-flow
-  rv = WrapDisplayList(aBuilder, aFrame, aLists.BlockBorderBackgrounds(), this);
-  NS_ENSURE_SUCCESS(rv, rv);
-  // The floats are not in flow
-  rv = WrapEachDisplayItem(aBuilder, aLists.Floats(), this);
-  NS_ENSURE_SUCCESS(rv, rv);
-  // Our child content is in flow
-  rv = WrapDisplayList(aBuilder, aFrame, aLists.Content(), this);
-  NS_ENSURE_SUCCESS(rv, rv);
-  // The positioned descendants may not be in-flow
-  rv = WrapEachDisplayItem(aBuilder, aLists.PositionedDescendants(), this);
-  NS_ENSURE_SUCCESS(rv, rv);
-  // The outlines may not be in-flow
-  return WrapEachDisplayItem(aBuilder, aLists.Outlines(), this);
 }
 
 nsDisplayOpacity::nsDisplayOpacity(
@@ -5559,7 +5549,7 @@ WebRenderCommandsResult nsDisplayOwnLayer::CreateWebRenderCommands(
     wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
     const StackingContextHelper& aSc, RenderRootStateManager* aManager,
     nsDisplayListBuilder* aDisplayListBuilder, bool aForceIsolation) {
-  Maybe<wr::WrAnimationProperty> prop;
+  uint64_t animationId = 0;
   const bool needsProp = aManager->LayerManager()->AsyncPanZoomEnabled() &&
                          (IsScrollThumbLayer() || IsZoomingLayer() ||
                           ShouldGetFixedAnimationId() ||
@@ -5573,14 +5563,10 @@ WebRenderCommandsResult nsDisplayOwnLayer::CreateWebRenderCommands(
         aManager->CommandBuilder()
             .CreateOrRecycleWebRenderUserData<WebRenderAPZAnimationData>(this);
     mWrAnimationId = animationData->GetAnimationId();
-
-    prop.emplace();
-    prop->id = mWrAnimationId;
-    prop->effect_type = wr::WrAnimationType::Transform;
+    animationId = mWrAnimationId;
   }
 
   wr::StackingContextParams params;
-  params.animation = prop.ptrOr(nullptr);
   params.clip =
       wr::WrStackingContextClip::ClipChain(aBuilder.CurrentClipChainId());
   const bool rootScrollbarContainer = IsRootScrollbarContainer();
@@ -5590,14 +5576,23 @@ WebRenderCommandsResult nsDisplayOwnLayer::CreateWebRenderCommands(
   if (aForceIsolation) {
     params.flags |= wr::StackingContextFlags::FORCED_ISOLATION;
   }
-  if (IsZoomingLayer() || ShouldGetFixedAnimationId() ||
-      (rootScrollbarContainer && HasDynamicToolbar())) {
-    params.is_2d_scale_translation = true;
-    params.should_snap = true;
+  const bool shouldSnap = IsZoomingLayer() || ShouldGetFixedAnimationId() ||
+                          (rootScrollbarContainer && HasDynamicToolbar());
+
+  Maybe<DefinedReferenceFrame> referenceFrame;
+  if (animationId || shouldSnap) {
+    wr::ReferenceFrameParams rfParams;
+    rfParams.animation_id = animationId;
+    rfParams.is_2d_scale_translation = shouldSnap;
+    rfParams.should_snap = shouldSnap;
+    referenceFrame = Some(aManager->CommandBuilder().DefineReferenceFrame(
+        aBuilder, mFrame,
+        WebRenderCommandBuilder::FrameReferenceFrame::OwnLayer,
+        LayoutDevicePoint(), rfParams));
   }
 
   StackingContextHelper sc(aSc, GetActiveScrolledRoot(), mFrame, this, aBuilder,
-                           params);
+                           params, referenceFrame);
 
   return nsDisplayWrapList::CreateWebRenderCommands(
       aBuilder, aResources, sc, aManager, aDisplayListBuilder);
@@ -5659,19 +5654,63 @@ void nsDisplayOwnLayer::WriteDebugInfo(std::stringstream& aStream) {
                  .get();
 }
 
+static ViewTransition* SubdocumentViewTransition(nsIFrame* aSubDocFrame) {
+  PresShell* ps =
+      static_cast<nsSubDocumentFrame*>(aSubDocFrame)->GetSubdocumentPresShell();
+  return ps ? ps->GetDocument()->GetActiveViewTransition() : nullptr;
+}
+
 WebRenderCommandsResult nsDisplayViewTransitionCapture::CreateWebRenderCommands(
     wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
     const StackingContextHelper& aSc, RenderRootStateManager* aManager,
     nsDisplayListBuilder* aDisplayListBuilder) {
   Maybe<wr::SnapshotInfo> si;
   nsPresContext* pc = mFrame->PresContext();
+  if (mKind == Kind::Subdocument) {
+    ViewTransition* vt = SubdocumentViewTransition(mFrame);
+    MOZ_ASSERT(vt && vt->IsCapturingSubdocumentSnapshot());
+    // Only what was built is captured, so don't make the snapshot bigger.
+    const nsRect area =
+        vt->ClipSubdocumentSnapshotRect(GetBuildingRect() - ToReferenceFrame());
+    const wr::ImageKey* key =
+        !area.IsEmpty()
+            ? vt->GetOrCreateSubdocumentSnapshotKey(aManager, aResources)
+            : nullptr;
+    wr::StackingContextParams params;
+    params.clip =
+        wr::WrStackingContextClip::ClipChain(aBuilder.CurrentClipChainId());
+    if (key) {
+      si.emplace(wr::SnapshotInfo{
+          .key = wr::SnapshotImageKey{*key},
+          .area = wr::ToLayoutRect(LayoutDeviceRect::FromAppUnits(
+              area + ToReferenceFrame(), pc->AppUnitsPerDevPixel())),
+          .detached = true,
+      });
+      params.snapshot = si.ptr();
+    }
+    StackingContextHelper sc(aSc, GetActiveScrolledRoot(), mFrame, this,
+                             aBuilder, params);
+    return nsDisplayWrapList::CreateWebRenderCommands(
+        aBuilder, aResources, sc, aManager, aDisplayListBuilder);
+  }
+
+  const bool isRoot = mKind == Kind::Root;
   nsIFrame* capturedFrame =
-      mIsRoot ? pc->FrameConstructor()->GetRootElementStyleFrame() : mFrame;
+      isRoot ? pc->FrameConstructor()->GetRootElementStyleFrame()
+             : nsLayoutUtils::FirstContinuationOrIBSplitSibling(mFrame);
   auto captureRect =
-      ViewTransition::CapturedInkOverflowRectForFrame(mFrame, mIsRoot);
+      ViewTransition::CapturedInkOverflowRectForFrame(capturedFrame, isRoot);
   auto* vt = pc->Document()->GetActiveViewTransition();
   auto key = [&]() -> Maybe<wr::SnapshotImageKey> {
     if (NS_WARN_IF(!vt)) {
+      return Nothing();
+    }
+    if (!isRoot && capturedFrame != mFrame &&
+        NS_WARN_IF(!GetMergedFrames().Contains(capturedFrame))) {
+      // FIXME(emilio): This ideally shouldn't happen, but we might not be able
+      // to properly merge all items belonging to a fragmented inline, see
+      // bug 2014087 for the equivalent opacity bug. In that case, we only honor
+      // the first fragment's capture.
       return Nothing();
     }
     const auto* key =
@@ -5685,68 +5724,20 @@ WebRenderCommandsResult nsDisplayViewTransitionCapture::CreateWebRenderCommands(
   params.clip =
       wr::WrStackingContextClip::ClipChain(aBuilder.CurrentClipChainId());
 
-  // This is for the case if this frame is transformed. In this case, the wr
-  // display list looks like:
-  //
-  // PushStackingContext(...)  // For the root
-  //   ...
-  //   nsDisplayTransform      // For the captured element if it is transformed
-  //     PushReferenceFrame    // If the transform matrix is not identity
-  //     PushStackingContext(...)
-  //     VTCapture             // For the captured element
-  //       PushReferenceFrame
-  //       PushStackingContext
-  //       ...
-  //       Other display items // For the descendants of the captured element
-  //       ...
-  //       PopStackingContext
-  //       PopReferenceFrame
-  //     PopStackingContext
-  //     PopReferenceFrame
-  //   ...
-  // PopStackingContext
-  //
-  // The wrapper, nsDisplayTransform, creates a new coordinate system whose
-  // origin is from ToReferenceFrame(mFrame). The VTCapture item is inside this
-  // nsDisplayTransform, so it's in this coordinate system. This works well if
-  // the transform matrix is not identity. However, if the transform matrix is
-  // identity, we don't create a new coordinate system (because we don't push a
-  // reference frame in WR), at this moment, the |ref_frame_offset| of the
-  // stacking context of this VTCapture becomes the |origin| of the
-  // nsDisplayTransform (see wr_dp_push_stacking_context() and
-  // push_stacking_context() for more details), so this offset may makes the
-  // position of this VTCapture wrong. (Note that the ToReferenceFrame(mFrame)
-  // of this VTCapture is the frame itself, but ToReferenceFrame(mFrame) of the
-  // nsDisplayTransform is its containing frame, e.g. viewport frame.)
-  //
-  // Therefore, we push a reference frame for this display item if the frame is
-  // transformed. This makes this VTCapture creates a new coordinate system, so
-  // its |ref_frame_offset| will be (0, 0), just fit the nsDisplayTransform's
-  // position.
-  //
-  // FIXME: We can avoid pushing a reference frame if the transform matrix is
-  // not identity, because we generate a new coordinate system already from the
-  // nsDisplayTransform (see nsDisplayTransform::CreateWebRenderCommands() for
-  // more details).
-  wr::WrTransformInfo info;
-  if (mFrame->IsTransformed()) {
-    // Use an identity matrix to force to push a reference frame to create a new
-    // coordinate system for view transition captured frame.
-    params.mTransformPtr = [&]() {
-      info.transform = wr::ToLayoutTransform(gfx::Matrix4x4());
-      return &info;
-    }();
-    params.reference_frame_kind = wr::WrReferenceFrameKind::Transform;
-  }
-
   if (key) {
     vt->UpdateActiveRectForCapturedFrame(capturedFrame, aSc.GetInheritedScale(),
                                          captureRect);
+    // The capture rect is relative to the first fragment of the captured
+    // element, but we might be a merged item for another fragment.
+    const nsPoint offsetToCapturedFrame =
+        isRoot || capturedFrame == mFrame ? nsPoint()
+                                          : capturedFrame->GetOffsetTo(mFrame);
 
     si.emplace(wr::SnapshotInfo{
         .key = *key,
         .area = wr::ToLayoutRect(LayoutDeviceRect::FromAppUnits(
-            captureRect + ToReferenceFrame(), pc->AppUnitsPerDevPixel())),
+            captureRect + offsetToCapturedFrame + ToReferenceFrame(),
+            pc->AppUnitsPerDevPixel())),
         .detached = true,
     });
     params.snapshot = si.ptr();
@@ -5755,6 +5746,33 @@ WebRenderCommandsResult nsDisplayViewTransitionCapture::CreateWebRenderCommands(
                            params);
   return nsDisplayWrapList::CreateWebRenderCommands(
       aBuilder, aResources, sc, aManager, aDisplayListBuilder);
+}
+
+nsDisplayViewTransitionSubdocumentSnapshot::
+    nsDisplayViewTransitionSubdocumentSnapshot(nsDisplayListBuilder* aBuilder,
+                                               nsSubDocumentFrame* aFrame,
+                                               const nsRect& aRect)
+    : nsPaintedDisplayItem(aBuilder, aFrame), mRect(aRect) {
+  MOZ_COUNT_CTOR(nsDisplayViewTransitionSubdocumentSnapshot);
+}
+
+WebRenderCommandsResult
+nsDisplayViewTransitionSubdocumentSnapshot::CreateWebRenderCommands(
+    wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
+    const StackingContextHelper& aSc, RenderRootStateManager* aManager,
+    nsDisplayListBuilder* aDisplayListBuilder) {
+  ViewTransition* vt = SubdocumentViewTransition(mFrame);
+  const wr::ImageKey* key = vt ? vt->ReadSubdocumentSnapshotKey() : nullptr;
+  if (!key) {
+    return Ok();
+  }
+  const auto rect = wr::ToLayoutRect(LayoutDeviceRect::FromAppUnits(
+      mRect + ToReferenceFrame(),
+      mFrame->PresContext()->AppUnitsPerDevPixel()));
+  aBuilder.PushImage(rect, rect, !BackfaceIsHidden(),
+                     /* aForceAntiAliasing = */ false, wr::ImageRendering::Auto,
+                     *key);
+  return Ok();
 }
 
 nsDisplaySubDocument::nsDisplaySubDocument(nsDisplayListBuilder* aBuilder,
@@ -5829,7 +5847,7 @@ nsDisplayFixedPosition* nsDisplayFixedPosition::CreateForFixedBackground(
     nsDisplayListBuilder* aBuilder, nsIFrame* aFrame, nsIFrame* aSecondaryFrame,
     nsDisplayBackgroundImage* aImage, const uint16_t aIndex,
     const ActiveScrolledRoot* aScrollTargetASR) {
-  nsDisplayList temp(aBuilder);
+  nsDisplayList temp;
   temp.AppendToTop(aImage);
 
   if (aSecondaryFrame) {
@@ -6161,7 +6179,7 @@ UniquePtr<ScrollMetadata> nsDisplayScrollInfoLayer::ComputeScrollMetadata(
     aBuilder->AddScrollContainerFrameToNotify(scrollContainerFrame);
   }
 
-  return MakeUnique<ScrollMetadata>(metadata);
+  return std::make_unique<ScrollMetadata>(metadata);
 }
 
 bool nsDisplayScrollInfoLayer::UpdateScrollData(
@@ -6277,7 +6295,6 @@ nsDisplayTransform::nsDisplayTransform(nsDisplayListBuilder* aBuilder,
                                        nsIFrame* aFrame, nsDisplayList* aList,
                                        const nsRect& aChildrenBuildingRect)
     : nsPaintedDisplayItem(aBuilder, aFrame),
-      mChildren(aBuilder),
       mTransform(Some(Matrix4x4())),
       mChildrenBuildingRect(aChildrenBuildingRect),
       mPrerenderDecision(PrerenderDecision::No),
@@ -6299,7 +6316,6 @@ nsDisplayTransform::nsDisplayTransform(nsDisplayListBuilder* aBuilder,
                                        bool aWrapsBackdropFilter,
                                        bool aForceIsolation)
     : nsPaintedDisplayItem(aBuilder, aFrame),
-      mChildren(aBuilder),
       mChildrenBuildingRect(aChildrenBuildingRect),
       mPrerenderDecision(aPrerenderDecision),
       mIsTransformSeparator(false),
@@ -6319,7 +6335,6 @@ nsDisplayTransform::nsDisplayTransform(nsDisplayListBuilder* aBuilder,
                                        const nsRect& aChildrenBuildingRect,
                                        decltype(WithTransformGetter))
     : nsPaintedDisplayItem(aBuilder, aFrame),
-      mChildren(aBuilder),
       mChildrenBuildingRect(aChildrenBuildingRect),
       mPrerenderDecision(PrerenderDecision::No),
       mIsTransformSeparator(false),
@@ -6541,11 +6556,10 @@ Matrix4x4 nsDisplayTransform::GetResultingTransformMatrixInternal(
   if (aProperties.HasTransform()) {
     // Calling from the compositor side, where we don't have access to frames
     // but transforms already have appropriate zoom applied.
-    const auto zoom = frame ? frame->Style()->EffectiveZoom() : StyleZoom::ONE;
     result = nsStyleTransformMatrix::ReadTransforms(
         aProperties.mTranslate, aProperties.mRotate, aProperties.mScale,
         aProperties.mMotion.ptrOr(nullptr), aProperties.mTransform, aRefBox,
-        aAppUnitsPerPixel, zoom);
+        aAppUnitsPerPixel, nsStyleTransformMatrix::Zoomed::Yes);
   }
 
   // Apply any translation due to 'transform-origin' and/or 'transform-box':
@@ -6933,7 +6947,7 @@ const Matrix4x4& nsDisplayTransform::GetAccumulatedPreserved3DTransform(
     float scale = mFrame->PresContext()->AppUnitsPerDevPixel();
     uint32_t flags =
         INCLUDE_PRESERVE3D_ANCESTORS | INCLUDE_PERSPECTIVE | OFFSET_BY_ORIGIN;
-    mTransformPreserves3D = MakeUnique<Matrix4x4>(
+    mTransformPreserves3D = std::make_unique<Matrix4x4>(
         GetResultingTransformMatrix(mFrame, offset, scale, flags));
   }
 
@@ -6954,10 +6968,12 @@ WebRenderCommandsResult nsDisplayTransform::CreateWebRenderCommands(
       GetTransformForRendering(&position, aDisplayListBuilder);
 
   gfx::Matrix4x4* transformForSC = &newTransformMatrix;
-  if (newTransformMatrix.IsIdentity()) {
+  if (newTransformMatrix.IsIdentity() && !mHasAssociatedPerspective) {
     // If the transform is an identity transform, strip it out so that WR
     // doesn't turn this stacking context into a reference frame, as it
-    // affects positioning.
+    // affects positioning. Keep it when paired with a perspective: the
+    // reference frame is what tells WR to flatten our 3D descendants into
+    // our plane before the perspective applies.
     transformForSC = nullptr;
 
     // In ChooseScaleAndSetTransform, we round the offset from the reference
@@ -6975,7 +6991,6 @@ WebRenderCommandsResult nsDisplayTransform::CreateWebRenderCommands(
           : AddAnimationsForWebRender(
                 this, aManager, aDisplayListBuilder,
                 IsPartialPrerender() ? Some(position) : Nothing());
-  wr::WrAnimationProperty prop{wr::WrAnimationType::Transform, animationsId};
 
   nsDisplayTransform* deferredTransformItem = nullptr;
   if (ShouldDeferTransform()) {
@@ -6993,7 +7008,6 @@ WebRenderCommandsResult nsDisplayTransform::CreateWebRenderCommands(
 
   wr::StackingContextParams params;
   params.mBoundTransform = &newTransformMatrix;
-  params.animation = animationsId ? &prop : nullptr;
 
   if (mWrapsBackdropFilter) {
     params.flags |= wr::StackingContextFlags::WRAPS_BACKDROP_FILTER;
@@ -7002,18 +7016,9 @@ WebRenderCommandsResult nsDisplayTransform::CreateWebRenderCommands(
     params.flags |= wr::StackingContextFlags::FORCED_ISOLATION;
   }
 
-  wr::WrTransformInfo transform_info;
-  if (transformForSC) {
-    transform_info.transform = wr::ToLayoutTransform(newTransformMatrix);
-    params.mTransformPtr = &transform_info;
-  } else {
-    params.mTransformPtr = nullptr;
-  }
-
   params.prim_flags = !BackfaceIsHidden()
                           ? wr::PrimitiveFlags::IS_BACKFACE_VISIBLE
                           : wr::PrimitiveFlags{0};
-  params.paired_with_perspective = mHasAssociatedPerspective;
   params.mDeferredTransformItem = deferredTransformItem;
   params.mAnimated = animated;
   params.SetPreserve3D(mFrame->Extend3DContext() && !mIsTransformSeparator);
@@ -7023,11 +7028,81 @@ WebRenderCommandsResult nsDisplayTransform::CreateWebRenderCommands(
   LayoutDeviceSize boundsSize = LayoutDeviceSize::FromAppUnits(
       mChildBounds.Size(), mFrame->PresContext()->AppUnitsPerDevPixel());
 
-  StackingContextHelper sc(aSc, GetActiveScrolledRoot(), mFrame, this, aBuilder,
-                           params, LayoutDeviceRect(position, boundsSize));
+  // The origin of an outer <svg>'s content goes into its own translation-only
+  // reference frame that WebRender snaps to the device pixel grid, so that the
+  // SVG content is laid out from a pixel aligned origin wherever the <svg>
+  // element lands. The viewBox transform then applies unsnapped inside it.
+  Maybe<StackingContextHelper> originSc;
+  const gfx::Matrix4x4 identity;
+  if (mFrame->IsSVGOuterSVGAnonChildFrame() && !animated &&
+      !mIsTransformSeparator) {
+    // The origin stacking context only copies the state that applies to it.
+    // The rest stays on the inner one, which must remain the direct child of
+    // a perspective or of a 3D rendering context it belongs to. This frame is
+    // never CSS-transformed, so it can't be in either situation.
+    MOZ_ASSERT(!mHasAssociatedPerspective);
+    MOZ_ASSERT(!mFrame->Combines3DTransformWithAncestors());
+    wr::StackingContextParams originParams;
+    // An identity bound transform makes the helper inherit the scale and the
+    // snapping surface transform, which blob rasterization relies on.
+    originParams.mBoundTransform = &identity;
+    originParams.clip = params.clip;
+    originParams.prim_flags = params.prim_flags;
+    wr::ReferenceFrameParams originRfParams;
+    originRfParams.is_2d_scale_translation = true;
+    originRfParams.should_snap = true;
+    DefinedReferenceFrame originFrame =
+        aManager->CommandBuilder().DefineReferenceFrame(
+            aBuilder, mFrame,
+            WebRenderCommandBuilder::FrameReferenceFrame::SVGOrigin, position,
+            originRfParams);
+    originSc.emplace(aSc, GetActiveScrolledRoot(), mFrame, this, aBuilder,
+                     originParams, Some(originFrame), boundsSize);
+    // Items take their spatial node from the clip manager, which maps their
+    // ASR to a spatial id. The inner stacking context only overrides that
+    // mapping if it creates a reference frame or has a non-zero origin, which
+    // is not the case with an identity viewBox transform. Override it here so
+    // that the content is always positioned by the snapped origin frame.
+    aManager->CommandBuilder().PushOverrideForASR(GetActiveScrolledRoot(),
+                                                  originFrame.mId);
+    position = LayoutDevicePoint();
+  }
 
-  aManager->CommandBuilder().CreateWebRenderCommandsFromDisplayList(
-      GetChildren(), this, aDisplayListBuilder, sc, aBuilder, aResources);
+  // The transform, or the position alone if it is untransformed, goes into a
+  // reference frame. This has to be defined once originSc is in place, as
+  // that is the space it is in.
+  Maybe<DefinedReferenceFrame> referenceFrame;
+  if (transformForSC || animationsId || position != LayoutDevicePoint()) {
+    wr::ReferenceFrameParams rfParams;
+    rfParams.transform_style = params.transform_style;
+    if (transformForSC || animationsId) {
+      rfParams.transform = wr::ToLayoutTransform(
+          transformForSC ? *transformForSC : gfx::Matrix4x4());
+      rfParams.animation_id = animationsId;
+      rfParams.paired_with_perspective = mHasAssociatedPerspective;
+    } else {
+      rfParams.is_2d_scale_translation = true;
+    }
+    referenceFrame = Some(aManager->CommandBuilder().DefineReferenceFrame(
+        aBuilder, mFrame,
+        mIsTransformSeparator
+            ? WebRenderCommandBuilder::FrameReferenceFrame::TransformSeparator
+            : WebRenderCommandBuilder::FrameReferenceFrame::Transform,
+        position, rfParams));
+  }
+
+  {
+    StackingContextHelper sc(originSc ? *originSc : aSc,
+                             GetActiveScrolledRoot(), mFrame, this, aBuilder,
+                             params, referenceFrame, boundsSize);
+
+    aManager->CommandBuilder().CreateWebRenderCommandsFromDisplayList(
+        GetChildren(), this, aDisplayListBuilder, sc, aBuilder, aResources);
+  }
+
+  if (originSc) {
+    aManager->CommandBuilder().PopOverrideForASR(GetActiveScrolledRoot());
+  }
   return Ok();
 }
 
@@ -7666,7 +7741,7 @@ void nsDisplayTransform::WriteDebugInfo(std::stringstream& aStream) {
 nsDisplayPerspective::nsDisplayPerspective(nsDisplayListBuilder* aBuilder,
                                            nsIFrame* aFrame,
                                            nsDisplayList* aList)
-    : nsPaintedDisplayItem(aBuilder, aFrame), mList(aBuilder) {
+    : nsPaintedDisplayItem(aBuilder, aFrame) {
   mList.AppendToTop(aList);
   MOZ_ASSERT(mList.Length() == 1);
   MOZ_ASSERT(mList.GetTop()->GetType() == DisplayItemType::TYPE_TRANSFORM);
@@ -7741,12 +7816,11 @@ WebRenderCommandsResult nsDisplayPerspective::CreateWebRenderCommands(
       mFrame->Extend3DContext() || perspectiveFrame->Extend3DContext();
 
   wr::StackingContextParams params;
+  wr::ReferenceFrameParams rfParams;
+  rfParams.transform = wr::ToLayoutTransform(perspectiveMatrix);
+  rfParams.kind = wr::WrReferenceFrameKind::Perspective;
+  rfParams.SetPreserve3D(preserve3D);
 
-  wr::WrTransformInfo transform_info;
-  transform_info.transform = wr::ToLayoutTransform(perspectiveMatrix);
-  params.mTransformPtr = &transform_info;
-
-  params.reference_frame_kind = wr::WrReferenceFrameKind::Perspective;
   params.prim_flags = !BackfaceIsHidden()
                           ? wr::PrimitiveFlags::IS_BACKFACE_VISIBLE
                           : wr::PrimitiveFlags{0};
@@ -7774,10 +7848,15 @@ WebRenderCommandsResult nsDisplayPerspective::CreateWebRenderCommands(
   // We need to know how many ancestor scroll-frames are we nested in, in order
   // for the async scrolling code in WebRender to calculate the right
   // transformation for the perspective contents.
-  params.scrolling_relative_to = scrollingRelativeTo.ptrOr(nullptr);
+  rfParams.scrolling_relative_to = scrollingRelativeTo.ptrOr(nullptr);
 
+  DefinedReferenceFrame referenceFrame =
+      aManager->CommandBuilder().DefineReferenceFrame(
+          aBuilder, mFrame,
+          WebRenderCommandBuilder::FrameReferenceFrame::Perspective,
+          LayoutDevicePoint(), rfParams);
   StackingContextHelper sc(aSc, GetActiveScrolledRoot(), mFrame, this, aBuilder,
-                           params);
+                           params, Some(referenceFrame));
 
   aManager->CommandBuilder().CreateWebRenderCommandsFromDisplayList(
       GetChildren(), this, aDisplayListBuilder, sc, aBuilder, aResources);
@@ -8112,7 +8191,7 @@ gfxRect nsDisplayEffectsBase::BBoxInUserSpace() const {
   return SVGUtils::GetBBox(mFrame);
 }
 
-gfxPoint nsDisplayEffectsBase::UserSpaceOffset() const {
+CSSPoint nsDisplayEffectsBase::UserSpaceOffset() const {
   return SVGUtils::FrameSpaceInCSSPxToUserSpaceOffset(mFrame);
 }
 
@@ -8367,6 +8446,181 @@ void nsDisplayMasksAndClipPaths::Paint(nsDisplayListBuilder* aBuilder,
   });
 }
 
+// Records the commands of a path, to define a WebRender path clip with them.
+class WrPathRecorder final : public gfx::PathBuilder {
+ public:
+  MOZ_DECLARE_REFCOUNTED_VIRTUAL_TYPENAME(WrPathRecorder, override)
+
+  WrPathRecorder() : PathBuilder(gfx::FillRule::FILL_WINDING) {}
+
+  void MoveTo(const gfx::Point& aPoint) override {
+    EndSubPath();
+    BeginSubPath(aPoint);
+  }
+
+  void LineTo(const gfx::Point& aPoint) override {
+    EnsureSubPath();
+    mCommands.AppendElement(wr::PathCommand::LineTo);
+    PushPoint(aPoint);
+    mCurrentPoint = aPoint;
+  }
+
+  void BezierTo(const gfx::Point& aCP1, const gfx::Point& aCP2,
+                const gfx::Point& aCP3) override {
+    EnsureSubPath();
+    mCommands.AppendElement(wr::PathCommand::CubicTo);
+    PushPoint(aCP1);
+    PushPoint(aCP2);
+    PushPoint(aCP3);
+    mCurrentPoint = aCP3;
+  }
+
+  void QuadraticBezierTo(const gfx::Point& aCP1,
+                         const gfx::Point& aCP2) override {
+    EnsureSubPath();
+    mCommands.AppendElement(wr::PathCommand::QuadraticTo);
+    PushPoint(aCP1);
+    PushPoint(aCP2);
+    mCurrentPoint = aCP2;
+  }
+
+  void Close() override {
+    if (mInSubPath) {
+      mCommands.AppendElement(wr::PathCommand::Close);
+      mInSubPath = false;
+    }
+    mCurrentPoint = mBeginPoint;
+  }
+
+  void Arc(const gfx::Point& aOrigin, float aRadius, float aStartAngle,
+           float aEndAngle, bool aAntiClockwise) override {
+    gfx::ArcToBezier(this, aOrigin, gfx::Size(aRadius, aRadius), aStartAngle,
+                     aEndAngle, aAntiClockwise);
+  }
+
+  // The commands are read from the recorder rather than from a Path.
+  already_AddRefed<gfx::Path> Finish() override {
+    EndSubPath();
+    return nullptr;
+  }
+
+  void Reset(gfx::FillRule aFillRule) override {
+    mCommands.Clear();
+    mPoints.Clear();
+    mInSubPath = false;
+    ResetBounds();
+    mFillRule = aFillRule;
+  }
+
+  void Transform(const gfx::Matrix& aTransform) override {
+    ResetBounds();
+    for (auto& point : mPoints) {
+      gfx::Point p = aTransform.TransformPoint(gfx::Point(point.x, point.y));
+      point = wr::LayoutPoint{p.x, p.y};
+      AccumulateBounds(p);
+    }
+  }
+
+  gfx::BackendType GetBackendType() const override {
+    return gfx::BackendType::NONE;
+  }
+
+  bool IsActive() const override { return !mCommands.IsEmpty(); }
+
+  // Defines a clip to the inside of the recorded path. Makes the points
+  // relative to the clip rect's origin in place, so that a path that only
+  // moves keeps interning to the same WebRender path.
+  wr::WrClipId DefineClip(wr::DisplayListBuilder& aBuilder,
+                          wr::FillRule aFillRule) {
+    MOZ_ASSERT(!mInSubPath, "Finish() must be called first");
+    if (mPoints.IsEmpty() || !mAllFinite) {
+      // Nothing is inside of an empty or non-finite path.
+      return aBuilder.DefineRectClip(Nothing(), wr::LayoutRect{});
+    }
+
+    // Path clips are positioned by a rect that also clips their content.
+    // Inflate it so that it does not clip the path's anti-aliasing.
+    const gfx::Point origin(mMin.x - 1.0f, mMin.y - 1.0f);
+    const wr::LayoutRect rect{wr::LayoutPoint{origin.x, origin.y},
+                              wr::LayoutPoint{mMax.x + 1.0f, mMax.y + 1.0f}};
+    for (auto& point : mPoints) {
+      point.x -= origin.x;
+      point.y -= origin.y;
+    }
+    const wr::LayoutRect aabb{
+        wr::LayoutPoint{mMin.x - origin.x, mMin.y - origin.y},
+        wr::LayoutPoint{mMax.x - origin.x, mMax.y - origin.y}};
+
+    return aBuilder.DefinePathClip(mCommands, mPoints, aabb, rect, aFillRule);
+  }
+
+ private:
+  void BeginSubPath(const gfx::Point& aPoint) {
+    mCommands.AppendElement(wr::PathCommand::Begin);
+    PushPoint(aPoint);
+    mInSubPath = true;
+    mBeginPoint = aPoint;
+    mCurrentPoint = aPoint;
+  }
+
+  // Drawing after a Close() resumes from the closed sub-path's first point.
+  void EnsureSubPath() {
+    if (!mInSubPath) {
+      BeginSubPath(mCurrentPoint);
+    }
+  }
+
+  void EndSubPath() {
+    if (mInSubPath) {
+      mCommands.AppendElement(wr::PathCommand::End);
+      mInSubPath = false;
+    }
+  }
+
+  void PushPoint(const gfx::Point& aPoint) {
+    mPoints.AppendElement(wr::LayoutPoint{aPoint.x, aPoint.y});
+    AccumulateBounds(aPoint);
+  }
+
+  void AccumulateBounds(const gfx::Point& aPoint) {
+    mMin.x = std::min(mMin.x, aPoint.x);
+    mMin.y = std::min(mMin.y, aPoint.y);
+    mMax.x = std::max(mMax.x, aPoint.x);
+    mMax.y = std::max(mMax.y, aPoint.y);
+    mAllFinite &= std::isfinite(aPoint.x) && std::isfinite(aPoint.y);
+  }
+
+  void ResetBounds() {
+    mMin = gfx::Point(kInfinity, kInfinity);
+    mMax = gfx::Point(-kInfinity, -kInfinity);
+    mAllFinite = true;
+  }
+
+  static constexpr float kInfinity = std::numeric_limits<float>::infinity();
+
+  nsTArray<wr::PathCommand> mCommands;
+  nsTArray<wr::LayoutPoint> mPoints;
+  gfx::Point mMin{kInfinity, kInfinity};
+  gfx::Point mMax{-kInfinity, -kInfinity};
+  bool mAllFinite = true;
+  bool mInSubPath = false;
+};
+
+// Offset from the clip path's user space to the reference frame, snapped like
+// the mask image for non-SVG frames, see ComputeEffectOffset.
+static nsPoint ClipPathToUserSpaceOffset(nsIFrame* aFrame,
+                                         const nsPoint& aToReferenceFrame) {
+  if (aFrame->IsSVGFrame()) {
+    return aToReferenceFrame;
+  }
+  const nsPoint toBoundingBox =
+      SVGIntegrationUtils::GetOffsetToBoundingBox(aFrame);
+  const nsPoint p = aToReferenceFrame - toBoundingBox;
+  return nsPoint(aFrame->PresContext()->RoundAppUnitsToNearestDevPixels(p.x),
+                 aFrame->PresContext()->RoundAppUnitsToNearestDevPixels(p.y)) +
+         toBoundingBox;
+}
+
 static Maybe<wr::WrClipChainId> CreateSimpleClipRegion(
     const nsDisplayMasksAndClipPaths& aDisplayItem,
     wr::DisplayListBuilder& aBuilder) {
@@ -8378,19 +8632,104 @@ static Maybe<wr::WrClipChainId> CreateSimpleClipRegion(
   }
 
   const auto& clipPath = style->mClipPath;
-  const auto& shape = *clipPath.AsShape()._0;
-
   auto appUnitsPerDevPixel = frame->PresContext()->AppUnitsPerDevPixel();
+
+  if (clipPath.IsUrl()) {
+    // A trivial <clipPath> whose single child is a simple shape. The shape is
+    // in the clipped frame's user space, which is mapped to the reference
+    // frame the same way SVGIntegrationUtils positions the mask painting.
+    SVGClipPathFrame* clipPathFrame = nullptr;
+    SVGObserverUtils::GetAndObserveClipPath(
+        nsLayoutUtils::FirstContinuationOrIBSplitSibling(frame),
+        &clipPathFrame);
+    if (!clipPathFrame) {
+      return {};
+    }
+    auto shape =
+        clipPathFrame->GetSimpleClipShape(frame, SVGUtils::UseWebRenderPaths());
+    if (!shape) {
+      return {};
+    }
+
+    nsPoint offsetToBoundingBox =
+        aDisplayItem.ToReferenceFrame() -
+        SVGIntegrationUtils::GetOffsetToBoundingBox(frame);
+    if (!frame->IsSVGFrame()) {
+      nsPresContext* pc = frame->PresContext();
+      offsetToBoundingBox =
+          nsPoint(pc->RoundAppUnitsToNearestDevPixels(offsetToBoundingBox.x),
+                  pc->RoundAppUnitsToNearestDevPixels(offsetToBoundingBox.y));
+    }
+    const auto cssToDev = frame->PresContext()->CSSToDevPixelScale();
+    LayoutDevicePoint offset =
+        LayoutDevicePoint::FromAppUnits(offsetToBoundingBox,
+                                        appUnitsPerDevPixel) -
+        SVGUtils::FrameSpaceInCSSPxToUserSpaceOffset(frame) * cssToDev;
+
+    wr::WrClipId clipId{};
+    if (shape->is<SVGClipPathFrame::SimpleClipGeometry>()) {
+      // Same as SVGClipPathFrame::ApplyClipPath, positioned in the reference
+      // frame.
+      const auto& geometry = shape->as<SVGClipPathFrame::SimpleClipGeometry>();
+      RefPtr<WrPathRecorder> recorder = MakeRefPtr<WrPathRecorder>();
+      RefPtr<gfx::Path> unused = geometry.mElement->BuildPath(recorder);
+      unused = recorder->Finish();
+      gfxMatrix toReferenceFrame = geometry.mTransform;
+      toReferenceFrame.PostScale(cssToDev.scale, cssToDev.scale)
+          .PostTranslate(offset.x, offset.y);
+      recorder->Transform(gfx::ToMatrix(toReferenceFrame));
+      clipId = recorder->DefineClip(aBuilder,
+                                    geometry.mClipRule == StyleFillRule::Nonzero
+                                        ? wr::FillRule::Nonzero
+                                        : wr::FillRule::Evenodd);
+    } else {
+      const auto& rect = shape->as<dom::SVGGeometryElement::SimpleShape>();
+      LayoutDeviceRect devRect = rect.AsRect() * cssToDev;
+      devRect.MoveBy(offset);
+      LayoutDeviceSize devRadii = rect.Radii() * cssToDev;
+      wr::LayoutRect wrRect = wr::ToLayoutRect(devRect);
+
+      if (devRadii.IsEmpty()) {
+        clipId = aBuilder.DefineRectClip(Nothing(), wrRect);
+      } else {
+        wr::ComplexClipRegion region;
+        region.rect = wrRect;
+        region.radii = wr::EmptyBorderRadius();
+        wr::LayoutSize r{devRadii.width, devRadii.height};
+        region.radii.top_left = r;
+        region.radii.top_right = r;
+        region.radii.bottom_left = r;
+        region.radii.bottom_right = r;
+        region.inset = wr::EmptyLayoutSideOffsets();
+        region.mode = wr::ClipMode::Clip;
+        clipId = aBuilder.DefineRoundedRectClip(Nothing(), region);
+      }
+    }
+    wr::WrClipChainId clipChainId = aBuilder.DefineClipChain(
+        {&clipId, 1}, aBuilder.CurrentClipChainIdIfNotRoot());
+    return Some(clipChainId);
+  }
+
+  const auto& shape = *clipPath.AsShape()._0;
   const nsRect refBox =
       nsLayoutUtils::ComputeClipPathGeometryBox(frame, clipPath.AsShape()._1);
 
   wr::WrClipId clipId{};
 
+  // The reference box of an SVG frame is in its user space, which for leaf
+  // frames does not include the frame's own position while ToReferenceFrame()
+  // does.
+  nsPoint toReferenceFrame = aDisplayItem.ToReferenceFrame();
+  if (frame->HasAnyStateBits(NS_FRAME_SVG_LAYOUT)) {
+    toReferenceFrame -= CSSPixel::ToAppUnits(
+        SVGUtils::FrameSpaceInCSSPxToUserSpaceOffset(frame));
+  }
+
   switch (shape.tag) {
     case StyleBasicShape::Tag::Rect: {
       const nsRect rect =
           ShapeUtils::ComputeInsetRect(shape.AsRect().rect, refBox) +
-          aDisplayItem.ToReferenceFrame();
+          toReferenceFrame;
 
       nsRectCornerRadii radii;
       if (ShapeUtils::ComputeRectRadii(shape.AsRect().round, refBox, rect,
@@ -8418,9 +8757,9 @@ static Maybe<wr::WrClipChainId> CreateSimpleClipRegion(
         radii = {radius, radius};
       }
 
-      nsRect ellipseRect(aDisplayItem.ToReferenceFrame() + center -
-                             nsPoint(radii.width, radii.height),
-                         radii * 2);
+      nsRect ellipseRect(
+          toReferenceFrame + center - nsPoint(radii.width, radii.height),
+          radii * 2);
 
       nsRectCornerRadii ellipseRadii;
       for (const auto corner : AllPhysicalHalfCorners()) {
@@ -8431,6 +8770,55 @@ static Maybe<wr::WrClipChainId> CreateSimpleClipRegion(
       clipId = aBuilder.DefineRoundedRectClip(
           Nothing(), wr::ToComplexClipRegion(ellipseRect, ellipseRadii,
                                              appUnitsPerDevPixel));
+
+      break;
+    }
+    case StyleBasicShape::Tag::Polygon: {
+      // Same as CSSClipPathInstance::CreateClipPathPolygon, positioned in the
+      // reference frame.
+      RefPtr<WrPathRecorder> recorder = MakeRefPtr<WrPathRecorder>();
+      const nsPoint toUserSpace =
+          ClipPathToUserSpaceOffset(frame, toReferenceFrame);
+      RefPtr<gfx::Path> unused = ShapeUtils::BuildPolygonPath(
+          shape, refBox + toUserSpace, appUnitsPerDevPixel, recorder);
+      clipId = recorder->DefineClip(
+          aBuilder, shape.AsPolygon().fill == StyleFillRule::Nonzero
+                        ? wr::FillRule::Nonzero
+                        : wr::FillRule::Evenodd);
+      break;
+    }
+    case StyleBasicShape::Tag::PathOrShape: {
+      // Same as CSSClipPathInstance::CreateClipPathPath and
+      // CSSClipPathInstance::CreateClipPathShape, positioned in the reference
+      // frame.
+      RefPtr<WrPathRecorder> recorder = MakeRefPtr<WrPathRecorder>();
+      const nsPoint toUserSpace =
+          ClipPathToUserSpaceOffset(frame, toReferenceFrame);
+      const gfx::Point offset =
+          LayoutDevicePoint::FromAppUnits(refBox.TopLeft() + toUserSpace,
+                                          appUnitsPerDevPixel)
+              .ToUnknownPoint();
+      const float scale =
+          float(AppUnitsPerCSSPixel()) / float(appUnitsPerDevPixel);
+      StyleFillRule fill;
+      if (shape.AsPathOrShape().IsPath()) {
+        const auto& path = shape.AsPathOrShape().AsPath();
+        fill = path.fill;
+        RefPtr<gfx::Path> unused = SVGPathData::BuildPath(
+            path.path._0.AsSpan(), recorder, StyleStrokeLinecap::Butt, 0.0, {},
+            offset, frame->Style()->EffectiveZoom().Zoom(scale));
+      } else {
+        // The zoom was already applied to the shape's commands.
+        const auto& shapeFunction = shape.AsPathOrShape().AsShape();
+        fill = shapeFunction.fill;
+        RefPtr<gfx::Path> unused = SVGPathData::BuildPath(
+            shapeFunction.commands.AsSpan(), recorder, StyleStrokeLinecap::Butt,
+            0.0, CSSSize::FromAppUnits(refBox.Size()), offset, scale);
+      }
+
+      clipId = recorder->DefineClip(aBuilder, fill == StyleFillRule::Nonzero
+                                                  ? wr::FillRule::Nonzero
+                                                  : wr::FillRule::Evenodd);
 
       break;
     }
@@ -8557,7 +8945,7 @@ WebRenderCommandsResult nsDisplayMasksAndClipPaths::CreateWebRenderCommands(
       params.flags |= wr::StackingContextFlags::WRAPS_BACKDROP_FILTER;
     }
     layer.emplace(aSc, GetActiveScrolledRoot(), mFrame, this, aBuilder, params,
-                  bounds);
+                  Nothing(), bounds.Size());
     sc = layer.ptr();
   }
 
@@ -8601,16 +8989,10 @@ void nsDisplayMasksAndClipPaths::PrintEffects(nsACString& aTo) {
   // XXX Check return value?
   SVGObserverUtils::GetAndObserveClipPath(firstFrame, &clipPathFrame);
   if (clipPathFrame) {
-    if (!first) {
-      aTo += ", ";
-    }
     aTo += nsPrintfCString(
         "clip(%s)", clipPathFrame->IsTrivial() ? "trivial" : "non-trivial");
     first = false;
   } else if (mFrame->StyleSVGReset()->HasClipPath()) {
-    if (!first) {
-      aTo += ", ";
-    }
     aTo += "clip(basic-shape)";
     first = false;
   }
@@ -8853,16 +9235,12 @@ WebRenderCommandsResult nsDisplayFilters::CreateWebRenderCommands(
 void nsDisplayFilters::PrintEffects(nsACString& aTo) {
   nsIFrame* firstFrame =
       nsLayoutUtils::FirstContinuationOrIBSplitSibling(mFrame);
-  bool first = true;
   aTo += " effects=(";
   // We may exist for a mix of CSS filter functions and/or references to SVG
   // filters.  If we have invalid references to SVG filters then we paint
   // nothing, but otherwise we will apply one or more filters.
   if (SVGObserverUtils::GetAndObserveFilters(firstFrame, nullptr) !=
       SVGObserverUtils::ReferenceState::HasRefsSomeInvalid) {
-    if (!first) {
-      aTo += ", ";
-    }
     aTo += "filter";
   }
   aTo += ")";

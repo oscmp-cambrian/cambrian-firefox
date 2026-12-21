@@ -1,6 +1,6 @@
 # Fuzzing Interface
 
-The fuzzing interface is glue code living in mozilla-central in order to
+The fuzzing interface is glue code living in the Firefox repository in order to
 make it easier for developers and security researchers to test C/C++
 code with either [libFuzzer](https://llvm.org/docs/LibFuzzer.html) or
 [afl-fuzz](http://lcamtuf.coredump.cx/afl/).
@@ -103,7 +103,7 @@ ac_add_options --enable-fuzzing
 
 to your `.mozconfig` is already sufficient for producing a fuzzing build.
 However, for improved crash handling capabilities and to detect additional errors,
-it is strongly recommended to combine libFuzzer with {ref}`AddressSanitizer <Address Sanitizer>`
+it is strongly recommended to combine libFuzzer with {doc}`AddressSanitizer </tools/sanitizer/asan>`
 at least for optimized builds and bugs requiring ASan to reproduce at all
 (e.g. you are working on a bug where ASan reports a memory safety violation
 of some sort).

@@ -232,6 +232,7 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
                                const ViewID& aViewId,
                                const Maybe<ZoomConstraints>& aConstraints);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvLoadURL(nsDocShellLoadState* aLoadState,
                                       const ParentShowInfo& aInfo);
 
@@ -289,6 +290,7 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
 
   mozilla::ipc::IPCResult RecvDeactivate(uint64_t aActionId);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvRealMouseMoveEvent(
       const mozilla::WidgetMouseEvent& aMouseEvent,
       const ScrollableLayerGuid& aGuid, const uint64_t& aInputBlockId);
@@ -309,12 +311,15 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
       const mozilla::WidgetMouseEvent& aMouseEvent,
       const ScrollableLayerGuid& aGuid, const uint64_t& aInputBlockId);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvRealMouseButtonEvent(
       const mozilla::WidgetMouseEvent& aMouseOrPointerEvent,
-      const ScrollableLayerGuid& aGuid, const uint64_t& aInputBlockId);
+      const ScrollableLayerGuid& aGuid, const uint64_t& aInputBlockId,
+      const nsID& aUUID);
   mozilla::ipc::IPCResult RecvNormalPriorityRealMouseButtonEvent(
       const mozilla::WidgetMouseEvent& aMouseOrPointerEvent,
-      const ScrollableLayerGuid& aGuid, const uint64_t& aInputBlockId);
+      const ScrollableLayerGuid& aGuid, const uint64_t& aInputBlockId,
+      const nsID& aUUID);
 
   mozilla::ipc::IPCResult RecvRealPointerButtonEvent(
       const mozilla::WidgetPointerEvent& aPointerEvent,
@@ -336,12 +341,14 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
       const uint32_t& aDropEffect, nsIPrincipal* aPrincipal,
       nsIPolicyContainer* aPolicyContainer);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvRealKeyEvent(
       const mozilla::WidgetKeyboardEvent& aEvent, const nsID& aUUID);
 
   mozilla::ipc::IPCResult RecvNormalPriorityRealKeyEvent(
       const mozilla::WidgetKeyboardEvent& aEvent, const nsID& aUUID);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvMouseWheelEvent(
       const mozilla::WidgetWheelEvent& aEvent, const ScrollableLayerGuid& aGuid,
       const uint64_t& aInputBlockId);
@@ -350,6 +357,7 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
       const mozilla::WidgetWheelEvent& aEvent, const ScrollableLayerGuid& aGuid,
       const uint64_t& aInputBlockId);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvRealTouchEvent(const WidgetTouchEvent& aEvent,
                                              const ScrollableLayerGuid& aGuid,
                                              const uint64_t& aInputBlockId,
@@ -359,6 +367,7 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
       const WidgetTouchEvent& aEvent, const ScrollableLayerGuid& aGuid,
       const uint64_t& aInputBlockId, const nsEventStatus& aApzResponse);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvRealTouchMoveEvent(
       const WidgetTouchEvent& aEvent, const ScrollableLayerGuid& aGuid,
       const uint64_t& aInputBlockId, const nsEventStatus& aApzResponse);
@@ -385,24 +394,28 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
   mozilla::ipc::IPCResult RecvSynthesizedEventResponse(
       const uint64_t& aCallbackId);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvCompositionEvent(
       const mozilla::WidgetCompositionEvent& aEvent);
 
   mozilla::ipc::IPCResult RecvNormalPriorityCompositionEvent(
       const mozilla::WidgetCompositionEvent& aEvent);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvSelectionEvent(
       const mozilla::WidgetSelectionEvent& aEvent);
 
   mozilla::ipc::IPCResult RecvNormalPrioritySelectionEvent(
       const mozilla::WidgetSelectionEvent& aEvent);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvSimpleContentCommandEvent(
       const mozilla::EventMessage& aMessage);
 
   mozilla::ipc::IPCResult RecvNormalPrioritySimpleContentCommandEvent(
       const mozilla::EventMessage& aMessage);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvInsertText(const nsAString& aStringToInsert);
 
   mozilla::ipc::IPCResult RecvUpdateRemoteStyle(
@@ -411,14 +424,14 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
   mozilla::ipc::IPCResult RecvNormalPriorityInsertText(
       const nsAString& aStringToInsert);
 
-  mozilla::ipc::IPCResult RecvReplaceText(const nsString& aReplaceSrcString,
-                                          const nsString& aStringToInsert,
-                                          uint32_t aOffset,
-                                          bool aPreventSetSelection);
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
+  mozilla::ipc::IPCResult RecvReplaceText(
+      const nsString& aReplaceSrcString, const nsString& aStringToInsert,
+      uint32_t aOffset, PreventSetSelection aPreventSetSelection);
 
   mozilla::ipc::IPCResult RecvNormalPriorityReplaceText(
       const nsString& aReplaceSrcString, const nsString& aStringToInsert,
-      uint32_t aOffset, bool aPreventSetSelection);
+      uint32_t aOffset, PreventSetSelection aPreventSetSelection);
 
   MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvPasteTransferable(
@@ -606,9 +619,9 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
                   const CSSRect& aRect, const uint32_t& aFlags);
 
   // Request that the docshell be marked as active.
-  void PaintWhileInterruptingJS();
+  void PaintWhileInterruptingJS(uint64_t aEpoch);
 
-  void UnloadLayersWhileInterruptingJS();
+  void UnloadLayersWhileInterruptingJS(uint64_t aEpoch);
 
   nsresult CanCancelContentJS(nsIRemoteTab::NavigationType aNavigationType,
                               int32_t aNavigationIndex, nsIURI* aNavigationURI,
@@ -637,9 +650,9 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
   // called when dispatching some mouse events other than mousemove.
   void FlushAllCoalescedMouseData();
 
-  void ProcessPendingCoalescedMouseDataAndDispatchEvents();
+  MOZ_CAN_RUN_SCRIPT void ProcessPendingCoalescedMouseDataAndDispatchEvents();
 
-  void ProcessPendingCoalescedTouchData();
+  MOZ_CAN_RUN_SCRIPT void ProcessPendingCoalescedTouchData();
 
   /**
    * Dispatch an eMouseRawUpdate event for dispatching ePointerRawUpdate event
@@ -647,13 +660,22 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
    * This does nothing if there is no window which has at least one
    * `pointerrawupdate` event listener.
    */
+  MOZ_CAN_RUN_SCRIPT
   void HandleMouseRawUpdateEvent(const WidgetMouseEvent& aPendingMouseEvent,
                                  const ScrollableLayerGuid& aGuid,
                                  const uint64_t& aInputBlockId);
 
+  MOZ_CAN_RUN_SCRIPT
   void HandleRealMouseButtonEvent(const WidgetMouseEvent& aMouseOrPointerEvent,
                                   const ScrollableLayerGuid& aGuid,
-                                  const uint64_t& aInputBlockId);
+                                  const uint64_t& aInputBlockId,
+                                  const nsID& aUUID);
+
+  MOZ_CAN_RUN_SCRIPT
+  void HandleRealTouchEvent(const WidgetTouchEvent& aEvent,
+                            const ScrollableLayerGuid& aGuid,
+                            const uint64_t& aInputBlockId,
+                            const nsEventStatus& aApzResponse);
 
   /**
    * Dispatch an eTouchRawUpdate event for dispatching ePointerRawUpdate event
@@ -661,6 +683,7 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
    * This does nothing if there is no window which has at least one
    * `pointerrawupdate` event listener.
    */
+  MOZ_CAN_RUN_SCRIPT
   void HandleTouchRawUpdateEvent(const WidgetTouchEvent& aPendingTouchEvent,
                                  const ScrollableLayerGuid& aGuid,
                                  const uint64_t& aInputBlockId,
@@ -719,6 +742,7 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
       const mozilla::LayoutDeviceIntPoint& aEndDragPoint,
       const uint32_t& aKeyModifiers, const uint32_t& aDropEffect);
 
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvStoreDropTargetAndDelayEndDragSession(
       const LayoutDeviceIntPoint& aPt, uint32_t aDropEffect,
       uint32_t aDragAction, nsIPrincipal* aPrincipal,
@@ -741,7 +765,8 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
   mozilla::ipc::IPCResult RecvDestroy();
 
   MOZ_CAN_RUN_SCRIPT_BOUNDARY
-  mozilla::ipc::IPCResult RecvRenderLayers(const bool& aEnabled);
+  mozilla::ipc::IPCResult RecvRenderLayers(const bool& aEnabled,
+                                           const uint64_t& aEpoch);
 
   mozilla::ipc::IPCResult RecvPreserveLayers(bool);
 
@@ -760,7 +785,7 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
 
   mozilla::ipc::IPCResult RecvReleasePointerLock();
 
-#if defined(ACCESSIBILITY) && defined(MOZ_ENABLE_SKIA_PDF)
+#ifdef ACCESSIBILITY
   mozilla::ipc::IPCResult RecvRequestDocAccessibleForPrint();
 #endif
 
@@ -795,16 +820,20 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
 
   void UpdateRepeatedKeyEventEndTime(const WidgetKeyboardEvent& aEvent);
 
-  void DispatchCoalescedWheelEvent();
+  MOZ_CAN_RUN_SCRIPT void DispatchCoalescedWheelEvent();
 
   /**
    * Dispatch aEvent on aEvent.mWidget.
+   *
+   * Can run script because it ultimately gets to
+   * PresShellWidgetListener::HandleEvent which is annotated as boundary.
    */
-  nsEventStatus DispatchWidgetEventViaAPZ(WidgetGUIEvent& aEvent);
+  MOZ_CAN_RUN_SCRIPT nsEventStatus
+  DispatchWidgetEventViaAPZ(WidgetGUIEvent& aEvent);
 
-  void DispatchWheelEvent(const WidgetWheelEvent& aEvent,
-                          const ScrollableLayerGuid& aGuid,
-                          const uint64_t& aInputBlockId);
+  MOZ_CAN_RUN_SCRIPT void DispatchWheelEvent(const WidgetWheelEvent& aEvent,
+                                             const ScrollableLayerGuid& aGuid,
+                                             const uint64_t& aInputBlockId);
 
   void InternalSetDocShellIsActive(bool aIsActive);
 
@@ -942,6 +971,10 @@ class BrowserChild final : public nsMessageManagerScriptExecutor,
   RefPtr<SessionStoreChild> mSessionStoreChild;
 
   int32_t mCancelContentJSEpoch;
+
+  // The epoch of the last RenderLayers request we applied, whether it came
+  // through PBrowser or through the hang monitor.
+  uint64_t mRenderLayersEpoch = 0;
 
   Maybe<LayoutDeviceToLayoutDeviceMatrix4x4> mChildToParentConversionMatrix;
   // When mChildToParentConversionMatrix is Nothing() this value is invalid.

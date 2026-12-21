@@ -51,6 +51,9 @@
   align-items: inherit;
   justify-content: inherit;
   justify-items: inherit;
+  /* Text box */
+  text-box-trim: inherit;
+  text-box-edge: inherit;
 }
 
 /* Miscellaneous form elements */
@@ -160,13 +163,11 @@ button,
   margin-inline-start: -100%;
 }
 
-input::placeholder,
-input::-moz-text-control-preview {
-  overflow-inline: clip;
-}
-
 ::-moz-text-control-preview {
   font-family: system-ui;
+  /* Prevent the preview from causing overflow in either axis */
+  white-space: nowrap;
+  overflow-inline: clip;
 }
 
 ::placeholder {
@@ -177,6 +178,11 @@ input::-moz-text-control-preview {
 :placeholder-shown:not(:-moz-autofill-preview)::placeholder,
 :-moz-autofill-preview::-moz-text-control-preview {
   display: inline-block;
+}
+
+input::placeholder {
+  /* Prevent the placeholder from being scrollable on text inputs */
+  overflow-inline: clip;
 }
 
 input::placeholder,
@@ -200,15 +206,6 @@ input[type="password"]::-moz-text-control-preview {
    * text is unmasked.
    */
   unicode-bidi: bidi-override;
-}
-
-@media -moz-pref("layout.forms.button-input-align-content-block.enabled") {
-  /* https://github.com/w3c/csswg-drafts/issues/14190
-   * We use :where() because otherwise the button rules would need more
-   * specificity, or be in a separate rule.  */
-  input:where(:not([type="file" i], [type="range" i], [type="checkbox" i], [type="radio" i])) {
-    align-content: unsafe center;
-  }
 }
 
 select {
@@ -236,9 +233,6 @@ select {
   vertical-align: baseline;
   appearance: auto;
   -moz-default-appearance: menulist;
-  @media -moz-pref("layout.forms.button-input-align-content-block.enabled") {
-    align-content: center;
-  }
 }
 
 select::-moz-select-content {
@@ -526,9 +520,6 @@ input:where([type="color"], [type="reset"], [type="button"], [type="submit"]) {
   cursor: default;
   box-sizing: border-box;
   break-inside: avoid;
-  @media -moz-pref("layout.forms.button-input-align-content-block.enabled") {
-    align-content: center;
-  }
 }
 
 /* Disable text-selection by default, for button-flavored input elements
@@ -933,6 +924,8 @@ textarea:autofill {
   background-color: -moz-autofill-background !important;
   background-image: none !important;
   color: FieldText !important;
+  /* TODO(bug 2081328): Probably need appearance: auto as well or so? */
+  field-sizing: fixed !important;
 }
 
 @media -moz-pref("layout.css.appearance-base.enabled") {

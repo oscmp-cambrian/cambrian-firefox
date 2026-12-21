@@ -4,8 +4,14 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "HWInferenceChild.h"
+#include "mozilla/hwinference/TextGenerationChild.h"
 #include "mozilla/Logging.h"
-#include "mozilla/hwinference/SpeechRecognitionParent.h"
+#ifdef MOZ_WEBSPEECH
+#  include "mozilla/hwinference/SpeechRecognitionParent.h"
+#endif
+#include "mozilla/llama/LlamaBackend.h"
+#include "mozilla/llama/LlamaRuntimeLinker.h"
+#include "nsThreadUtils.h"
 
 namespace mozilla::hwinference {
 
@@ -15,8 +21,7 @@ LazyLogModule gHWInferenceLog("HWInference");
 #define LOGE(fmt, ...) \
   MOZ_LOG_FMT(gHWInferenceLog, LogLevel::Error, fmt, ##__VA_ARGS__)
 
-void HWInferenceChild::Shutdown() { PHWInferenceChild::Close(); }
-
+#ifdef MOZ_WEBSPEECH
 ipc::IPCResult HWInferenceChild::RecvNewContentSpeechRecognition(
     Endpoint<hwinference::PSpeechRecognitionParent>&& aEndpoint,
     const dom::ContentParentId& aContentId) {
@@ -33,6 +38,57 @@ ipc::IPCResult HWInferenceChild::RecvNewContentSpeechRecognition(
 
   LOGD("[{} - {}] Created SpeechRecognitionParent for content {}",
        fmt::ptr(this), __func__, static_cast<uint64_t>(aContentId));
+  return IPC_OK();
+}
+#endif  // MOZ_WEBSPEECH
+
+ipc::IPCResult HWInferenceChild::RecvNewTextGeneration(
+    Endpoint<hwinference::PTextGenerationChild>&& aEndpoint,
+    const ipc::FileDescriptor& aModel, const TextGenerationOptions& aOptions) {
+  LOGD("[{} - {}]", fmt::ptr(this), __func__);
+
+  RefPtr<TextGenerationChild> actor = new TextGenerationChild(aModel, aOptions);
+  if (!aEndpoint.Bind(actor)) {
+    LOGE("[{} - {}] Failed to bind TextGenerationChild", fmt::ptr(this),
+         __func__);
+    return IPC_FAIL(this, "Failed to bind TextGenerationChild");
+  }
+  actor->Initialize();
+  return IPC_OK();
+}
+
+static nsTArray<DeviceDescriptor> ListDevices() {
+  nsTArray<DeviceDescriptor> devices;
+  llama::LlamaLibWrapper* lib = llama::LlamaRuntimeLinker::Get();
+  if (!lib) {
+    LOGE("ListDevices - llama.cpp is not available");
+    return devices;
+  }
+  for (const llama::Device& device : llama::Devices(lib)) {
+    DeviceDescriptor* descriptor = devices.AppendElement();
+    descriptor->id() = device.mId;
+    descriptor->description() = device.mDescription;
+    descriptor->kind() = device.mKind;
+    descriptor->backends().AppendElement(dom::HWInferenceBackend::Llama_cpp);
+  }
+  return devices;
+}
+
+ipc::IPCResult HWInferenceChild::RecvListDevices(
+    ListDevicesResolver&& aResolver) {
+  LOGD("[{} - {}]", fmt::ptr(this), __func__);
+  // The first call enumerates, which initialises every backend: keep that
+  // off the thread the actors live on.
+  nsCOMPtr<nsISerialEventTarget> actorThread = GetCurrentSerialEventTarget();
+  MOZ_ALWAYS_SUCCEEDS(NS_DispatchBackgroundTask(NS_NewRunnableFunction(
+      "HWInferenceChild::ListDevices",
+      [actorThread, resolve = std::move(aResolver)]() mutable {
+        nsTArray<DeviceDescriptor> devices = ListDevices();
+        MOZ_ALWAYS_SUCCEEDS(actorThread->Dispatch(NS_NewRunnableFunction(
+            "HWInferenceChild::ListDevicesReply",
+            [resolve = std::move(resolve),
+             devices = std::move(devices)]() mutable { resolve(devices); })));
+      })));
   return IPC_OK();
 }
 

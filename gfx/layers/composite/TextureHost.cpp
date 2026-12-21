@@ -10,7 +10,6 @@
 #include "CompositableHost.h"  // for CompositableHost
 #include "gfxUtils.h"
 #include "mozilla/RefPtr.h"  // for nsRefPtr
-#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/StaticPrefs_layers.h"
 #include "mozilla/gfx/2D.h"  // for DataSourceSurface, Factory
 #include "mozilla/gfx/CanvasManagerParent.h"
@@ -33,7 +32,6 @@
 #include "mozilla/layers/VideoBridgeParent.h"
 #include "mozilla/layers/WebRenderTextureHost.h"
 #include "mozilla/webrender/RenderBufferTextureHost.h"
-#include "mozilla/webrender/RenderExternalTextureHost.h"
 #include "mozilla/webrender/RenderThread.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "nsAString.h"
@@ -49,6 +47,12 @@
 #  ifdef MOZ_WMF_MEDIA_ENGINE
 #    include "mozilla/layers/DcompSurfaceImage.h"
 #  endif
+#endif
+
+#ifdef MOZ_WAYLAND
+#  include "mozilla/WidgetUtilsGtk.h"
+#  include "mozilla/webrender/RenderLinuxTextureHost.h"
+#  include "mozilla/widget/SHMBufSurface.h"
 #endif
 
 #if 0
@@ -496,16 +500,12 @@ BufferTextureHost::BufferTextureHost(const BufferDescriptor& aDesc,
       MOZ_CRASH("GFX: Bad descriptor");
   }
 
-#ifdef XP_MACOSX
-  const int kMinSize = 1024;
-  const int kMaxSize = 4096;
-  mUseExternalTextures =
-      kMaxSize >= mSize.width && mSize.width >= kMinSize &&
-      kMaxSize >= mSize.height && mSize.height >= kMinSize &&
-      StaticPrefs::gfx_webrender_enable_client_storage_AtStartup() &&
-      !gfx::gfxVars::UseWebRenderANGLE();
-#else
   mUseExternalTextures = false;
+#ifdef MOZ_WAYLAND
+  if (widget::GdkIsWaylandDisplay() && gfx::gfxVars::UseWebRenderCompositor()) {
+    RefPtr<SHMBufSurface> surface = SHMBufSurface::Create(nullptr, aDesc);
+    mUseExternalTextures = surface->SupportsDirectComposition();
+  }
 #endif
 }
 
@@ -522,11 +522,13 @@ void BufferTextureHost::CreateRenderTexture(
   MOZ_ASSERT(mExternalImageId.isSome());
 
   RefPtr<wr::RenderTextureHost> texture;
-
+#ifdef MOZ_WAYLAND
   if (UseExternalTextures()) {
-    texture = MakeRefPtr<wr::RenderExternalTextureHost>(GetBuffer(),
-                                                        GetBufferDescriptor());
-  } else {
+    texture = MakeRefPtr<wr::RenderLinuxTextureHost>(GetBuffer(),
+                                                     GetBufferDescriptor());
+  } else
+#endif
+  {
     texture = MakeRefPtr<wr::RenderBufferTextureHost>(GetBuffer(),
                                                       GetBufferDescriptor());
   }
@@ -560,10 +562,12 @@ void BufferTextureHost::PushResourceUpdates(
       aResources.GetCapabilities().mBackendType, GetSize());
   bool useNativeTexture =
       (policy == REQUIRE) || (policy != FORBID && UseExternalTextures());
-  auto imageType = useNativeTexture ? wr::ExternalImageType::TextureHandle(
-                                          wr::ImageBufferKind::TextureRect)
-                                    : wr::ExternalImageType::Buffer();
-
+  // External textures are used on Wayland where texture 2D is used.
+  auto textureType = UseExternalTextures() ? wr::ImageBufferKind::Texture2D
+                                           : wr::ImageBufferKind::TextureRect;
+  auto imageType = useNativeTexture
+                       ? wr::ExternalImageType::TextureHandle(textureType)
+                       : wr::ExternalImageType::Buffer();
   if (!IsYCbCr()) {
     if (aImageKeys.length() != 1) {
       MOZ_ASSERT_UNREACHABLE("unexpected keys lenght");
@@ -850,7 +854,7 @@ ShmemTextureHost::ShmemTextureHost(const ipc::Shmem& aShmem,
   MOZ_ASSERT(!(mFlags & TextureFlags::DEALLOCATE_CLIENT));
 
   if (aShmem.IsReadable()) {
-    UniquePtr<mozilla::ipc::Shmem> shmem = MakeUnique<ipc::Shmem>(aShmem);
+    auto shmem = std::make_unique<ipc::Shmem>(aShmem);
     mShmemDeallocRunnable =
         MakeRefPtr<ShmemDeallocRunnable>(mDeallocator, std::move(shmem));
   } else {

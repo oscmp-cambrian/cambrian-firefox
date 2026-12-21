@@ -506,9 +506,9 @@ interface nsIAccessibleRole : nsISupports
   const unsigned long ROLE_MATHML_TEXT = 83;
 
   /**
-   * A MathML string literal (ms in MathML).
+   * An empty container group in MathML (mprescripts, mspace, none).
    */
-  const unsigned long ROLE_MATHML_STRING_LITERAL = 84;
+  const unsigned long ROLE_MATHML_EMPTY_GROUP = 84;
 
   /**
    * A MathML glyph (mglyph in MathML).
@@ -602,9 +602,9 @@ interface nsIAccessibleRole : nsISupports
   const unsigned long ROLE_MATHML_CELL = 102;
 
   /**
-   * A MathML interactive element (maction in MathML).
-   */
-  const unsigned long ROLE_MATHML_ACTION = 103;
+  * A MathML link (a in MathML).
+  */
+  const unsigned long ROLE_MATHML_LINK = 103;
 
   /**
    * A MathML error message (merror in MathML).
@@ -817,4 +817,14 @@ interface nsIAccessibleRole : nsISupports
    * A type of textbox intended for specifying search criteria.
    */
   const unsigned long ROLE_SEARCHBOX = 140;
+
+  /**
+   * Represents the footer of a section, like an article.
+   */
+  const unsigned long ROLE_SECTION_FOOTER = 141;
+
+  /**
+   * Represents the header of a section, like an article.
+   */
+  const unsigned long ROLE_SECTION_HEADER = 142;
 };

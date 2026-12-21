@@ -44,6 +44,9 @@ class OffTheBooksCondVar : BlockingResourceBase {
    **/
   ~OffTheBooksCondVar() = default;
 
+  OffTheBooksCondVar(const OffTheBooksCondVar&) = delete;
+  OffTheBooksCondVar& operator=(const OffTheBooksCondVar&) = delete;
+
   /**
    * Wait
    * @see prcvar.h
@@ -103,11 +106,9 @@ class OffTheBooksCondVar : BlockingResourceBase {
 
 #endif  // ifdef DEBUG
 
- private:
-  OffTheBooksCondVar();
-  OffTheBooksCondVar(const OffTheBooksCondVar&) = delete;
-  OffTheBooksCondVar& operator=(const OffTheBooksCondVar&) = delete;
+  OffTheBooksCondVar() = delete;
 
+ private:
   OffTheBooksMutex* mLock;
   detail::ConditionVariableImpl mImpl;
 };
@@ -124,12 +125,11 @@ class CondVar : public OffTheBooksCondVar {
     MOZ_COUNT_CTOR(CondVar);
   }
 
-  MOZ_COUNTED_DTOR(CondVar)
+  CondVar() = delete;
+  CondVar(const CondVar&) = delete;
+  CondVar& operator=(const CondVar&) = delete;
 
- private:
-  CondVar();
-  CondVar(const CondVar&);
-  CondVar& operator=(const CondVar&);
+  MOZ_COUNTED_DTOR(CondVar)
 };
 
 }  // namespace mozilla

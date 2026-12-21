@@ -821,6 +821,8 @@ nsresult Database::EnsureFaviconsDatabaseAttached(
     NS_ENSURE_SUCCESS(rv, rv);
     rv = conn->ExecuteSimpleSQL(CREATE_MOZ_ICONS_TO_PAGES);
     NS_ENSURE_SUCCESS(rv, rv);
+    rv = conn->ExecuteSimpleSQL(CREATE_IDX_MOZ_ICONS_TO_PAGES_ICON(""));
+    NS_ENSURE_SUCCESS(rv, rv);
     rv = transaction.Commit();
     NS_ENSURE_SUCCESS(rv, rv);
 
@@ -1426,6 +1428,20 @@ nsresult Database::InitSchema(bool* aDatabaseMigrated) {
 
       // Firefox 155 uses schema version 87
 
+      if (currentSchemaVersion < 88) {
+        rv = MigrateV88Up();
+        NS_ENSURE_SUCCESS(rv, rv);
+      }
+
+      // Firefox 160 uses schema version 88
+
+      if (currentSchemaVersion < 89) {
+        rv = MigrateV89Up();
+        NS_ENSURE_SUCCESS(rv, rv);
+      }
+
+      // Firefox 162 uses schema version 89
+
       // Schema Upgrades must add migration code here.
       // >>> IMPORTANT! <<<
       // NEVER MIX UP SYNC AND ASYNC EXECUTION IN MIGRATORS, YOU MAY LOCK THE
@@ -1559,6 +1575,11 @@ nsresult Database::InitSchema(bool* aDatabaseMigrated) {
     NS_ENSURE_SUCCESS(rv, rv);
     // Add moz_newtab_shortcuts_interaction place_id index
     rv = mMainConn->ExecuteSimpleSQL(CREATE_IDX_MOZ_NEWTAB_SHORTCUTS_PLACEID);
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    // The favicons database may predate this one.
+    rv = mMainConn->ExecuteSimpleSQL(
+        CREATE_IDX_MOZ_ICONS_TO_PAGES_ICON("favicons."));
     NS_ENSURE_SUCCESS(rv, rv);
 
     // The bookmarks roots get initialized in CheckRoots().
@@ -1830,6 +1851,8 @@ nsresult Database::InitTempEntities() {
   rv = mMainConn->ExecuteSimpleSQL(CREATE_PLACES_AFTERINSERT_TRIGGER);
   NS_ENSURE_SUCCESS(rv, rv);
   rv = mMainConn->ExecuteSimpleSQL(CREATE_UPDATEORIGINSDELETE_TEMP);
+  NS_ENSURE_SUCCESS(rv, rv);
+  rv = mMainConn->ExecuteSimpleSQL(CREATE_MOZ_ORPHAN_ICONS_VIEW);
   NS_ENSURE_SUCCESS(rv, rv);
   rv = mMainConn->ExecuteSimpleSQL(
       CREATE_UPDATEORIGINSDELETE_AFTERDELETE_TRIGGER);
@@ -2454,6 +2477,24 @@ nsresult Database::MigrateV87Up() {
   NS_ENSURE_SUCCESS(rv, rv);
 
   return NS_OK;
+}
+
+nsresult Database::MigrateV88Up() {
+  nsCOMPtr<mozIStorageStatement> stmt;
+  nsresult rv = mMainConn->CreateStatement(
+      "SELECT userContextId FROM moz_historyvisits"_ns, getter_AddRefs(stmt));
+  if (NS_FAILED(rv)) {
+    rv = mMainConn->ExecuteSimpleSQL(
+        "ALTER TABLE moz_historyvisits "
+        "ADD COLUMN userContextId INTEGER NOT NULL DEFAULT 0"_ns);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+  return NS_OK;
+}
+
+nsresult Database::MigrateV89Up() {
+  return mMainConn->ExecuteSimpleSQL(
+      CREATE_IDX_MOZ_ICONS_TO_PAGES_ICON("favicons."));
 }
 
 int64_t Database::CreateMobileRoot() {

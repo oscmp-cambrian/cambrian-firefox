@@ -4,7 +4,7 @@
 
 import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs";
 import UrlbarPrefs from "chrome://browser/content/urlbar/UrlbarContentPrefs.mjs";
-import * as UrlbarContentUtils from "chrome://browser/content/urlbar/UrlbarContentUtils.mjs";
+import { UrlbarContentUtils } from "chrome://browser/content/urlbar/UrlbarContentUtils.mjs";
 
 /**
  * Array of keyCodes to defer.
@@ -259,6 +259,14 @@ export class UrlbarEventBufferer {
       this.input.view.isOpen &&
       (event.key === "n" || event.key === "p");
     if (!DEFERRED_KEY_CODES.has(event.keyCode) && !isMacNavigation) {
+      return false;
+    }
+
+    // Switching search engines which will start a new query.
+    if (
+      event.keyCode == KeyEvent.DOM_VK_DOWN &&
+      event.getModifierState("Accel")
+    ) {
       return false;
     }
 

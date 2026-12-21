@@ -6,13 +6,6 @@
 const HOMEPAGE_PREF = "browser.startup.homepage";
 const NEWTAB_ENABLED_PREF = "browser.newtabpage.enabled";
 const BLANK_HOMEPAGE_URL = "chrome://browser/content/blanktab.html";
-// @nova-cleanup(remove-conditional): Delete this constant; the firefoxLogo gate in assertSectionDisabled below and the _classic task become unconditional after cleanup.
-const NOVA_ENABLED_PREF = "browser.newtabpage.activity-stream.nova.enabled";
-const WEATHER_SYSTEM_PREF =
-  "browser.newtabpage.activity-stream.widgets.system.weather.enabled";
-// @nova-cleanup(remove-conditional): Delete this constant; only used by the test_firefox_home_disabled_when_both_off_classic task below.
-const CLASSIC_WEATHER_SYSTEM_PREF =
-  "browser.newtabpage.activity-stream.system.showWeather";
 
 add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
@@ -22,7 +15,6 @@ add_setup(async function () {
       [HOMEPAGE_PREF, BLANK_HOMEPAGE_URL],
       [NEWTAB_ENABLED_PREF, false],
       // Enable conditionally-visible settings so we can test they get disabled
-      [WEATHER_SYSTEM_PREF, true],
       ["browser.newtabpage.activity-stream.widgets.system.enabled", true],
       ["browser.newtabpage.activity-stream.feeds.system.topstories", true],
       // manageTopics needs this pref to be on, and the default varies
@@ -49,17 +41,15 @@ async function assertSectionDisabled(win) {
     "Disabled notice is visible when both settings are not Firefox Home"
   );
 
-  // firefoxLogo is only registered when Nova is enabled.
-  const novaEnabled = Services.prefs.getBoolPref(NOVA_ENABLED_PREF, false);
+  // With the widgets container on, Weather is managed with the other widgets.
   for (let settingId of [
     "webSearch",
-    "weather",
     "widgets",
     "shortcuts",
     "stories",
     "supportFirefox",
     "recentActivity",
-    ...(novaEnabled ? ["firefoxLogo"] : []),
+    "firefoxLogo",
   ]) {
     let control = await settingControlRenders(settingId, win);
     ok(
@@ -84,20 +74,34 @@ add_task(async function test_firefox_home_disabled_when_both_off() {
       BrowserTestUtils.isHidden(chooseWallpaperControl),
     "chooseWallpaper box link is hidden when Firefox Home is not active"
   );
+  let manageWidgetsControl = getSettingControl("manageWidgets", win);
+  ok(
+    !manageWidgetsControl || BrowserTestUtils.isHidden(manageWidgetsControl),
+    "manageWidgets box link is hidden when Firefox Home is not active"
+  );
 
   BrowserTestUtils.removeTab(tab);
 });
 
-// @nova-cleanup(remove-conditional): Delete this entire add_task; covers the Classic newtab UI which is being removed.
-add_task(async function test_firefox_home_disabled_when_both_off_classic() {
+add_task(async function test_weather_standalone_disabled_when_both_off() {
+  // Weather only gets its own row when the Widgets group is hidden.
   await SpecialPowers.pushPrefEnv({
     set: [
-      [NOVA_ENABLED_PREF, false],
-      [CLASSIC_WEATHER_SYSTEM_PREF, true],
+      ["browser.newtabpage.activity-stream.widgets.system.enabled", false],
+      [
+        "browser.newtabpage.activity-stream.widgets.system.weather.enabled",
+        true,
+      ],
     ],
   });
 
   let { win, tab } = await openHomePreferences();
-  await assertSectionDisabled(win);
+  let control = await settingControlRenders("weatherStandalone", win);
+  ok(
+    control.controlEl.disabled,
+    "weatherStandalone is disabled when Firefox Home is not active"
+  );
+
   BrowserTestUtils.removeTab(tab);
+  await SpecialPowers.popPrefEnv();
 });

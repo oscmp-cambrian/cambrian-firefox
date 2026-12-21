@@ -32,6 +32,7 @@ use directory::{PingDirectoryManager, PingPayloadsByDirectory};
 use policy::Policy;
 use request::create_date_header_value;
 
+use crate::database::StoredSubmittedPingHandler;
 pub use directory::{PingMetadata, PingPayload};
 pub use request::{HeaderMap, PingRequest};
 pub use result::{UploadResult, UploadTaskAction};
@@ -739,8 +740,13 @@ impl PingUploadManager {
     ///   _Known 2XX status:_
     ///   * 200 - OK. Request accepted into the pipeline.
     ///
+    /// * **408 Request timeout - Recoverable error**
+    ///   The endpoint might be currently timing out. A later request might succeed again.
+    /// * **429 Too Many Requests - Recoverable error**
+    ///   A client might have sent too many requests and the endpoint is rejecting requests
+    ///   for the moment.
     /// * **400 - 499 Unrecoverable error**
-    ///   Any status on the 4XX range means something our client did is not correct.
+    ///   Any other status on the 4XX range means something our client did is not correct.
     ///   It is unlikely that the client is going to recover from this by retrying,
     ///   so in this case the corresponding ping file can also be deleted.
     ///   _Known 4XX status:_
@@ -790,6 +796,23 @@ impl PingUploadManager {
             self.upload_metrics.missing_send_ids.add_sync(glean, 1);
         }
 
+        let recoverable = || {
+            log::warn!(
+                    "Recoverable upload failure while attempting to send ping {}, will retry. Error was {:?}",
+                    document_id,
+                    status
+                );
+            if let Some((success_id, failure_id)) = send_ids {
+                self.upload_metrics.send_success.cancel_sync(success_id);
+                self.upload_metrics
+                    .send_failure
+                    .set_stop_and_accumulate(glean, failure_id, stop_time);
+            }
+            self.enqueue_ping_from_file(glean, document_id);
+            self.recoverable_failure_count
+                .fetch_add(1, Ordering::SeqCst);
+        };
+
         match status {
             HttpStatus { code } if (200..=299).contains(&code) => {
                 log::info!("Ping {} successfully sent {}.", document_id, code);
@@ -799,7 +822,21 @@ impl PingUploadManager {
                         .set_stop_and_accumulate(glean, success_id, stop_time);
                     self.upload_metrics.send_failure.cancel_sync(failure_id);
                 }
+                if glean.store_submitted_pings_enabled {
+                    glean
+                        .storage()
+                        .mark_ping_as_uploaded(document_id, Utc::now());
+                }
                 self.directory_manager.delete_file(document_id);
+            }
+
+            RecoverableFailure { .. } => {
+                recoverable();
+            }
+
+            // Special-casing 408 - Request timeout, and 429 - Too Many Requests
+            HttpStatus { code: 408 } | HttpStatus { code: 429 } => {
+                recoverable();
             }
 
             UnrecoverableFailure { .. } | HttpStatus { code: 400..=499 } | Incapable { .. } => {
@@ -814,24 +851,15 @@ impl PingUploadManager {
                         .send_failure
                         .set_stop_and_accumulate(glean, failure_id, stop_time);
                 }
+                if glean.store_submitted_pings_enabled {
+                    glean.storage().mark_ping_as_upload_failed(document_id);
+                }
                 self.directory_manager.delete_file(document_id);
             }
 
-            RecoverableFailure { .. } | HttpStatus { .. } => {
-                log::warn!(
-                    "Recoverable upload failure while attempting to send ping {}, will retry. Error was {:?}",
-                    document_id,
-                    status
-                );
-                if let Some((success_id, failure_id)) = send_ids {
-                    self.upload_metrics.send_success.cancel_sync(success_id);
-                    self.upload_metrics
-                        .send_failure
-                        .set_stop_and_accumulate(glean, failure_id, stop_time);
-                }
-                self.enqueue_ping_from_file(glean, document_id);
-                self.recoverable_failure_count
-                    .fetch_add(1, Ordering::SeqCst);
+            // All other HTTP status codes are treated recoverable.
+            HttpStatus { .. } => {
+                recoverable();
             }
 
             Done { .. } => {
@@ -2127,5 +2155,104 @@ mod test {
             &identifier.to_string(),
             UploadResult::http_status(200),
         );
+    }
+
+    #[test]
+    fn stores_pings_during_submission_and_upload_if_enabled() {
+        let (mut glean, _t) = new_glean(None);
+        glean.set_store_submitted_pings_enabled(true);
+
+        // Register a ping for testing
+        let ping_type = PingType::new(
+            "test",
+            true,
+            /* send_if_empty */ true,
+            true,
+            true,
+            true,
+            vec![],
+            vec![],
+            true,
+            vec![],
+        );
+        glean.register_ping_type(&ping_type);
+
+        // Submit a ping
+        ping_type.submit_sync(&glean, None);
+
+        let pings = glean.storage().get_all_submitted_pings();
+        assert_eq!(pings.len(), 1);
+        let ping = pings.first().unwrap();
+        assert!(ping.submitted_date() <= Utc::now());
+        assert!(ping.uploaded_date.is_none());
+
+        // Get the submitted PingRequest
+        match glean.get_upload_task() {
+            PingUploadTask::Upload { request } => {
+                // Simulate the processing of a sucessful request
+                let document_id = request.document_id;
+                glean.process_ping_upload_response(&document_id, UploadResult::http_status(200));
+            }
+            _ => panic!("Expected upload manager to return the next request!"),
+        }
+
+        let pings = glean.storage().get_all_submitted_pings();
+        assert_eq!(pings.len(), 1);
+        let ping = pings.first().unwrap();
+        assert!(ping.submitted_date() <= Utc::now());
+        assert!(ping.uploaded_date.is_some());
+
+        // Verify that after request is returned, none are left
+        assert_eq!(glean.get_upload_task(), PingUploadTask::done());
+    }
+
+    #[test]
+    fn stores_pings_during_submission_and_marks_as_upload_failed_when_appropriate() {
+        let (mut glean, _t) = new_glean(None);
+        glean.set_store_submitted_pings_enabled(true);
+
+        // Register a ping for testing
+        let ping_type = PingType::new(
+            "test",
+            true,
+            /* send_if_empty */ true,
+            true,
+            true,
+            true,
+            vec![],
+            vec![],
+            true,
+            vec![],
+        );
+        glean.register_ping_type(&ping_type);
+
+        // Submit a ping
+        ping_type.submit_sync(&glean, None);
+
+        let pings = glean.storage().get_all_submitted_pings();
+        assert_eq!(pings.len(), 1);
+        let ping = pings.first().unwrap();
+        assert!(ping.submitted_date() <= Utc::now());
+        assert!(ping.uploaded_date.is_none());
+
+        // Get the submitted PingRequest
+        match glean.get_upload_task() {
+            PingUploadTask::Upload { request } => {
+                // Simulate the processing of a sucessful request
+                let document_id = request.document_id;
+                glean.process_ping_upload_response(&document_id, UploadResult::http_status(400));
+            }
+            _ => panic!("Expected upload manager to return the next request!"),
+        }
+
+        let pings = glean.storage().get_all_submitted_pings();
+        assert_eq!(pings.len(), 1);
+        let ping = pings.first().unwrap();
+        assert!(ping.submitted_date() <= Utc::now());
+        assert!(ping.upload_failed.is_some());
+        assert!(ping.uploaded_date.is_none());
+
+        // Verify that after request is returned, none are left
+        assert_eq!(glean.get_upload_task(), PingUploadTask::done());
     }
 }

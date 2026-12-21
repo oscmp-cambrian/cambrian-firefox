@@ -56,24 +56,6 @@ set_define(
 )
 
 option(
-    "--enable-isolated-process",
-    env="MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS",
-    help="Enable generating content process services with isolatedProcess=true",
-)
-
-isIsolatedProcessEnabled = depends_if("MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS")(
-    lambda _: True
-)
-set_config(
-    "MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS",
-    isIsolatedProcessEnabled,
-)
-set_define(
-    "MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS",
-    isIsolatedProcessEnabled,
-)
-
-option(
     "--enable-geckoview-lite",
     help="Build GeckoView in Lite mode. Lite mode removes all unnecessary dependencies like Glean",
 )
@@ -230,6 +212,13 @@ def check_host_bin_prog(var, prog, toolchain=None):
 
 check_host_bin_prog("EMBEDDED_UNIFFI_BINDGEN", "embedded-uniffi-bindgen")
 check_host_bin_prog("NIMBUS_FML", "nimbus-fml")
+
+option(
+    env="NIMBUS_FML_REPOSITORY",
+    nargs=1,
+    help="Directory holding <version>/nimbus-fml.zip, checked before downloading the archive",
+)
+set_config("NIMBUS_FML_REPOSITORY", depends_if("NIMBUS_FML_REPOSITORY")(lambda v: v[0]))
 
 
 @depends(

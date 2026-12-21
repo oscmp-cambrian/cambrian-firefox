@@ -435,7 +435,8 @@ void DcSctpSocket::RestoreFromState(const DcSctpSocketHandoverState& state) {
       capabilities.negotiated_maximum_outgoing_streams =
           state.capabilities.negotiated_maximum_outgoing_streams;
 
-      send_queue_.RestoreFromState(callbacks_.Now(), state);
+      webrtc::Timestamp now = callbacks_.Now();
+      send_queue_.RestoreFromState(now, state);
 
       CreateTransmissionControlBlock(
           capabilities, my_verification_tag, TSN(state.my_initial_tsn),
@@ -443,9 +444,12 @@ void DcSctpSocket::RestoreFromState(const DcSctpSocketHandoverState& state) {
           TSN(state.peer_initial_tsn), static_cast<size_t>(0),
           TieTag(state.tie_tag));
 
-      tcb_->RestoreFromState(state);
+      tcb_->RestoreFromState(now, state);
 
       SetState(State::kEstablished, "restored from handover state");
+      // Outstanding data was restored and marked for retransmission. Send it
+      // right away instead of waiting for the T3-RTX timer to expire.
+      tcb_->SendBufferedPackets(now);
       callbacks_.OnConnected();
     }
   }
@@ -1603,7 +1607,7 @@ void DcSctpSocket::HandleSack(const CommonHeader& /* header */,
       // DATA chunks in a single packet.  When a Fast Retransmit is being
       // performed, the sender SHOULD ignore the value of cwnd and SHOULD NOT
       // delay retransmission for this single packet."
-      tcb_->MaybeSendFastRetransmit();
+      tcb_->MaybeSendFastRetransmit(now);
 
       // Receiving an ACK will decrease outstanding bytes (maybe now below
       // cwnd?) or indicate packet loss that may result in sending FORWARD-TSN.
@@ -1717,9 +1721,13 @@ void DcSctpSocket::HandleShutdown(
     // with a SHUTDOWN ACK to its peer, and move into the SHUTDOWN-ACK-SENT
     // state restarting its T2-shutdown timer."
     SendShutdownAck();
+    t2_shutdown_->set_duration(tcb_->current_rto());
+    t2_shutdown_->Start();
     SetState(State::kShutdownAckSent, "SHUTDOWN received");
   } else if (state_ == State::kShutdownAckSent) {
     SendShutdownAck();
+    t2_shutdown_->set_duration(tcb_->current_rto());
+    t2_shutdown_->Start();
     return;
   } else if (state_ != State::kShutdownReceived) {
     RTC_DLOG(LS_VERBOSE) << log_prefix()
@@ -1865,6 +1873,8 @@ void DcSctpSocket::MaybeSendShutdownOrAck() {
     // the timer expires, the endpoint must resend the SHUTDOWN ACK."
 
     SendShutdownAck();
+    t2_shutdown_->set_duration(tcb_->current_rto());
+    t2_shutdown_->Start();
     SetState(State::kShutdownAckSent, "No more outstanding data");
   }
 }
@@ -1877,8 +1887,6 @@ void DcSctpSocket::SendShutdown() {
 
 void DcSctpSocket::SendShutdownAck() {
   packet_sender_.Send(tcb_->PacketBuilder().Add(ShutdownAckChunk()));
-  t2_shutdown_->set_duration(tcb_->current_rto());
-  t2_shutdown_->Start();
 }
 
 HandoverReadinessStatus DcSctpSocket::GetHandoverReadiness() const {
@@ -1907,8 +1915,9 @@ DcSctpSocket::GetHandoverStateAndClose() {
     state.socket_state = DcSctpSocketHandoverState::SocketState::kClosed;
   } else if (state_ == State::kEstablished) {
     state.socket_state = DcSctpSocketHandoverState::SocketState::kConnected;
-    tcb_->AddHandoverState(state);
-    send_queue_.AddHandoverState(callbacks_.Now(), state);
+    webrtc::Timestamp now = callbacks_.Now();
+    tcb_->AddHandoverState(now, state);
+    send_queue_.AddHandoverState(now, state);
     InternalClose(ErrorKind::kNoError, "handover");
   }
 

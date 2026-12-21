@@ -18,10 +18,10 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use neqo_common::{Buffer, Encoder, Role, expect_usize, qdebug, qerror, qtrace, to_u64};
+use neqo_common::{Buffer, Encoder, Role, expect_usize, to_u64};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
-use static_assertions::const_assert;
+use tracing::{debug, error, trace};
 
 use crate::{
     AppError, Error, MAX_LOCAL_MAX_STREAM_DATA, Res,
@@ -32,7 +32,7 @@ use crate::{
     recovery::{self, StreamRecoveryToken},
     stats::FrameStats,
     stream_id::StreamId,
-    streams::{SendGroupId, SendOrder},
+    streams::{NULL_GROUP_ID, SendGroupId, SendOrder},
     tparams::{
         TransportParameterId::{InitialMaxStreamDataBidiRemote, InitialMaxStreamDataUni},
         TransportParameters,
@@ -385,10 +385,11 @@ impl RangeTracker {
         self.used.insert(new_off, (new_len, RangeState::Sent));
     }
 
-    fn unmark_range(&mut self, off: u64, len: usize) {
+    /// Returns whether any range was actually unmarked.
+    fn unmark_range(&mut self, off: u64, len: usize) -> bool {
         if len == 0 {
-            qdebug!("unmark 0-length range at {off}");
-            return;
+            debug!("unmark 0-length range at {off}");
+            return false;
         }
 
         self.first_unmarked = None;
@@ -397,46 +398,41 @@ impl RangeTracker {
 
         let mut to_remove = SmallVec::<[_; 8]>::new();
         let mut to_add = None;
+        let mut unmarked = false;
 
         // Walk backwards through possibly affected existing ranges
-        for (cur_off, (cur_len, cur_state)) in self.used.range_mut(..off + len).rev() {
-            // Maybe fixup range preceding the removed range
-            if *cur_off < off {
-                // Check for overlap
-                if *cur_off + *cur_len > off {
-                    if *cur_state == RangeState::Acked {
-                        qdebug!(
-                            "Attempted to unmark Acked range {cur_off}-{cur_len} with unmark_range {off}-{}",
-                            off + len
-                        );
-                    } else {
-                        *cur_len = off - cur_off;
-                    }
-                }
-                break;
+        for (cur_off, (cur_len, cur_state)) in self.used.range_mut(..end_off).rev() {
+            let cur_end_off = *cur_off + *cur_len;
+            // Only the last range examined can start below `off`, and it keeps its head.
+            let head = *cur_off < off;
+            if head && cur_end_off <= off {
+                break; // It does not even overlap.
             }
 
             if *cur_state == RangeState::Acked {
-                qdebug!(
-                    "Attempted to unmark Acked range {cur_off}-{cur_len} with unmark_range {off}-{}",
-                    off + len
+                debug!(
+                    "Attempted to unmark Acked range {cur_off}-{cur_len} with unmark_range {off}-{end_off}"
                 );
-                continue;
+            } else {
+                if cur_end_off > end_off {
+                    // The range spans the unmarked one, so keep its tail.
+                    assert_eq!(to_add, None);
+                    to_add = Some((end_off, cur_end_off - end_off, *cur_state));
+                }
+                if head {
+                    *cur_len = off - cur_off; // Cut, rather than remove.
+                    unmarked = true;
+                } else {
+                    to_remove.push(*cur_off);
+                }
             }
 
-            // Add a new range for old subrange extending beyond
-            // to-be-unmarked range
-            let cur_end_off = cur_off + *cur_len;
-            if cur_end_off > end_off {
-                let new_cur_off = off + len;
-                let new_cur_len = cur_end_off - end_off;
-                assert_eq!(to_add, None);
-                to_add = Some((new_cur_off, new_cur_len, *cur_state));
+            if head {
+                break;
             }
-
-            to_remove.push(*cur_off);
         }
 
+        unmarked |= !to_remove.is_empty();
         for remove_off in to_remove {
             self.used.remove(&remove_off);
         }
@@ -444,15 +440,17 @@ impl RangeTracker {
         if let Some((new_cur_off, new_cur_len, cur_state)) = to_add {
             self.used.insert(new_cur_off, (new_cur_len, cur_state));
         }
+        unmarked
     }
 
-    /// Unmark all sent ranges.
+    /// Unmark all sent ranges. Returns whether any range was actually unmarked.
     /// # Panics
     /// On 32-bit machines where far too much is sent before calling this.
     /// That should not happen because this should only be called for handshakes,
     /// which never exceed that limit.
-    pub fn unmark_sent(&mut self) {
-        self.unmark_range(0, expect_usize(self.highest_offset()));
+    #[must_use]
+    pub fn unmark_sent(&mut self) -> bool {
+        self.unmark_range(0, expect_usize(self.highest_offset()))
     }
 
     #[cfg(feature = "bench")]
@@ -468,7 +466,7 @@ pub struct TxBuffer {
     ranges: RangeTracker,   // ranges in buffer that have been sent or acked
 }
 
-const_assert!(MAX_LOCAL_MAX_STREAM_DATA <= to_u64(usize::MAX));
+const _: () = assert!(MAX_LOCAL_MAX_STREAM_DATA <= to_u64(usize::MAX));
 
 impl TxBuffer {
     /// The maximum stream send buffer size.
@@ -567,9 +565,10 @@ impl TxBuffer {
         self.ranges.unmark_range(offset, len);
     }
 
-    /// Forget about anything that was marked as sent.
-    pub fn unmark_sent(&mut self) {
-        self.ranges.unmark_sent();
+    /// Forget about anything that was marked as sent. Returns whether there was any.
+    #[must_use]
+    pub fn unmark_sent(&mut self) -> bool {
+        self.ranges.unmark_sent()
     }
 
     #[must_use]
@@ -585,7 +584,8 @@ impl TxBuffer {
         Self::MAX_SIZE - self.buffered()
     }
 
-    fn used(&self) -> u64 {
+    #[must_use]
+    pub fn used(&self) -> u64 {
         self.retired() + to_u64(self.buffered())
     }
 }
@@ -673,7 +673,7 @@ impl State {
     }
 
     fn transition(&mut self, new_state: Self) {
-        qtrace!("SendStream state {self:?} -> {new_state:?}");
+        trace!("SendStream state {self:?} -> {new_state:?}");
         *self = new_state;
     }
 }
@@ -973,7 +973,7 @@ impl SendStream {
             } => {
                 let (offset, slice) = send_buf.next_bytes()?;
                 if retransmission_only {
-                    qtrace!(
+                    trace!(
                         "next_bytes apply retransmission limit at {}",
                         self.retransmission_offset
                     );
@@ -1036,7 +1036,7 @@ impl SendStream {
     fn length_and_fill(data_len: usize, space: usize) -> (usize, bool) {
         if data_len >= space {
             // More data than space allows, or an exact fit => fast path.
-            qtrace!("SendStream::length_and_fill fill {space}");
+            trace!("SendStream::length_and_fill fill {space}");
             return (space, true);
         }
 
@@ -1049,7 +1049,7 @@ impl SendStream {
         // From here we can always fit `data_len`, but we might as well fill
         // if there is no space for the length field plus another frame.
         let fill = data_len + length_len + packet::Builder::MINIMUM_FRAME_SIZE > space;
-        qtrace!("SendStream::length_and_fill {data_len} fill {fill}");
+        trace!("SendStream::length_and_fill {data_len} fill {fill}");
         (data_len, fill)
     }
 
@@ -1091,15 +1091,19 @@ impl SendStream {
                     0
                 };
             if overhead > builder.remaining() {
-                qtrace!("[{self}] write_frame no space for header");
+                trace!("[{self}] write_frame no space for header");
                 return;
             }
 
             let (length, fill) = Self::length_and_fill(data.len(), builder.remaining() - overhead);
             let fin = fin_offset.is_some_and(|fo| fo == offset + to_u64(length));
             if length == 0 && !fin {
-                qtrace!("[{self}] write_frame no data, no fin");
+                trace!("[{self}] write_frame no data, no fin");
                 return;
+            }
+
+            if fill {
+                builder.pad_before(overhead + length);
             }
 
             // Write the stream out.
@@ -1125,7 +1129,7 @@ impl SendStream {
                 RecoveryToken {
                     id,
                     offset,
-                    length,
+                    length: u32::try_from(length).expect("STREAM frame fits in a datagram"),
                     fin,
                 },
             )));
@@ -1144,7 +1148,7 @@ impl SendStream {
             | State::Send { .. }
             | State::DataSent { .. }
             | State::DataRecvd { .. } => {
-                qtrace!("[{self}] Reset acked while in {:?} state?", self.state);
+                trace!("[{self}] Reset acked while in {:?} state?", self.state);
             }
             State::ResetSent {
                 final_retired,
@@ -1176,7 +1180,7 @@ impl SendStream {
                     *frame_acked = true;
                 }
             }
-            State::ResetRecvd { .. } => qtrace!("[{self}] already in ResetRecvd state"),
+            State::ResetRecvd { .. } => trace!("[{self}] already in ResetRecvd state"),
         }
     }
 
@@ -1263,7 +1267,7 @@ impl SendStream {
         if let State::Ready { fc, .. } | State::Send { fc, .. } = &mut self.state {
             fc.frame_lost(limit);
         } else {
-            qtrace!("[{self}] Ignoring lost STREAM_DATA_BLOCKED({limit})");
+            trace!("[{self}] Ignoring lost STREAM_DATA_BLOCKED({limit})");
         }
     }
 
@@ -1369,7 +1373,7 @@ impl SendStream {
                     }
                 }
             }
-            _ => qtrace!("[{self}] mark_as_acked called from state {:?}", self.state),
+            _ => trace!("[{self}] mark_as_acked called from state {:?}", self.state),
         }
     }
 
@@ -1380,7 +1384,7 @@ impl SendStream {
     )]
     pub fn mark_as_lost(&mut self, offset: u64, len: usize, fin: bool) {
         self.retransmission_offset = max(self.retransmission_offset, offset + to_u64(len));
-        qtrace!(
+        trace!(
             "[{self}] mark_as_lost retransmission offset={}",
             self.retransmission_offset
         );
@@ -1417,12 +1421,13 @@ impl SendStream {
     /// event.
     ///
     /// See [`crate::Connection::stream_set_writable_event_low_watermark`].
-    pub const fn set_writable_event_low_watermark(&mut self, watermark: NonZeroUsize) {
+    pub(crate) fn set_writable_event_low_watermark(&mut self, watermark: NonZeroUsize) {
+        debug!("[{self}] low watermark {watermark}, avail {}", self.avail());
         self.writable_event_low_watermark = watermark;
     }
 
     pub fn set_max_stream_data(&mut self, limit: u64) {
-        qdebug!("setting max_stream_data to {limit}");
+        debug!("setting max_stream_data to {limit}");
         if let State::Ready { fc, .. } | State::Send { fc, .. } = &mut self.state {
             let previous_limit = fc.available();
             if let Some(current_limit) = fc.update(limit) {
@@ -1465,7 +1470,7 @@ impl SendStream {
 
     fn send_internal(&mut self, buf: &[u8], atomic: bool) -> Res<usize> {
         if buf.is_empty() {
-            qerror!("[{self}] zero-length send on stream");
+            error!("[{self}] zero-length send on stream");
             return Err(Error::InvalidInput);
         }
 
@@ -1538,13 +1543,13 @@ impl SendStream {
                     committed,
                 });
             }
-            State::DataSent { .. } => qtrace!("[{self}] already in DataSent state"),
-            State::DataRecvd { .. } => qtrace!("[{self}] already in DataRecvd state"),
-            State::ResetSent { .. } => qtrace!("[{self}] already in ResetSent state"),
+            State::DataSent { .. } => trace!("[{self}] already in DataSent state"),
+            State::DataRecvd { .. } => trace!("[{self}] already in DataRecvd state"),
+            State::ResetSent { .. } => trace!("[{self}] already in ResetSent state"),
             State::ResetSentReliable { .. } => {
-                qtrace!("[{self}] already in ResetSentReliable state");
+                trace!("[{self}] already in ResetSentReliable state");
             }
-            State::ResetRecvd { .. } => qtrace!("[{self}] already in ResetRecvd state"),
+            State::ResetRecvd { .. } => trace!("[{self}] already in ResetRecvd state"),
         }
     }
 
@@ -1656,7 +1661,7 @@ impl SendStream {
             | State::ResetSent { .. }
             | State::ResetSentReliable { .. }
             | State::ResetRecvd { .. } => {
-                qtrace!("[{}] reset called in terminal state", self.stream_id);
+                trace!("[{}] reset called in terminal state", self.stream_id);
                 return;
             }
         };
@@ -1731,6 +1736,10 @@ impl SendStream {
             return;
         }
 
+        trace!(
+            "[{self}] writable, low watermark {low_watermark}, avail {}",
+            self.avail()
+        );
         self.conn_events.send_stream_writable(self.stream_id);
     }
 }
@@ -1916,12 +1925,9 @@ pub struct SendStreams {
     // hash lookup) while still resuming after the last-served stream when the packet
     // builder fills mid-pass, preserving fairness.
     fair_rr_next: usize,
-}
 
-/// Key used in `per_group` to represent the null sendGroup (ungrouped fair streams).
-/// Real [`SendGroupId`] values start at 1 (see `neqo-http3` `send_group.rs`), so 0 is safe
-/// as a sentinel here.
-const NULL_GROUP_ID: SendGroupId = SendGroupId::new(0);
+    max_low_watermark: Option<NonZeroUsize>, // Upper bound of the streams' low watermarks.
+}
 
 impl SendStreams {
     #[allow(
@@ -2064,7 +2070,7 @@ impl SendStreams {
                 stream.set_sendorder(sendorder);
             }
             self.insert_into_group(gid, stream_id, sendorder);
-            qtrace!("stream {stream_id} sendorder -> {sendorder:?} in group {gid:?}");
+            trace!("stream {stream_id} sendorder -> {sendorder:?} in group {gid:?}");
         }
         Ok(())
     }
@@ -2094,7 +2100,11 @@ impl SendStreams {
                 // fall back to binary-search insertion.
                 let null_grp = self.per_group.entry(NULL_GROUP_ID).or_default();
                 let grp = null_grp.group_mut(sendorder);
-                if matches!(grp.stream_ids().last(), Some(last) if stream_id > *last) {
+                if grp
+                    .stream_ids()
+                    .last()
+                    .is_some_and(|last| stream_id > *last)
+                {
                     grp.push(stream_id);
                 } else {
                     grp.insert(stream_id);
@@ -2118,7 +2128,7 @@ impl SendStreams {
 
     pub fn acked(&mut self, token: &RecoveryToken) {
         if let Some(ss) = self.map.get_mut(&token.id) {
-            ss.mark_as_acked(token.offset, token.length, token.fin);
+            ss.mark_as_acked(token.offset, expect_usize(token.length), token.fin);
             self.has_ended |= ss.is_ended();
         }
     }
@@ -2132,7 +2142,7 @@ impl SendStreams {
 
     pub fn lost(&mut self, token: &RecoveryToken) {
         if let Some(ss) = self.map.get_mut(&token.id) {
-            ss.mark_as_lost(token.offset, token.length, token.fin);
+            ss.mark_as_lost(token.offset, expect_usize(token.length), token.fin);
         }
     }
 
@@ -2227,12 +2237,12 @@ impl SendStreams {
 
         // First: unfair streams (non-WebTransport H3 streams, by creation order).
         // Then: all fair streams via per-group round-robin (includes null sendGroup).
-        qtrace!("processing streams...  unfair:");
+        trace!("processing streams...  unfair:");
         for stream in self.map.values_mut() {
             if stream.is_fair() || !stream.has_data_at(priority) {
                 continue;
             }
-            qtrace!("   {stream}");
+            trace!("   {stream}");
             if !stream.write_frames(priority, builder, tokens, stats) {
                 break;
             }
@@ -2332,7 +2342,7 @@ impl SendStreams {
                         // lower-sendOrder bucket jump ahead while a same-bucket peer still has
                         // sendable data (WebTransport send-order rules).
                         for stream_id in order_grp.iter() {
-                            qtrace!("send group {idx}: stream {stream_id}");
+                            trace!("send group {idx}: stream {stream_id}");
                             // End the group's turn only if an actual STREAM frame was written,
                             // not on any builder growth (see flow-control note above).
                             let before = stats.stream;
@@ -2355,7 +2365,7 @@ impl SendStreams {
                     // sendOrder streams have no priority among themselves, so this only affects
                     // latency, not the WebTransport "MUST NOT starve" guarantee.
                     for stream_id in grp.regular.iter() {
-                        qtrace!("send group {idx}: stream {stream_id}");
+                        trace!("send group {idx}: stream {stream_id}");
                         let before = stats.stream;
                         if let Some(stream) = map.get_mut(&stream_id)
                             && !stream.write_frames(priority, builder, tokens, stats)
@@ -2396,6 +2406,33 @@ impl SendStreams {
             ss.set_max_stream_data(limit);
         }
     }
+
+    pub(crate) fn set_writable_event_low_watermark(
+        &mut self,
+        stream_id: StreamId,
+        watermark: NonZeroUsize,
+    ) -> Res<()> {
+        self.get_mut(stream_id)?
+            .set_writable_event_low_watermark(watermark);
+        self.max_low_watermark = max(self.max_low_watermark, Some(watermark));
+        Ok(())
+    }
+
+    pub(crate) fn maybe_emit_writable_events(
+        &mut self,
+        previous_limit: usize,
+        current_limit: usize,
+    ) {
+        if self.max_low_watermark.unwrap_or(NonZeroUsize::MIN).get() < previous_limit {
+            return; // No stream was waiting for connection flow control.
+        }
+        let mut max_low_watermark = NonZeroUsize::MIN;
+        for ss in self.map.values() {
+            ss.maybe_emit_writable_event(previous_limit, current_limit);
+            max_low_watermark = max(max_low_watermark, ss.writable_event_low_watermark);
+        }
+        self.max_low_watermark = Some(max_low_watermark);
+    }
 }
 
 #[allow(
@@ -2416,7 +2453,7 @@ impl<'a> IntoIterator for &'a mut SendStreams {
 pub struct RecoveryToken {
     id: StreamId,
     offset: u64,
-    length: usize,
+    length: u32, // `u32`, because a STREAM frame cannot be larger than an IP datagram
     fin: bool,
 }
 
@@ -2426,8 +2463,9 @@ mod tests {
     use std::{cell::RefCell, collections::VecDeque, num::NonZeroUsize, rc::Rc};
 
     use neqo_common::{
-        Encoder, MAX_VARINT, event::Provider as _, expect_usize, hex::HexWithLen, qtrace, to_u64,
+        Encoder, MAX_VARINT, event::Provider as _, expect_usize, hex::HexWithLen, to_u64,
     };
+    use tracing::trace;
 
     use super::RecoveryToken;
     use crate::{
@@ -2566,7 +2604,7 @@ mod tests {
 
         // Higher-priority sendordered stream with only a few bytes: it easily fits
         // alongside the regular stream if the scheduler gives it a turn.
-        let mut s = SendStream::new(sendordered, 1 << 20, Rc::clone(&conn_fc), conn_events);
+        let mut s = SendStream::new(sendordered, 1 << 20, conn_fc, conn_events);
         s.send(&[0; 8]).unwrap();
         ss.insert(sendordered, s);
         ss.set_fairness(sendordered, true).unwrap();
@@ -2629,7 +2667,7 @@ mod tests {
 
         // Group 2: a separate group so the multi-group scheduler path is taken.
         let other = StreamId::from(8);
-        let mut s = SendStream::new(other, 1 << 20, Rc::clone(&conn_fc), conn_events);
+        let mut s = SendStream::new(other, 1 << 20, conn_fc, conn_events);
         s.send(&[0; 8]).unwrap();
         ss.insert(other, s);
         ss.set_fairness(other, true).unwrap();
@@ -2694,7 +2732,7 @@ mod tests {
         ss.insert(data_high, s);
         ss.set_sendorder(data_high, Some(100)).unwrap();
 
-        let mut s = SendStream::new(low, 1 << 20, Rc::clone(&conn_fc), conn_events);
+        let mut s = SendStream::new(low, 1 << 20, conn_fc, conn_events);
         s.send(&[0; 8]).unwrap();
         ss.insert(low, s);
         ss.set_sendorder(low, Some(50)).unwrap();
@@ -2752,7 +2790,7 @@ mod tests {
         // A drained sendordered stream makes `sendordered` non-empty so write_frames takes
         // the general path and reaches the regular bucket after the (empty) ordered pass.
         let ordered = StreamId::from(8);
-        let s = SendStream::new(ordered, 1 << 20, Rc::clone(&conn_fc), conn_events);
+        let s = SendStream::new(ordered, 1 << 20, conn_fc, conn_events);
         ss.insert(ordered, s);
         ss.set_sendorder(ordered, Some(100)).unwrap();
 
@@ -3191,7 +3229,7 @@ mod tests {
         assert_eq!(rt.highest_offset(), 5);
         assert_eq!(rt.acked_from_zero(), 0);
 
-        rt.unmark_sent();
+        assert!(rt.unmark_sent());
         assert_eq!(rt.highest_offset(), 0);
         assert_eq!(rt.acked_from_zero(), 0);
         assert_eq!(rt.first_unmarked_range(), (0, None));
@@ -3212,7 +3250,7 @@ mod tests {
         assert_eq!(rt.acked_from_zero(), 5);
         assert_eq!(rt.first_unmarked_range(), (15, None));
 
-        rt.unmark_sent();
+        assert!(rt.unmark_sent());
         assert_eq!(rt.highest_offset(), 15);
         assert_eq!(rt.acked_from_zero(), 5);
         assert_eq!(rt.first_unmarked_range(), (5, Some(5)));
@@ -3230,10 +3268,20 @@ mod tests {
         assert_eq!(rt.acked_from_zero(), 5);
         assert_eq!(rt.first_unmarked_range(), (10, None));
 
-        rt.unmark_sent();
+        assert!(rt.unmark_sent());
         assert_eq!(rt.highest_offset(), 5);
         assert_eq!(rt.acked_from_zero(), 5);
         assert_eq!(rt.first_unmarked_range(), (5, None));
+    }
+
+    /// Nothing to unmark when nothing is outstanding, which preserves the resend allowance.
+    #[test]
+    fn unmark_sent_nothing_outstanding() {
+        let mut rt = RangeTracker::default();
+        assert!(!rt.unmark_sent(), "nothing sent");
+        rt.mark_acked(0, 5);
+        assert!(!rt.unmark_sent(), "all acked");
+        assert_eq!(rt.acked_from_zero(), 5);
     }
 
     #[test]
@@ -3279,6 +3327,39 @@ mod tests {
 
         let res = rt.first_unmarked_range();
         assert_eq!(res, (15, None));
+    }
+
+    /// Unmarking inside a range keeps the tail beyond it, which is still `Sent`.
+    #[test]
+    fn unmark_range_keeps_tail_of_spanning_range() {
+        let mut rt = RangeTracker::default();
+        rt.mark_sent(0, 30);
+
+        rt.unmark_range(10, 10);
+
+        assert_eq!(rt.first_unmarked_range(), (10, Some(10)));
+        assert_eq!(rt.highest_offset(), 30);
+    }
+
+    /// Losing a frame inside a coalesced range retransmits only that frame.
+    #[test]
+    fn tx_buffer_lost_frame_retransmits_only_that_frame() {
+        let mut txb = TxBuffer::new();
+        assert_eq!(txb.send(&[1; 3000]), 3000);
+        // Three frames coalesce into one `Sent` range.
+        txb.mark_as_sent(0, 1000);
+        txb.mark_as_sent(1000, 1000);
+        txb.mark_as_sent(2000, 1000);
+
+        txb.mark_as_lost(1000, 1000);
+
+        assert_eq!(
+            txb.next_bytes().map(|(off, data)| (off, data.len())),
+            Some((1000, 1000))
+        );
+        // Nothing is pending after retransmitting it.
+        txb.mark_as_sent(1000, 1000);
+        assert!(txb.next_bytes().is_none());
     }
 
     #[test]
@@ -4012,7 +4093,7 @@ mod tests {
     fn frame_sent_sid(stream: u64, offset: usize, len: usize, fin: bool, space: usize) -> bool {
         const BUF: &[u8] = &[0x42; 128];
 
-        qtrace!("frame_sent stream={stream} offset={offset} len={len} fin={fin}, space={space}");
+        trace!("frame_sent stream={stream} offset={offset} len={len} fin={fin}, space={space}");
 
         let mut s = stream_with_sent(stream, offset);
 
@@ -4037,7 +4118,7 @@ mod tests {
             &mut tokens,
             &mut stats,
         );
-        qtrace!(
+        trace!(
             "STREAM frame: {}",
             HexWithLen::new(&builder.as_ref()[header_len..])
         );
@@ -4121,7 +4202,7 @@ mod tests {
 
     fn stream_frame_at_boundary(data: &[u8]) {
         fn send_with_extra_capacity(data: &[u8], extra: usize, expect_full: bool) -> Vec<u8> {
-            qtrace!("send_with_extra_capacity {} + {extra}", data.len());
+            trace!("send_with_extra_capacity {} + {extra}", data.len());
             let mut s = stream_with_sent(0, 0);
             s.send(data).unwrap();
             s.close();

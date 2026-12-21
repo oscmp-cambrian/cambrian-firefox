@@ -5,6 +5,7 @@
 
 import { CreditCard } from "resource://gre/modules/CreditCard.sys.mjs";
 import { FormAutofillNameUtils } from "resource://gre/modules/shared/FormAutofillNameUtils.sys.mjs";
+import { FormAutofill } from "resource://autofill/FormAutofill.sys.mjs";
 
 /**
  * The CreditCardRecord class serves to handle and normalize internal credit card records.
@@ -12,6 +13,67 @@ import { FormAutofillNameUtils } from "resource://gre/modules/shared/FormAutofil
  * for processing and consistent data representation.
  */
 export class CreditCardRecord {
+  /**
+   * The fields a store keeps encrypted, mapped to the field its ciphertext is
+   * kept under.
+   */
+  static #ENCRYPTED_FIELDS = new Map([["cc-number", "cc-number-encrypted"]]);
+
+  /**
+   * The fields a store may keep encrypted, which only decryptFields reads in
+   * the clear.
+   */
+  static SECRET_FIELDS = Object.freeze(["cc-number", "cc-csc"]);
+
+  /**
+   * Whether a record keeps the ciphertext of this field.
+   *
+   * @param {string} field
+   * @returns {boolean}
+   */
+  static hasCiphertextField(field) {
+    return this.#ENCRYPTED_FIELDS.has(field);
+  }
+
+  /**
+   * Where a record keeps the ciphertext of an encrypted field.
+   *
+   * @param {string} field An encrypted field, e.g. "cc-number".
+   * @returns {string} The field its ciphertext is kept under.
+   */
+  static ciphertextField(field) {
+    const ciphertextField = this.#ENCRYPTED_FIELDS.get(field);
+    if (!ciphertextField) {
+      throw new Error(`${field} is not stored encrypted`);
+    }
+    return ciphertextField;
+  }
+
+  /**
+   * Whether a record has a security code. A record read from a store that
+   * keeps it encrypted says so with hasSecurityCode; any other record holds
+   * the code itself.
+   *
+   * @param {object} creditCard
+   * @returns {boolean}
+   */
+  static hasSecurityCode(creditCard) {
+    return Boolean(creditCard["cc-csc"] || creditCard.hasSecurityCode);
+  }
+
+  /**
+   * Drop the security code unless capturing and storing it is enabled. Every
+   * store applies this to each record it reads out, unless the read is raw.
+   *
+   * @param {object} creditCard
+   */
+  static stripSecurityCodeWhenDisabled(creditCard) {
+    if (!FormAutofill.isAutofillCreditCardCVVEnabled) {
+      delete creditCard["cc-csc"];
+      delete creditCard.hasSecurityCode;
+    }
+  }
+
   /**
    * Computes derived fields from the basic fields in the CreditCard object.
    *
@@ -62,6 +124,7 @@ export class CreditCardRecord {
     this.#normalizeCCNumberFields(creditCard);
     this.#normalizeCCExpirationDateFields(creditCard);
     this.#normalizeCCTypeFields(creditCard);
+    this.#normalizeCCSecurityCodeFields(creditCard);
   }
 
   static #normalizeCCNameFields(creditCard) {
@@ -107,5 +170,19 @@ export class CreditCardRecord {
   static #normalizeCCTypeFields(creditCard) {
     // Let's overwrite the credit card type with auto-detect algorithm
     creditCard["cc-type"] = CreditCard.getType(creditCard["cc-number"]) ?? "";
+  }
+
+  static #normalizeCCSecurityCodeFields(creditCard) {
+    this.stripSecurityCodeWhenDisabled(creditCard);
+    // An empty value is kept: an update reads it as clearing the stored code.
+    if (!creditCard["cc-csc"]) {
+      return;
+    }
+    const securityCode = String(creditCard["cc-csc"]).trim();
+    if (/^\d{3,4}$/.test(securityCode)) {
+      creditCard["cc-csc"] = securityCode;
+    } else {
+      delete creditCard["cc-csc"];
+    }
   }
 }

@@ -10,7 +10,10 @@ import { DiscoveryStreamBase } from "content-src/components/DiscoveryStreamBase/
 import { ErrorBoundary } from "content-src/components/ErrorBoundary/ErrorBoundary";
 import { CustomizeMenu } from "content-src/components/CustomizeMenu/CustomizeMenu";
 import { BaseContext } from "content-src/lib/BaseContext";
-import { CUSTOMIZE_SUBPANELS } from "content-src/lib/constants";
+import {
+  CUSTOMIZE_PANEL_SOURCES,
+  CUSTOMIZE_SUBPANELS,
+} from "content-src/lib/constants";
 import React, { useState, useEffect } from "react";
 import { Search } from "content-src/components/Search/Search";
 import { TopSites } from "content-src/components/TopSites/TopSites";
@@ -34,6 +37,7 @@ import {
 import {
   WIDGET_REGISTRY,
   hasContentAreaWidgets,
+  isWeatherAvailable,
   isWidgetEnabled,
   isWidgetToggleVisible,
   isWidgetsContainerVisible,
@@ -42,6 +46,7 @@ import {
   isSideBySideActive,
   isSpaceOverridden,
   isSpacesActive,
+  isSpacesArrowsAssigned,
   SPACE_IDS,
   sideBySideBandClasses,
   spacesBandClasses,
@@ -133,6 +138,7 @@ export class BaseContent extends React.PureComponent {
     super(props);
     this.openPreferences = this.openPreferences.bind(this);
     this.openCustomizationMenu = this.openCustomizationMenu.bind(this);
+    this.openFromCustomizeButton = this.openFromCustomizeButton.bind(this);
     this.closeCustomizationMenu = this.closeCustomizationMenu.bind(this);
     this.onWindowScroll = debounce(this.onWindowScroll.bind(this), 5);
     this.setPref = this.setPref.bind(this);
@@ -307,14 +313,47 @@ export class BaseContent extends React.PureComponent {
 
     this._onHashChange = () => {
       const hash = globalThis.location?.hash || "";
-      if (hash === "#customize" || hash === "#customize-topics") {
-        this.openCustomizationMenu();
+      const [route, query] = hash.split("?");
+      const hasMarker =
+        query !== undefined &&
+        (route === "#customize" ||
+          route === "#customize-topics" ||
+          route === "#customize-widgets");
+      const source =
+        new URLSearchParams(query).get("source") ===
+        CUSTOMIZE_PANEL_SOURCES.SETTINGS
+          ? CUSTOMIZE_PANEL_SOURCES.SETTINGS
+          : CUSTOMIZE_PANEL_SOURCES.EXTERNAL_LINK;
 
-        if (hash === "#customize-topics") {
+      if (route === "#customize" || route === "#customize-topics") {
+        this.openCustomizationMenu(source);
+
+        if (route === "#customize-topics") {
           this.toggleSectionsMgmtPanel();
+        }
+      } else if (route === "#customize-widgets") {
+        const currentPrefs = this.props.Prefs.values;
+        // The widgets subpanel only exists with Nova and a visible widgets
+        // container. Opening it in any other state leaves the main view
+        // unscrollable, so open the main view, where the widget toggles are
+        // without Nova.
+        // @nova-cleanup(remove-conditional): Remove the novaEnabled check; keep the isWidgetsContainerVisible check and both branches
+        if (
+          currentPrefs[PREF_NOVA_ENABLED] &&
+          isWidgetsContainerVisible(currentPrefs)
+        ) {
+          this.openWidgetsPanel(source);
+        } else {
+          this.openCustomizationMenu(source);
         }
       } else if (this.props.App.customizeMenuVisible) {
         this.closeCustomizationMenu();
+      }
+
+      if (hasMarker) {
+        // Drop the query once read, so going back to this page or opening a
+        // bookmark of it isn't recorded as another Settings open.
+        globalThis.history.replaceState(globalThis.history.state, "", route);
       }
     };
 
@@ -577,8 +616,12 @@ export class BaseContent extends React.PureComponent {
     this.props.dispatch(ac.UserEvent({ event: "OPEN_NEWTAB_PREFS" }));
   }
 
-  openCustomizationMenu() {
-    this.props.dispatch({ type: at.SHOW_PERSONALIZE });
+  openCustomizationMenu(source) {
+    this.props.dispatch({ type: at.SHOW_PERSONALIZE, data: { source } });
+  }
+
+  openFromCustomizeButton() {
+    this.openCustomizationMenu(CUSTOMIZE_PANEL_SOURCES.CUSTOMIZE_BUTTON);
   }
 
   closeCustomizationMenu() {
@@ -694,7 +737,10 @@ export class BaseContent extends React.PureComponent {
       global.document?.body.style.removeProperty(
         "--newtab-wallpaper-backgroundPosition"
       );
-      global.document?.body.classList.remove("lightWallpaper", "darkWallpaper");
+      global.document?.documentElement.classList.remove(
+        "lightWallpaper",
+        "darkWallpaper"
+      );
       return;
     }
 
@@ -763,8 +809,11 @@ export class BaseContent extends React.PureComponent {
       color || "transparent"
     );
 
-    global.document?.body.classList.remove("lightWallpaper", "darkWallpaper");
-    global.document?.body.classList.add(
+    global.document?.documentElement.classList.remove(
+      "lightWallpaper",
+      "darkWallpaper"
+    );
+    global.document?.documentElement.classList.add(
       newTheme === "dark" ? "darkWallpaper" : "lightWallpaper"
     );
   }
@@ -874,8 +923,8 @@ export class BaseContent extends React.PureComponent {
     this.setState(CLOSED_SUBPANELS);
   }
 
-  openWidgetsPanel() {
-    this.openCustomizationMenu();
+  openWidgetsPanel(source) {
+    this.openCustomizationMenu(source);
     this.setState({ activeSubpanel: CUSTOMIZE_SUBPANELS.WIDGETS });
   }
 
@@ -979,13 +1028,7 @@ export class BaseContent extends React.PureComponent {
     const pocketRegion = prefs["feeds.system.topstories"];
     const mayHaveInferredPersonalization =
       prefs[PREF_INFERRED_PERSONALIZATION_SYSTEM];
-    // Weather's visibility gate differs from the other widgets (it keys off
-    // system.showWeather / trainhopConfig.weather), so it keeps its own check
-    // plus the additive widgetsSettings.weatherVisible override.
-    const mayHaveWeather =
-      prefs["system.showWeather"] ||
-      prefs.trainhopConfig?.weather?.enabled ||
-      prefs.trainhopConfig?.widgetsSettings?.weatherVisible;
+    const mayHaveWeather = isWeatherAvailable(prefs);
     const mayHaveWebNotifications =
       prefs["system.showWebNotifications"] ||
       prefs.trainhopConfig?.webNotifications?.enabled;
@@ -994,6 +1037,11 @@ export class BaseContent extends React.PureComponent {
     // Widget toggle visibility is resolved by the shared registry helpers, which
     // are additive across the system pref, the legacy widgetsConfig variable,
     // trainhopConfig.widgets (addable), and trainhopConfig.widgetsSettings.
+    // @nova-cleanup(remove-conditional): Delete widgetVisibleById, the eight
+    // mayHave*Widget constants below and the now-unused isWidgetToggleVisible
+    // import once the classic widget toggle block in ContentSection.jsx is
+    // deleted. Keep mayHaveWidgets: the Nova widgets section and the standalone
+    // Weather row both read it.
     const widgetVisibleById = id =>
       isWidgetToggleVisible(
         WIDGET_REGISTRY.find(w => w.id === id),
@@ -1003,7 +1051,6 @@ export class BaseContent extends React.PureComponent {
     const mayHaveListsWidget = widgetVisibleById("lists");
     const mayHaveTimerWidget = widgetVisibleById("focusTimer");
     const mayHaveClocksWidget = widgetVisibleById("clocks");
-    const mayHaveSportsWidget = widgetVisibleById("sportsWidget");
     const mayHavePrivacyWidget = widgetVisibleById("privacy");
     const mayHaveCrosswordWidget = widgetVisibleById("crossword");
     const mayHaveStocksWidget = widgetVisibleById("stocks");
@@ -1011,6 +1058,10 @@ export class BaseContent extends React.PureComponent {
     const mayHaveRecentSearchesWidget = widgetVisibleById("recentSearches");
 
     // These prefs set the initial values on the Customize panel toggle switches
+    // @nova-cleanup(remove-conditional): Delete every *Enabled member of
+    // enabledWidgets once the classic widget toggle block in ContentSection.jsx
+    // is deleted; keep widgetsMaximized and widgetsMayBeMaximized, which the
+    // widget size telemetry in ContentSection.jsx reads.
     const enabledWidgets = {
       listsEnabled: prefs["widgets.lists.enabled"],
       timerEnabled: prefs["widgets.focusTimer.enabled"],
@@ -1018,7 +1069,6 @@ export class BaseContent extends React.PureComponent {
       weatherEnabled: novaEnabled
         ? prefs["widgets.weather.enabled"]
         : prefs.showWeather,
-      sportsWidgetEnabled: prefs["widgets.sportsWidget.enabled"],
       privacyEnabled: prefs["widgets.privacy.enabled"],
       crosswordEnabled: prefs["widgets.crossword.enabled"],
       stocksEnabled: prefs["widgets.stocks.enabled"],
@@ -1146,6 +1196,7 @@ export class BaseContent extends React.PureComponent {
       const hasManyTopSitesRows = topSitesEnabled && prefs.topSitesRows > 2;
       // Recent activity is then alone in the band, and the logo leaves the sidebar.
       const noFeedOrContentWidgets = !pocketEnabled && !hasContentWidgets;
+      const spacesActive = isSpacesActive(prefs, props.DiscoveryStream);
       // Gated here rather than in CSS, so the stylesheet never has to infer
       // whether widgets or stories exist. The lead class alone means the
       // experiment is assigned, which is enough to frame a lone section; the
@@ -1157,13 +1208,30 @@ export class BaseContent extends React.PureComponent {
         // Unlike side-by-side, an assigned-but-inactive spaces variant renders
         // the ordinary band, so there is no Spaces container for these classes
         // to describe.
-        ...(isSpacesActive(prefs) ? spacesBandClasses(prefs) : []),
+        // The feed state too, or the thematic variant can class the band for
+        // spaces while DiscoveryStreamBase, which drops a space with no
+        // sections, has fallen back to the flat layout.
+        ...(spacesActive ? spacesBandClasses(prefs) : []),
         noFeedOrContentWidgets && "highlights-only",
       ]
         .filter(Boolean)
         .join(" ");
-      const logoShouldBeCentered =
-        noFeedOrContentWidgets && !hasManyTopSitesRows;
+      // Variant B of the search bar carries its own row above the input, which
+      // a centered logo would sit under.
+      const searchHasOwnRow =
+        prefs.showSearch &&
+        "variant-b" in
+          (this.props.ExternalComponents.components.find(
+            c => c.type === "SEARCH"
+          )?.attributes ?? {});
+      const hasMultistageMessage = shouldShowOMCHighlight(
+        this.props.Messages,
+        "ASRouterMultistageMessage"
+      );
+      const contentShouldBeLowered =
+        noFeedOrContentWidgets && !hasManyTopSitesRows && !hasMultistageMessage;
+      const logoShouldBeCentered = contentShouldBeLowered && !searchHasOwnRow;
+      const searchShouldBeLowered = contentShouldBeLowered && searchHasOwnRow;
       // The 5-column story grid is driven by the layout data alone: the content
       // band only widens when every section has a columnCount: 5 entry. Sections
       // share one subgrid track count, so a layout set where only some sections
@@ -1228,10 +1296,10 @@ export class BaseContent extends React.PureComponent {
       return (
         <BaseContext.Provider value={baseContextValue}>
           <div
-            className={`nova-outer-wrapper${this.state.fixedSearch ? " stuck-search" : ""}`}
+            className={`nova-outer-wrapper${this.state.fixedSearch ? " stuck-search" : ""}${searchHasOwnRow ? " search-has-own-row" : ""}`}
           >
             <div
-              className={`container nova-enabled${logoShouldBeCentered ? " logo-in-content" : ""}${hasFiveColumnLayout ? " sections-5-col" : ""}`}
+              className={`container nova-enabled${logoShouldBeCentered ? " logo-in-content" : ""}${searchHasOwnRow ? " search-has-own-row" : ""}${searchShouldBeLowered ? " search-lowered" : ""}${hasFiveColumnLayout ? " sections-5-col" : ""}`}
             >
               <aside className="sidebar-inline-start">
                 {!prefs.hideLogo && !logoShouldBeCentered && !isPageEmpty && (
@@ -1341,11 +1409,16 @@ export class BaseContent extends React.PureComponent {
                   this.renderWallpaperAttribution()}
               </main>
             </div>
+            {/* The floating arrows panel runs to the bottom of the page, past
+            the band. See _Spaces.scss. */}
+            {spacesActive && isSpacesArrowsAssigned(prefs) && (
+              <div className="spaces-panel-backdrop" />
+            )}
             <ConfirmDialog />
             <menu className="personalizeButtonWrapper nova-enabled">
               <CustomizeMenu
                 onClose={this.closeCustomizationMenu}
-                onOpen={this.openCustomizationMenu}
+                onOpen={this.openFromCustomizeButton}
                 openPreferences={this.openPreferences}
                 setPref={this.setPref}
                 enabledSections={enabledSections}
@@ -1359,9 +1432,14 @@ export class BaseContent extends React.PureComponent {
                 mayHaveWeather={mayHaveWeather}
                 mayHaveWebNotifications={mayHaveWebNotifications}
                 mayHaveWidgets={mayHaveWidgets}
+                // @nova-cleanup(remove-conditional): Delete the eight
+                // mayHave*Widget props from this render site once the classic
+                // widget toggle block in ContentSection.jsx is deleted. Keep
+                // enabledWidgets: its widgetsMaximized and widgetsMayBeMaximized
+                // members are read by the widget size telemetry in
+                // ContentSection.jsx.
                 mayHaveTimerWidget={mayHaveTimerWidget}
                 mayHaveListsWidget={mayHaveListsWidget}
-                mayHaveSportsWidget={mayHaveSportsWidget}
                 mayHaveClocksWidget={mayHaveClocksWidget}
                 mayHavePrivacyWidget={mayHavePrivacyWidget}
                 mayHaveCrosswordWidget={mayHaveCrosswordWidget}
@@ -1384,18 +1462,10 @@ export class BaseContent extends React.PureComponent {
                 widgetsEnabled={widgetsEnabled}
                 dispatch={this.props.dispatch}
               />
-              {(shouldShowOMCHighlight(
+              {shouldShowOMCHighlight(
                 this.props.Messages,
                 "CustomWallpaperHighlight"
-              ) ||
-                shouldShowOMCHighlight(
-                  this.props.Messages,
-                  "WorldCupWallpaperHighlight"
-                ) ||
-                shouldShowOMCHighlight(
-                  this.props.Messages,
-                  "WorldCupSemiFinalWallpaperHighlight"
-                )) && (
+              ) && (
                 <MessageWrapper dispatch={this.props.dispatch}>
                   <WallpaperFeatureHighlight
                     position="inset-block-start inset-inline-start"
@@ -1525,7 +1595,7 @@ export class BaseContent extends React.PureComponent {
           <menu className="personalizeButtonWrapper">
             <CustomizeMenu
               onClose={this.closeCustomizationMenu}
-              onOpen={this.openCustomizationMenu}
+              onOpen={this.openFromCustomizeButton}
               openPreferences={this.openPreferences}
               setPref={this.setPref}
               enabledSections={enabledSections}
@@ -1541,7 +1611,6 @@ export class BaseContent extends React.PureComponent {
               mayHaveWidgets={mayHaveWidgets}
               mayHaveTimerWidget={mayHaveTimerWidget}
               mayHaveListsWidget={mayHaveListsWidget}
-              mayHaveSportsWidget={mayHaveSportsWidget}
               mayHaveClocksWidget={mayHaveClocksWidget}
               mayHavePrivacyWidget={mayHavePrivacyWidget}
               mayHaveCrosswordWidget={mayHaveCrosswordWidget}
@@ -1588,6 +1657,7 @@ export const Base = connect(state => ({
   Prefs: state.Prefs,
   Sections: state.Sections,
   DiscoveryStream: state.DiscoveryStream,
+  ExternalComponents: state.ExternalComponents,
   Messages: state.Messages,
   Notifications: state.Notifications,
   Search: state.Search,

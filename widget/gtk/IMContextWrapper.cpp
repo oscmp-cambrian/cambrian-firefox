@@ -23,6 +23,9 @@
 #include "nsGtkKeyUtils.h"
 #include "nsString.h"
 #include "nsWindow.h"
+#ifdef MOZ_WAYLAND
+#  include "nsWindowWayland.h"
+#endif
 #include "prenv.h"
 #include "prtime.h"
 
@@ -430,7 +433,6 @@ IMContextWrapper::IMContextWrapper(nsWindow* aOwnerWindow)
       mIsDeletingSurrounding(false),
       mLayoutChanged(false),
       mSetCursorPositionOnKeyEvent(true),
-      mPendingResettingIMContext(false),
       mRetrieveSurroundingSignalReceived(false),
       mMaybeInDeadKeySequence(false),
       mIsIMInAsyncKeyHandlingMode(false),
@@ -530,9 +532,7 @@ nsDependentCSubstring IMContextWrapper::GetIMName() const {
 }
 
 void IMContextWrapper::Init() {
-  MozContainer* container = mOwnerWindow->GetMozContainer();
-  MOZ_ASSERT(container, "container is null");
-  GdkWindow* gdkWindow = gtk_widget_get_window(GTK_WIDGET(container));
+  GdkWindow* gdkWindow = mOwnerWindow->GetGdkWindow();
 
   // Overwrite selection colors of the window before associating the window
   // with IM context since IME may look up selection colors via IM context
@@ -807,6 +807,7 @@ void IMContextWrapper::OnDestroyWindow(nsWindow* aWindow) {
   mLastFocusedWindow = nullptr;
   mInputContext.mIMEState.mEnabled = IMEEnabled::Disabled;
   mPendingKeyEvents.Clear();
+  mResettingIMContexts.Clear();
 
   MOZ_LOG(gIMELog, LogLevel::Debug,
           ("0x%p   OnDestroyWindow(), succeeded, Completely destroyed", this));
@@ -1141,7 +1142,22 @@ KeyHandlingState IMContextWrapper::OnKeyEvent(
   }
 
   mHandlingKeyEvent = aEvent;
-  gboolean isFiltered = gtk_im_context_filter_keypress(currentContext, aEvent);
+  gboolean isFiltered = [&]() {
+    MOZ_LOG_FMT(gIMELog, LogLevel::Info,
+                "{}   Calling gtk_im_context_filter_keypress() with a batch...",
+                static_cast<void*>(this));
+    RefPtr<TextEventDispatcher> dispatcher(GetTextEventDispatcher());
+    MOZ_DIAGNOSTIC_ASSERT(dispatcher);
+    AutoTextEventDispatcherBatch batchEvents(*dispatcher);
+    const auto ret = gtk_im_context_filter_keypress(currentContext, aEvent);
+    MOZ_LOG_FMT(gIMELog, LogLevel::Info,
+                "{}   Called gtk_im_context_filter_keypress(), ending the "
+                "batch (pending events={})...",
+                static_cast<void*>(this), dispatcher->GetPendingEventCount());
+    return ret;
+  }();
+  MOZ_LOG_FMT(gIMELog, LogLevel::Info, "{}   The batch finished",
+              static_cast<void*>(this));
 
   // If we're not sure whether the event is handled by IME asynchronously or
   // synchronously, we need to trust the result of
@@ -1299,22 +1315,62 @@ void IMContextWrapper::OnFocusChangeInGecko(bool aFocus) {
   }
 }
 
-void IMContextWrapper::ResetIME() {
-  MOZ_LOG(gIMELog, LogLevel::Info,
-          ("0x%p ResetIME(), mCompositionState=%s, mIMEFocusState=%s", this,
-           GetCompositionStateName(), ToString(mIMEFocusState).c_str()));
+void IMContextWrapper::MaybeResetIME(ResetIMEReason aReason) {
+  const RefPtr<GtkIMContext> activeContext = GetActiveContext();
 
-  GtkIMContext* activeContext = GetActiveContext();
-  if (MOZ_UNLIKELY(!activeContext)) {
+  MOZ_LOG_FMT(gIMELog, LogLevel::Info,
+              "{} MaybeResetIME(aReason={}), mCompositionState={}, "
+              "mIMEFocusState={}, activeContext={}",
+              static_cast<void*>(this), aReason, GetCompositionStateName(),
+              mIMEFocusState, static_cast<void*>(activeContext));
+
+  if (!activeContext) [[unlikely]] {
     MOZ_LOG(gIMELog, LogLevel::Error,
-            ("0x%p   ResetIME(), FAILED, there are no context", this));
+            ("0x%p   MaybeResetIME(), FAILED, there are no context", this));
     return;
   }
+
+  const auto index = mResettingIMContexts.IndexOf(activeContext);
+  constexpr auto kNoIndex = decltype(mResettingIMContexts)::NoIndex;
+  if (index != kNoIndex) [[unlikely]] {
+    ResettingIMContextData& data = mResettingIMContexts[index];
+    // If we're already calling gtk_im_context_reset() for the context due to a
+    // selection change, we shouldn't call it again because we may end up
+    // calling it recursively forever.
+    if (aReason == ResetIMEReason::SelectionChange &&
+        data.Reason() == aReason) {
+      MOZ_LOG_FMT(
+          gIMELog, LogLevel::Info,
+          "{}   MaybeResetIME() give up to call gtk_im_context_reset({}) for "
+          "avoiding infinite recursive calls",
+          static_cast<void*>(this), static_cast<void*>(activeContext));
+      return;
+    }
+    data.MaybeSetNewReason(aReason);
+  } else {
+    mResettingIMContexts.AppendElement(
+        ResettingIMContextData(activeContext, aReason));
+  }
+  // Delete new item from mResettingIMContexts if and only if we added new
+  // one above.
+  const auto maybeRemoveResettingIMContexts =
+      MakeScopeExit([self = RefPtr{this}, activeContext, index]() {
+        if (index != kNoIndex) {
+          return;
+        }
+        const auto newIndex = self->mResettingIMContexts.IndexOf(activeContext);
+        if (newIndex != kNoIndex) {
+          self->mResettingIMContexts.RemoveElementAt(newIndex);
+        }
+      });
 
   RefPtr<IMContextWrapper> kungFuDeathGrip(this);
   RefPtr<nsWindow> lastFocusedWindow(mLastFocusedWindow);
 
-  mPendingResettingIMContext = false;
+  mResetIMContextAfterCompositionEnd = false;
+  MOZ_LOG_FMT(gIMELog, LogLevel::Info,
+              "{}   MaybeResetIME() calling gtk_im_context_reset()...",
+              static_cast<void*>(this));
   gtk_im_context_reset(activeContext);
 
   // The last focused window might have been destroyed by a DOM event handler
@@ -1322,19 +1378,25 @@ void IMContextWrapper::ResetIME() {
   if (!lastFocusedWindow ||
       NS_WARN_IF(lastFocusedWindow != mLastFocusedWindow) ||
       lastFocusedWindow->Destroyed()) {
+    MOZ_LOG_FMT(gIMELog, LogLevel::Info,
+                "{}   MaybeResetIME() called gtk_im_context_reset() and "
+                "focused window is changed, "
+                "activeContext={}, mCompositionState={}, mIMEFocusState={}",
+                static_cast<void*>(this), static_cast<void*>(activeContext),
+                GetCompositionStateName(), mIMEFocusState);
     return;
   }
 
   nsAutoString compositionString;
   GetCompositionString(activeContext, compositionString);
 
-  MOZ_LOG(gIMELog, LogLevel::Debug,
-          ("0x%p   ResetIME() called gtk_im_context_reset(), "
-           "activeContext=0x%p, mCompositionState=%s, compositionString=%s, "
-           "mIMEFocusState=%s",
-           this, activeContext, GetCompositionStateName(),
-           NS_ConvertUTF16toUTF8(compositionString).get(),
-           ToString(mIMEFocusState).c_str()));
+  MOZ_LOG_FMT(gIMELog, LogLevel::Info,
+              "{}   MaybeResetIME() called gtk_im_context_reset(), "
+              "activeContext={}, mCompositionState={}, compositionString={}, "
+              "mIMEFocusState={}",
+              static_cast<void*>(this), static_cast<void*>(activeContext),
+              GetCompositionStateName(),
+              NS_ConvertUTF16toUTF8(compositionString).get(), mIMEFocusState);
 
   // XXX IIIMF (ATOK X3 which is one of the Language Engine of it is still
   //     used in Japan!) sends only "preedit_changed" signal with empty
@@ -1374,10 +1436,10 @@ nsresult IMContextWrapper::EndIMEComposition(nsWindow* aCaller) {
   // the request even if native IME will cause unexpected commit string.
   // So, we don't need to emulate commit or cancel composition with
   // proper composition events.
-  // XXX ResetIME() might not enough for finishing compositoin on some
-  //     environments.  We should emulate focus change too because some IMEs
-  //     may commit or cancel composition at blur.
-  ResetIME();
+  // XXX ReMaybeResetIMEsetIME() might not enough for finishing composition on
+  //     some environments.  We should emulate focus change too because some
+  //     IMEs may commit or cancel composition at blur.
+  MaybeResetIME(ResetIMEReason::Request);
 
   return NS_OK;
 }
@@ -1660,10 +1722,32 @@ void IMContextWrapper::NotifyIMEOfFocusChange(IMEFocusState aIMEFocusState) {
 
 void IMContextWrapper::OnSelectionChange(
     nsWindow* aCaller, const IMENotification& aIMENotification) {
-  const bool isSelectionRangeChanged =
-      mContentSelection.isNothing() ||
-      !aIMENotification.mSelectionChangeData.EqualsRange(
-          mContentSelection.ref());
+  const bool isSelectionRangeChanged = [&]() {
+    if (mContentSelection.isNothing()) [[unlikely]] {
+      return true;
+    }
+    // If the new range exactly matches with the caret in the composition
+    // string, we can treat the selection is not changed actually.
+    if (aIMENotification.mSelectionChangeData.EqualsRange(
+            mContentSelection.ref())) {
+      return false;
+    }
+    if (!EditorHasCompositionString()) {
+      return true;
+    }
+    // If there is composition string, we should treat that selection is not
+    // changed if there is no range or the new range is in the composition
+    // string because we will set new caret position at the next composition
+    // change and the web app does not intent to make the user to insert text to
+    // different place.
+    if (!aIMENotification.mSelectionChangeData.HasRange()) [[unlikely]] {
+      return false;
+    }
+    return aIMENotification.mSelectionChangeData.StartOffset() >=
+               mCompositionStart &&
+           aIMENotification.mSelectionChangeData.EndOffset() <=
+               mCompositionStart + mDispatchedCompositionString.Length();
+  }();
   mContentSelection =
       Some(ContentSelection(aIMENotification.mSelectionChangeData));
   const bool retrievedSurroundingSignalReceived =
@@ -1740,11 +1824,11 @@ void IMContextWrapper::OnSelectionChange(
     return;
   }
 
-  bool occurredBeforeComposition =
+  const bool occurredBeforeComposition =
       IsComposing() && !selectionChangeData.mOccurredDuringComposition &&
       !selectionChangeData.mCausedByComposition;
   if (occurredBeforeComposition) {
-    mPendingResettingIMContext = true;
+    mResetIMContextAfterCompositionEnd = true;
   }
 
   // When the selection change is caused by dispatching composition event,
@@ -1773,7 +1857,7 @@ void IMContextWrapper::OnSelectionChange(
     // have any content cache, so, it must not need the notification of
     // selection change.
     if (IsComposing() || retrievedSurroundingSignalReceived) {
-      ResetIME();
+      MaybeResetIME(ResetIMEReason::SelectionChange);
     }
   }
 
@@ -1884,8 +1968,8 @@ void IMContextWrapper::OnEndCompositionNative(GtkIMContext* aContext) {
     }
   }
 
-  if (mPendingResettingIMContext) {
-    ResetIME();
+  if (mResetIMContextAfterCompositionEnd) {
+    MaybeResetIME(ResetIMEReason::SelectionChange);
   }
 }
 
@@ -2392,9 +2476,9 @@ bool IMContextWrapper::MaybeDispatchKeyEventAsProcessedByIME(
              this));
     if (mComposingContext == oldComposingContext) {
       // Only when the context is still composing, we should call
-      // ResetIME() here.  Otherwise, it should've already been
+      // MaybeResetIME() here.  Otherwise, it should've already been
       // cleaned up.
-      ResetIME();
+      MaybeResetIME(ResetIMEReason::FocusChange);
     }
     return false;
   }
@@ -2591,6 +2675,24 @@ bool IMContextWrapper::DispatchCompositionChangeEvent(
       mCompositionStart + rangeArray->TargetClauseOffset();
   mCompositionTargetRange.mLength = rangeArray->TargetClauseLength();
 
+  // If the web content updates selection as-is at `compositionupdate`,
+  // `beforeinput` or `input` as-is, we should ignore it in OnSelectionChange().
+  // To check whether the range is actually changed, we need to update the
+  // normal selection range right now.
+  const uint32_t caretOffsetInCompositionString =
+      rangeArray->HasCaret() ? rangeArray->GetCaretPosition()
+                             : mDispatchedCompositionString.Length();
+  if (mContentSelection) {
+    mContentSelection->Collapse(mCompositionStart +
+                                caretOffsetInCompositionString);
+  } else {
+    mContentSelection.emplace(ContentSelection(
+        mCompositionStart + caretOffsetInCompositionString,
+        // OnSelectionChange() will assign the actual WritingMode. So, it should
+        // be fine to use the default writing mode temporarily.
+        WritingMode{}));
+  }
+
   RefPtr<nsWindow> lastFocusedWindow(mLastFocusedWindow);
   nsEventStatus status;
   rv = dispatcher->FlushPendingComposition(status);
@@ -2747,12 +2849,11 @@ bool IMContextWrapper::DispatchCompositionCommitEvent(
   if (!dispatcher) {
     MOZ_ASSERT(aCommitString);
     MOZ_ASSERT(!aCommitString->IsEmpty());
-    WidgetContentCommandEvent insertTextEvent(true, eContentCommandInsertText,
-                                              lastFocusedWindow);
-    insertTextEvent.mString.emplace(*aCommitString);
-    lastFocusedWindow->DispatchEvent(&insertTextEvent);
-
-    if (!insertTextEvent.mSucceeded) {
+    dispatcher = GetTextEventDispatcher();
+    MOZ_ASSERT(dispatcher);
+    const Result<bool, nsresult> insertTextResult =
+        dispatcher->DispatchInsertTextCommandEvent(*aCommitString);
+    if (insertTextResult.isErr()) [[unlikely]] {
       MOZ_LOG(gIMELog, LogLevel::Error,
               ("0x%p   DispatchCompositionChangeEvent(), FAILED, inserting "
                "text failed",
@@ -3205,13 +3306,8 @@ void IMContextWrapper::SetCursorPosition(GtkIMContext* aContext) {
   GdkRectangle area = rootWindow->DevicePixelsToGdkRectRoundOut(rect);
   gtk_im_context_set_cursor_location(aContext, &area);
 #ifdef MOZ_WAYLAND
-  if (GdkIsWaylandDisplay()) {
-    if (mOwnerWindow) {
-      GdkWindow* gdkWindow = mOwnerWindow->GetToplevelGdkWindow();
-      if (gdkWindow) {
-        gdk_window_invalidate_rect(gdkWindow, nullptr, false);
-      }
-    }
+  if (mOwnerWindow && mOwnerWindow->AsWayland()) {
+    mOwnerWindow->AsWayland()->ForceToplevelCommit();
   }
 #endif
 }
@@ -3418,21 +3514,22 @@ nsresult IMContextWrapper::DeleteText(GtkIMContext* aContext, int32_t aOffset,
       g_utf8_offset_to_pointer(utf8Str.get(), endInUTF8Characters);
 
   // Set selection to delete
-  WidgetSelectionEvent selectionEvent(true, eSetSelection, mLastFocusedWindow);
-
+  const RefPtr<TextEventDispatcher> dispatcher = GetTextEventDispatcher();
+  if (NS_WARN_IF(!dispatcher)) {
+    return NS_ERROR_FAILURE;
+  }
   nsDependentCSubstring utf8StrBeforeOffset(utf8Str, 0,
                                             charAtOffset - utf8Str.get());
-  selectionEvent.mOffset = NS_ConvertUTF8toUTF16(utf8StrBeforeOffset).Length();
+  const uint32_t offset = NS_ConvertUTF8toUTF16(utf8StrBeforeOffset).Length();
 
   nsDependentCSubstring utf8DeletingStr(utf8Str, utf8StrBeforeOffset.Length(),
                                         charAtEnd - charAtOffset);
-  selectionEvent.mLength = NS_ConvertUTF8toUTF16(utf8DeletingStr).Length();
+  const uint32_t length = NS_ConvertUTF8toUTF16(utf8DeletingStr).Length();
 
-  selectionEvent.mReversed = false;
-  selectionEvent.mExpandToClusterBoundary = false;
-  lastFocusedWindow->DispatchEvent(&selectionEvent);
+  const bool setSelectionSucceeded = dispatcher->DispatchSetSelectionEvent(
+      offset, length, ExpandToClusterBoundary::No);
 
-  if (!selectionEvent.mSucceeded || lastFocusedWindow != mLastFocusedWindow ||
+  if (!setSelectionSucceeded || lastFocusedWindow != mLastFocusedWindow ||
       lastFocusedWindow->Destroyed()) {
     MOZ_LOG(gIMELog, LogLevel::Error,
             ("0x%p   DeleteText(), FAILED, setting selection caused "
@@ -3452,12 +3549,10 @@ nsresult IMContextWrapper::DeleteText(GtkIMContext* aContext, int32_t aOffset,
   }
 
   // Delete the selection
-  WidgetContentCommandEvent contentCommandEvent(true, eContentCommandDelete,
-                                                mLastFocusedWindow);
-  mLastFocusedWindow->DispatchEvent(&contentCommandEvent);
+  const Result<bool, nsresult> deleteCommandResult =
+      dispatcher->DispatchContentCommandEvent(eContentCommandDelete);
 
-  if (!contentCommandEvent.mSucceeded ||
-      lastFocusedWindow != mLastFocusedWindow ||
+  if (deleteCommandResult.isErr() || lastFocusedWindow != mLastFocusedWindow ||
       lastFocusedWindow->Destroyed()) {
     MOZ_LOG(gIMELog, LogLevel::Error,
             ("0x%p   DeleteText(), FAILED, deleting the selection caused "

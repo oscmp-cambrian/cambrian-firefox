@@ -292,10 +292,16 @@ bool BaseCompiler::addInterruptCheck() {
   masm.branch32(Assembler::Equal,
                 Address(tmp, wasm::Instance::offsetOfInterrupt()), Imm32(0),
                 &ok);
-  trap(wasm::Trap::CheckInterrupt);
+  FaultingCodeRange fcr = trap(wasm::Trap::CheckInterrupt);
   masm.bind(&ok);
+
+  if (!fcr.isValid()) {
+    return false;
+  }
+
   // stackmap for: interrupt check
-  return createStackMap(Some(wasm::Trap::CheckInterrupt));
+  return createStackMap(Some(wasm::Trap::CheckInterrupt),
+                        CodeOffset(fcr.resumeOffset()));
 }
 
 void BaseCompiler::checkDivideByZero(RegI32 rhs) {
@@ -528,6 +534,47 @@ bool BaseCompiler::beginFunction() {
     return false;
   }
 
+  // GenerateFunctionPrologue pushes exactly one wasm::Frame's worth of
+  // stuff, and none of the values are GC pointers.  Hence:
+  const size_t frameWords = sizeof(Frame) / sizeof(void*);
+  if (!stackMapGenerator_.machineStackTracker.pushNonGCPointers(frameWords)) {
+    return false;
+  }
+
+  // The IndirectCallBadSig trap in the prologue fires when the caller's and
+  // callee's signatures differ, so the types and number of arguments specified
+  // by the callee's signature can't be trusted here.  About the best we can do
+  // is to create a map that matches the size of the callee's frame but marks no
+  // entries as being refs.  This seems reasonable given that IndirectCallBadSig
+  // doesn't resume.  The map must be created before any stack args are marked
+  // as refs.
+  CallIndirectId callIndirectId =
+      CallIndirectId::forFunc(codeMeta_, func_.index);
+  StackMap* badSigStackMap = nullptr;
+  if (compilerEnv_.debugEnabled() &&
+      callIndirectId.kind() != CallIndirectIdKind::None) {
+    ExitStubMapVector badSigExtras;
+    if (!stackMapGenerator_.generateStackmapEntriesForTrapExit(args,
+                                                               &badSigExtras)) {
+      return false;
+    }
+    // Ensure no refs get into the final badSigStackMap via badSigExtras, per
+    // comment above.
+    for (bool& b : badSigExtras) {
+      b = false;
+    }
+    // stackmap for: signature-mismatch trap in the checked call entry.  Per
+    // comment above, logic here assumes that the trap won't resume, hence the
+    // assertion.
+    const Trap trapKind = Trap::IndirectCallBadSig;
+    MOZ_ASSERT(!wasm::TrapMightResume(trapKind));
+    if (!stackMapGenerator_.createStackMap(Some(trapKind), badSigExtras,
+                                           HasDebugFrameWithLiveRefs::No, stk_,
+                                           &badSigStackMap)) {
+      return false;
+    }
+  }
+
   // Identify GC-managed pointers passed on the stack.
   for (ABIArgIter i(args, ABIKind::Wasm); !i.done(); i++) {
     ABIArg argLoc = *i;
@@ -536,23 +583,21 @@ bool BaseCompiler::beginFunction() {
       uint32_t offset = argLoc.offsetFromArgBase();
       MOZ_ASSERT(offset < inboundStackArgBytes);
       MOZ_ASSERT(offset % sizeof(void*) == 0);
-      stackMapGenerator_.machineStackTracker.setGCPointer(offset /
-                                                          sizeof(void*));
+      stackMapGenerator_.machineStackTracker.setGCPointer(
+          offset / sizeof(void*) + frameWords);
     }
   }
 
   perfSpewer_.startRecording();
   perfSpewer_.markStartOffset(masm.currentOffset());
   perfSpewer_.recordOffset(masm, "Prologue");
+  FaultingCodeRange badSigTrap;
   GenerateFunctionPrologue(
-      masm, CallIndirectId::forFunc(codeMeta_, func_.index),
+      masm, callIndirectId,
       compilerEnv_.mode() != CompileMode::Once ? Some(func_.index) : Nothing(),
-      &offsets_);
-
-  // GenerateFunctionPrologue pushes exactly one wasm::Frame's worth of
-  // stuff, and none of the values are GC pointers.  Hence:
-  if (!stackMapGenerator_.machineStackTracker.pushNonGCPointers(
-          sizeof(Frame) / sizeof(void*))) {
+      &offsets_, &badSigTrap);
+  if (badSigStackMap && badSigTrap.isValid() &&
+      !stackMaps_->add(badSigTrap.resumeOffset(), badSigStackMap)) {
     return false;
   }
 
@@ -581,28 +626,43 @@ bool BaseCompiler::beginFunction() {
   }
 
   // Generate a stack-overflow check and its associated stackmap.
-
   ExitStubMapVector extras;
-  StackMap* functionEntryStackMap;
-  if (!stackMapGenerator_.generateStackmapEntriesForTrapExit(args, &extras) ||
-      // stackmap for: stack overflow check
-      !stackMapGenerator_.createStackMap(Some(Trap::StackOverflow), extras,
-                                         HasDebugFrameWithLiveRefs::No, stk_,
-                                         &functionEntryStackMap)) {
+  if (!stackMapGenerator_.generateStackmapEntriesForTrapExit(args, &extras)) {
     return false;
   }
-
-  OutOfLineCode* oolStackOverflowTrap =
-      addOutOfLineCode(new (alloc_) OutOfLineTrap(
-          Trap::StackOverflow,
-          TrapSiteDesc(BytecodeOffset(func_.bytecodeOffset)), nullptr));
+  // This trap doesn't resume, so its stackmap is only needed for debug-mode
+  // checking.
+  StackMap* stackOverflowStackMap = nullptr;
+  if (compilerEnv_.debugEnabled() &&
+      // stackmap for: the stack overflow check
+      !stackMapGenerator_.createStackMap(Some(Trap::StackOverflow), extras,
+                                         HasDebugFrameWithLiveRefs::No, stk_,
+                                         &stackOverflowStackMap)) {
+    return false;
+  }
+  OutOfLineCode* oolStackOverflowTrap = addOutOfLineCode(new (
+      alloc_) OutOfLineTrap(Trap::StackOverflow,
+                            TrapSiteDesc(BytecodeOffset(func_.bytecodeOffset)),
+                            stackOverflowStackMap));
   if (!oolStackOverflowTrap) {
     return false;
   }
   fr.checkStack(ABINonArgReg0, ABINonArgReg1, oolStackOverflowTrap->entry());
 
+  // Generate an interrupt check and its associated stackmap.  Note this might
+  // not be the same as `stackOverflowStackMap` since the two trap kinds have
+  // different resumabilities.  This trap resumes, and the interrupt handler
+  // can GC, so this stackmap is needed whether or not we're compiling for
+  // debugging.
+  StackMap* checkInterruptStackMap;
+  // stackmap for: the interrupt check
+  if (!stackMapGenerator_.createStackMap(Some(Trap::CheckInterrupt), extras,
+                                         HasDebugFrameWithLiveRefs::No, stk_,
+                                         &checkInterruptStackMap)) {
+    return false;
+  }
   OutOfLineCode* oolInterruptTrap = addOutOfLineCode(new (alloc_) OutOfLineTrap(
-      Trap::CheckInterrupt, trapSiteDesc(), functionEntryStackMap));
+      Trap::CheckInterrupt, trapSiteDesc(), checkInterruptStackMap));
   if (!oolInterruptTrap) {
     return false;
   }
@@ -695,9 +755,10 @@ bool BaseCompiler::beginFunction() {
   fr.storeInstancePtr(InstanceReg);
 
   if (compilerEnv_.debugEnabled()) {
-    insertBreakablePoint(CallSiteKind::EnterFrame);
+    CodeOffset resumeOffset = insertBreakablePoint(CallSiteKind::EnterFrame);
     // stackmap for: debug: enter-frame breakpoint
-    if (!createStackMap(Nothing() /* stackmap pertains to a call */)) {
+    if (!createStackMap(Nothing() /* stackmap pertains to a call */,
+                        resumeOffset)) {
       return false;
     }
   }
@@ -730,7 +791,7 @@ bool BaseCompiler::endFunction() {
   JitSpew(JitSpew_Codegen, "# endFunction: start of function epilogue");
 
   // Always branch to returnLabel_.
-  masm.breakpoint();
+  masm.crash();
 
   // Patch the add in the prologue so that it checks against the correct
   // frame size. Flush the constant pool in case it needs to be patched.
@@ -757,17 +818,17 @@ bool BaseCompiler::endFunction() {
     // Store and reload the return value from DebugFrame::return so that
     // it can be clobbered, and/or modified by the debug trap.
     saveRegisterReturnValues(resultType);
-    insertBreakablePoint(CallSiteKind::Breakpoint);
+    CodeOffset resumeOffset = insertBreakablePoint(CallSiteKind::Breakpoint);
     // stackmap for: debug: return-point breakpoint
     if (!createStackMap(Nothing() /* stackmap pertains to a call */,
-                        HasDebugFrameWithLiveRefs::Maybe)) {
+                        resumeOffset, HasDebugFrameWithLiveRefs::Maybe)) {
       return false;
     }
 
-    insertBreakablePoint(CallSiteKind::LeaveFrame);
+    resumeOffset = insertBreakablePoint(CallSiteKind::LeaveFrame);
     // stackmap for: debug: leave-frame breakpoint
     if (!createStackMap(Nothing() /* stackmap pertains to a call */,
-                        HasDebugFrameWithLiveRefs::Maybe)) {
+                        resumeOffset, HasDebugFrameWithLiveRefs::Maybe)) {
       return false;
     }
 
@@ -805,8 +866,8 @@ bool BaseCompiler::endFunction() {
 
   offsets_.end = masm.currentOffset();
 
-  if (!fr.checkStackHeight()) {
-    return decoder_.fail(decoder_.beginOffset(), "stack frame is too large");
+  if (!checkStackHeight()) {
+    return false;
   }
 
   perfSpewer_.endRecording();
@@ -845,7 +906,7 @@ bool BaseCompiler::endFunction() {
 //     SymbolicAddress::HandleDebugTrap.  This contains the detailed logic
 //     needed to handle the breakpoint.
 
-void BaseCompiler::insertBreakablePoint(CallSiteKind kind) {
+CodeOffset BaseCompiler::insertBreakablePoint(CallSiteKind kind) {
   MOZ_ASSERT(!deadCode_);
 
   // A sync() must happen before this. The debug stub does not save all live
@@ -875,6 +936,9 @@ void BaseCompiler::insertBreakablePoint(CallSiteKind kind) {
   //
   // The conditional call goes to a stub attached to the function that performs
   // further filtering before calling the breakpoint handler.
+
+  CodeOffset resumeOffset;
+
 #if defined(JS_CODEGEN_X64)
   // REX 83 MODRM OFFS IB
   static_assert(Instance::offsetOfDebugStub() < 128);
@@ -887,9 +951,8 @@ void BaseCompiler::insertBreakablePoint(CallSiteKind kind) {
   masm.j(Assembler::Zero, &L);
 
   // E8 OFFS OFFS OFFS OFFS
-  masm.call(&perFunctionDebugStub_);
-  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind),
-              CodeOffset(masm.currentOffset()));
+  resumeOffset = masm.call(&perFunctionDebugStub_);
+  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind), resumeOffset);
 
   // Branch destination
   MOZ_ASSERT_IF(!masm.oom(), masm.currentOffset() == uint32_t(L.offset()));
@@ -905,9 +968,8 @@ void BaseCompiler::insertBreakablePoint(CallSiteKind kind) {
   masm.j(Assembler::Zero, &L);
 
   // E8 OFFS OFFS OFFS OFFS
-  masm.call(&perFunctionDebugStub_);
-  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind),
-              CodeOffset(masm.currentOffset()));
+  resumeOffset = masm.call(&perFunctionDebugStub_);
+  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind), resumeOffset);
 
   // Branch destination
   MOZ_ASSERT_IF(!masm.oom(), masm.currentOffset() == uint32_t(L.offset()));
@@ -919,28 +981,30 @@ void BaseCompiler::insertBreakablePoint(CallSiteKind kind) {
            MemOperand(Address(InstanceReg, Instance::offsetOfDebugStub())));
   masm.Cbz(tmp, &L);
   masm.Bl(&perFunctionDebugStub_);
-  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind),
-              CodeOffset(masm.currentOffset()));
+  resumeOffset = CodeOffset(masm.currentOffset());
+  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind), resumeOffset);
   masm.bind(&L);
 #elif defined(JS_CODEGEN_ARM)
   ScratchPtr scratch(*this);
   masm.loadPtr(Address(InstanceReg, Instance::offsetOfDebugStub()), scratch);
   masm.ma_orr(scratch, scratch, SetCC);
   masm.ma_bl(&perFunctionDebugStub_, Assembler::NonZero);
-  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind),
-              CodeOffset(masm.currentOffset()));
+  resumeOffset = CodeOffset(masm.currentOffset());
+  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind), resumeOffset);
 #elif defined(JS_CODEGEN_LOONG64) || defined(JS_CODEGEN_MIPS64) || \
     defined(JS_CODEGEN_RISCV64)
   ScratchPtr scratch(*this);
   Label L;
   masm.loadPtr(Address(InstanceReg, Instance::offsetOfDebugStub()), scratch);
   masm.branchPtr(Assembler::Equal, scratch, ImmWord(0), &L);
-  const CodeOffset retAddr = masm.call(&perFunctionDebugStub_);
-  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind), retAddr);
+  resumeOffset = masm.call(&perFunctionDebugStub_);
+  masm.append(CallSiteDesc(iter_.lastOpcodeOffset(), kind), resumeOffset);
   masm.bind(&L);
 #else
   MOZ_CRASH("BaseCompiler platform hook: insertBreakablePoint");
 #endif
+
+  return resumeOffset;
 }
 
 void BaseCompiler::insertPerFunctionDebugStub() {
@@ -1024,7 +1088,7 @@ void BaseCompiler::insertPerFunctionDebugStub() {
 
   // Jump to the per-module debug stub, which calls onwards to C++ land.
   masm.bind(&L);
-  masm.jump(Address(InstanceReg, Instance::offsetOfDebugStub()));
+  masm.tailJump(Address(InstanceReg, Instance::offsetOfDebugStub()));
 }
 
 void BaseCompiler::saveRegisterReturnValues(const ResultType& resultType) {
@@ -1687,10 +1751,10 @@ bool BaseCompiler::insertDebugCollapseFrame() {
     return true;
   }
 
-  insertBreakablePoint(CallSiteKind::CollapseFrame);
+  CodeOffset resumeOffset = insertBreakablePoint(CallSiteKind::CollapseFrame);
   // stackmap for: debug: collapse-frame breakpoint
   return createStackMap(Nothing() /* stackmap pertains to a call */,
-                        HasDebugFrameWithLiveRefs::Maybe);
+                        resumeOffset, HasDebugFrameWithLiveRefs::Maybe);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1714,10 +1778,10 @@ void BaseCompiler::endCall(FunctionCall& call, size_t stackSpace) {
 
   if (call.restoreState == RestoreState::All) {
     fr.loadInstancePtr(InstanceReg);
-    masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+    masm.loadWasmPinnedRegsFromInstance();
     masm.switchToWasmInstanceRealm(ABINonArgReturnReg0, ABINonArgReturnReg1);
   } else if (call.restoreState == RestoreState::PinnedRegs) {
-    masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+    masm.loadWasmPinnedRegsFromInstance();
   }
 }
 
@@ -2138,14 +2202,23 @@ bool BaseCompiler::callIndirect(uint32_t funcTypeIndex, uint32_t tableIndex,
   }
   nullCheckFailed = nullref->entry();
 #endif
+
+  FaultingCodeRange fcr;
   if (!tailCall) {
-    masm.wasmCallIndirect(desc, callee, nullCheckFailed, fastCallOffset,
-                          slowCallOffset);
+    fcr = masm.wasmCallIndirect(desc, callee, nullCheckFailed, fastCallOffset,
+                                slowCallOffset);
   } else {
     ReturnCallAdjustmentInfo retCallInfo = BuildReturnCallAdjustmentInfo(
         this->funcType(), (*codeMeta_.types)[funcTypeIndex].funcType());
-    masm.wasmReturnCallIndirect(desc, callee, nullCheckFailed, retCallInfo);
+    fcr =
+        masm.wasmReturnCallIndirect(desc, callee, nullCheckFailed, retCallInfo);
   }
+  if (compilerEnv_.debugEnabled() && fcr.isValid() &&
+      !createStackMap(Some(Trap::IndirectCallToNull), fcr,
+                      HasDebugFrameWithLiveRefs::Maybe)) {
+    return false;
+  }
+
   return true;
 }
 
@@ -2259,11 +2332,19 @@ bool BaseCompiler::callRef(const Stk& calleeRef, const FunctionCall& call,
     MOZ_ASSERT(callRefIndex.isNothing());
   }
 
-  masm.wasmCallRef(desc, callee, fastCallOffset, slowCallOffset);
+  StackMap* debugStackMap;
+  if (!createDebugOnlyStackMapForNonResumingTrap(&debugStackMap,
+                                                 Trap::IndirectCallToNull)) {
+    return false;
+  }
+  BaselineStackMapRegistry stackMapRegistry(stackMaps_);
+
+  masm.wasmCallRef(desc, callee, fastCallOffset, slowCallOffset, debugStackMap,
+                   debugStackMap ? &stackMapRegistry : nullptr);
   return true;
 }
 
-void BaseCompiler::returnCallRef(const Stk& calleeRef, const FunctionCall& call,
+bool BaseCompiler::returnCallRef(const Stk& calleeRef, const FunctionCall& call,
                                  const FuncType& funcType) {
   CallSiteDesc desc(bytecodeOffset(), CallSiteKind::FuncRef);
   CalleeDesc callee = CalleeDesc::wasmFuncRef();
@@ -2271,7 +2352,17 @@ void BaseCompiler::returnCallRef(const Stk& calleeRef, const FunctionCall& call,
   loadRef(calleeRef, RegRef(WasmCallRefReg));
   ReturnCallAdjustmentInfo retCallInfo =
       BuildReturnCallAdjustmentInfo(this->funcType(), funcType);
-  masm.wasmReturnCallRef(desc, callee, retCallInfo);
+
+  StackMap* debugStackMap;
+  if (!createDebugOnlyStackMapForNonResumingTrap(&debugStackMap,
+                                                 Trap::IndirectCallToNull)) {
+    return false;
+  }
+  BaselineStackMapRegistry stackMapRegistry(stackMaps_);
+
+  masm.wasmReturnCallRef(desc, callee, retCallInfo, debugStackMap,
+                         debugStackMap ? &stackMapRegistry : nullptr);
+  return true;
 }
 
 // Precondition: sync()
@@ -2886,18 +2977,24 @@ void BaseCompiler::convertI64ToF64(RegI64 src, bool isUnsigned, RegF64 dest,
 //
 // Global variable access.
 
-Address BaseCompiler::addressOfGlobalVar(const GlobalDesc& global, RegPtr tmp) {
+Address BaseCompiler::GlobalVarAddress::init(BaseCompiler& bc,
+                                             const GlobalDesc& global) {
   uint32_t globalToInstanceOffset = Instance::offsetInData(global.offset());
 #ifdef RABALDR_PIN_INSTANCE
-  movePtr(RegPtr(InstanceReg), tmp);
+  Register instance = InstanceReg;
 #else
-  fr.loadInstancePtr(tmp);
+  tmp_.emplace(bc);
+  bc.fr.loadInstancePtr(*tmp_);
+  Register instance = *tmp_;
 #endif
   if (global.isIndirect()) {
-    masm.loadPtr(Address(tmp, globalToInstanceOffset), tmp);
-    return Address(tmp, 0);
+    if (tmp_.isNothing()) {
+      tmp_.emplace(bc);
+    }
+    bc.masm.loadPtr(Address(instance, globalToInstanceOffset), *tmp_);
+    return Address(*tmp_, 0);
   }
-  return Address(tmp, globalToInstanceOffset);
+  return Address(instance, globalToInstanceOffset);
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -3960,8 +4057,13 @@ void BaseCompiler::emitBranchSetup(BranchState* b) {
           break;
         }
         case ValType::I64: {
-          pop2xI64(&b->i64.lhs, &b->i64.rhs);
-          b->i64.rhsImm = false;
+          if (popConst(&b->i64.imm)) {
+            b->i64.lhs = popI64();
+            b->i64.rhsImm = true;
+          } else {
+            pop2xI64(&b->i64.lhs, &b->i64.rhs);
+            b->i64.rhsImm = false;
+          }
           break;
         }
         case ValType::F32: {
@@ -5876,7 +5978,9 @@ bool BaseCompiler::emitReturnCallRef() {
   }
 
   const Stk& callee = peek(0);
-  returnCallRef(callee, baselineCall, funcType);
+  if (!returnCallRef(callee, baselineCall, funcType)) {
+    return false;
+  }
 
   MOZ_ASSERT(stackMapGenerator_.framePushedExcludingOutboundCallArgs.isSome());
   stackMapGenerator_.framePushedExcludingOutboundCallArgs.reset();
@@ -6168,24 +6272,42 @@ bool BaseCompiler::emitSetOrTeeLocal(uint32_t slot) {
   bceLocalIsUpdated(slot);
   switch (locals_[slot].kind()) {
     case ValType::I32: {
-      RegI32 rv = popI32();
-      syncLocal(slot);
-      fr.storeLocalI32(rv, localFromSlot(slot, MIRType::Int32));
-      if (isSetLocal) {
-        freeI32(rv);
+      int32_t c;
+      if (popConst(&c)) {
+        syncLocal(slot);
+        fr.storeLocalI32(Imm32(c), localFromSlot(slot, MIRType::Int32));
+        if (!isSetLocal) {
+          pushI32(c);
+        }
       } else {
-        pushI32(rv);
+        RegI32 rv = popI32();
+        syncLocal(slot);
+        fr.storeLocalI32(rv, localFromSlot(slot, MIRType::Int32));
+        if (isSetLocal) {
+          freeI32(rv);
+        } else {
+          pushI32(rv);
+        }
       }
       break;
     }
     case ValType::I64: {
-      RegI64 rv = popI64();
-      syncLocal(slot);
-      fr.storeLocalI64(rv, localFromSlot(slot, MIRType::Int64));
-      if (isSetLocal) {
-        freeI64(rv);
+      int64_t c;
+      if (popConst(&c)) {
+        syncLocal(slot);
+        fr.storeLocalI64(Imm64(c), localFromSlot(slot, MIRType::Int64));
+        if (!isSetLocal) {
+          pushI64(c);
+        }
       } else {
-        pushI64(rv);
+        RegI64 rv = popI64();
+        syncLocal(slot);
+        fr.storeLocalI64(rv, localFromSlot(slot, MIRType::Int64));
+        if (isSetLocal) {
+          freeI64(rv);
+        } else {
+          pushI64(rv);
+        }
       }
       break;
     }
@@ -6304,44 +6426,38 @@ bool BaseCompiler::emitGetGlobal() {
   switch (global.type().kind()) {
     case ValType::I32: {
       RegI32 rv = needI32();
-      ScratchPtr tmp(*this);
-      masm.load32(addressOfGlobalVar(global, tmp), rv);
+      masm.load32(GlobalVarAddress(*this, global), rv);
       pushI32(rv);
       break;
     }
     case ValType::I64: {
       RegI64 rv = needI64();
-      ScratchPtr tmp(*this);
-      masm.load64(addressOfGlobalVar(global, tmp), rv);
+      masm.load64(GlobalVarAddress(*this, global), rv);
       pushI64(rv);
       break;
     }
     case ValType::F32: {
       RegF32 rv = needF32();
-      ScratchPtr tmp(*this);
-      masm.loadFloat32(addressOfGlobalVar(global, tmp), rv);
+      masm.loadFloat32(GlobalVarAddress(*this, global), rv);
       pushF32(rv);
       break;
     }
     case ValType::F64: {
       RegF64 rv = needF64();
-      ScratchPtr tmp(*this);
-      masm.loadDouble(addressOfGlobalVar(global, tmp), rv);
+      masm.loadDouble(GlobalVarAddress(*this, global), rv);
       pushF64(rv);
       break;
     }
     case ValType::Ref: {
       RegRef rv = needRef();
-      ScratchPtr tmp(*this);
-      masm.loadPtr(addressOfGlobalVar(global, tmp), rv);
+      masm.loadPtr(GlobalVarAddress(*this, global), rv);
       pushRef(rv);
       break;
     }
 #ifdef ENABLE_JIT_SIMD
     case ValType::V128: {
       RegV128 rv = needV128();
-      ScratchPtr tmp(*this);
-      masm.loadUnalignedSimd128(addressOfGlobalVar(global, tmp), rv);
+      masm.loadUnalignedSimd128(GlobalVarAddress(*this, global), rv);
       pushV128(rv);
       break;
     }
@@ -6369,40 +6485,32 @@ bool BaseCompiler::emitSetGlobal() {
   switch (global.type().kind()) {
     case ValType::I32: {
       RegI32 rv = popI32();
-      ScratchPtr tmp(*this);
-      masm.store32(rv, addressOfGlobalVar(global, tmp));
+      masm.store32(rv, GlobalVarAddress(*this, global));
       freeI32(rv);
       break;
     }
     case ValType::I64: {
       RegI64 rv = popI64();
-      ScratchPtr tmp(*this);
-      masm.store64(rv, addressOfGlobalVar(global, tmp));
+      masm.store64(rv, GlobalVarAddress(*this, global));
       freeI64(rv);
       break;
     }
     case ValType::F32: {
       RegF32 rv = popF32();
-      ScratchPtr tmp(*this);
-      masm.storeFloat32(rv, addressOfGlobalVar(global, tmp));
+      masm.storeFloat32(rv, GlobalVarAddress(*this, global));
       freeF32(rv);
       break;
     }
     case ValType::F64: {
       RegF64 rv = popF64();
-      ScratchPtr tmp(*this);
-      masm.storeDouble(rv, addressOfGlobalVar(global, tmp));
+      masm.storeDouble(rv, GlobalVarAddress(*this, global));
       freeF64(rv);
       break;
     }
     case ValType::Ref: {
       RegPtr valueAddr(PreBarrierReg);
       needPtr(valueAddr);
-      {
-        ScratchPtr tmp(*this);
-        masm.computeEffectiveAddress(addressOfGlobalVar(global, tmp),
-                                     valueAddr);
-      }
+      masm.computeEffectiveAddress(GlobalVarAddress(*this, global), valueAddr);
       RegRef rv = popRef();
       // emitBarrieredStore preserves rv
       if (!emitBarrieredStore(Nothing(), valueAddr, rv, PreBarrierKind::Normal,
@@ -6415,8 +6523,7 @@ bool BaseCompiler::emitSetGlobal() {
 #ifdef ENABLE_JIT_SIMD
     case ValType::V128: {
       RegV128 rv = popV128();
-      ScratchPtr tmp(*this);
-      masm.storeUnalignedSimd128(rv, addressOfGlobalVar(global, tmp));
+      masm.storeUnalignedSimd128(rv, GlobalVarAddress(*this, global));
       freeV128(rv);
       break;
     }
@@ -6621,10 +6728,20 @@ void BaseCompiler::emitCompareI64(Assembler::Condition compareOp,
     return;
   }
 
+  int64_t c;
+  if (popConst(&c)) {
+    RegI64 rs0 = popI64();
+    RegI32 rd(fromI64(rs0));
+    masm.cmp64Set(compareOp, rs0, Imm64(c), rd);
+    freeI64Except(rs0, rd);
+    pushI32(rd);
+    return;
+  }
+
   RegI64 rs0, rs1;
   pop2xI64(&rs0, &rs1);
   RegI32 rd(fromI64(rs0));
-  cmp64Set(compareOp, rs0, rs1, rd);
+  masm.cmp64Set(compareOp, rs0, rs1, rd);
   freeI64(rs1);
   freeI64Except(rs0, rd);
   pushI32(rd);
@@ -7814,10 +7931,26 @@ void BaseCompiler::SignalNullCheck::emitNullCheck(BaseCompiler* bc, RegRef rp) {
 /* static */
 void BaseCompiler::SignalNullCheck::emitTrapSite(BaseCompiler* bc,
                                                  FaultingCodeRange fcr,
-                                                 TrapMachineInsn tmi) {
+                                                 TrapMachineInsn tmi,
+                                                 StackMap* debugOnlyStackMap) {
   MacroAssembler& masm = bc->masm;
   masm.appendAndVerify(wasm::Trap::NullPointerDereference, tmi, fcr,
                        bc->trapSiteDesc());
+  if (MOZ_UNLIKELY(debugOnlyStackMap) && fcr.isValid()) {
+    MOZ_ASSERT(bc->compilerEnv_.debugEnabled());
+    masm.propagateOOM(
+        bc->stackMaps_->add(fcr.resumeOffset(), debugOnlyStackMap));
+  }
+}
+
+/* static */
+StackMap*
+BaseCompiler::SignalNullCheck::createDebugOnlyStackMapForNonResumingTrap(
+    BaseCompiler* bc, Trap kind) {
+  StackMap* debugOnlyStackMap = nullptr;
+  bc->masm.propagateOOM(
+      bc->createDebugOnlyStackMapForNonResumingTrap(&debugOnlyStackMap, kind));
+  return debugOnlyStackMap;
 }
 
 template <typename NullCheckPolicy>
@@ -7827,7 +7960,8 @@ RegPtr BaseCompiler::emitGcArrayGetData(RegRef rp) {
   RegPtr rdata = needPtr();
   FaultingCodeRange fcr =
       masm.loadPtr(Address(rp, WasmArrayObject::offsetOfData()), rdata);
-  NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord());
+  NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord(),
+                                nullptr);
   return rdata;
 }
 
@@ -7835,11 +7969,15 @@ template <typename NullCheckPolicy>
 RegI32 BaseCompiler::emitGcArrayGetNumElements(RegRef rp) {
   // `rp` points at a WasmArrayObject.  Return a reg holding the value of its
   // `numElements_` field.
+  StackMap* debugOnlyStackMap =
+      NullCheckPolicy::createDebugOnlyStackMapForNonResumingTrap(
+          this, Trap::NullPointerDereference);
   STATIC_ASSERT_WASMARRAYELEMENTS_NUMELEMENTS_IS_U32;
   RegI32 numElements = needI32();
   FaultingCodeRange fcr = masm.load32(
       Address(rp, WasmArrayObject::offsetOfNumElements()), numElements);
-  NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load32);
+  NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load32,
+                                debugOnlyStackMap);
   return numElements;
 }
 
@@ -7853,6 +7991,12 @@ void BaseCompiler::emitGcArrayBoundsCheck(RegI32 index, RegI32 numElements) {
 template <typename T, typename NullCheckPolicy>
 void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
                              const T& src) {
+  // Trap::NullPointerDereference needs to match what
+  // NullCheckPolicy::emitTrapSite creates.
+  StackMap* debugOnlyStackMap =
+      NullCheckPolicy::createDebugOnlyStackMapForNonResumingTrap(
+          this, Trap::NullPointerDereference);
+
   switch (type.kind()) {
     case StorageType::I8: {
       MOZ_ASSERT(wideningOp != FieldWideningOp::None);
@@ -7863,7 +8007,8 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       } else {
         fcr = masm.load8SignExtend(src, r);
       }
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load8);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load8,
+                                    debugOnlyStackMap);
       pushI32(r);
       break;
     }
@@ -7876,7 +8021,8 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       } else {
         fcr = masm.load16SignExtend(src, r);
       }
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load16);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load16,
+                                    debugOnlyStackMap);
       pushI32(r);
       break;
     }
@@ -7884,7 +8030,8 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       MOZ_ASSERT(wideningOp == FieldWideningOp::None);
       RegI32 r = needI32();
       FaultingCodeRange fcr = masm.load32(src, r);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load32);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load32,
+                                    debugOnlyStackMap);
       pushI32(r);
       break;
     }
@@ -7893,11 +8040,14 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       RegI64 r = needI64();
 #ifdef JS_64BIT
       FaultingCodeRange fcr = masm.load64(src, r);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load64);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load64,
+                                    debugOnlyStackMap);
 #else
       FaultingCodeRangePair fcrp = masm.load64(src, r);
-      NullCheckPolicy::emitTrapSite(this, fcrp.first, TrapMachineInsn::Load32);
-      NullCheckPolicy::emitTrapSite(this, fcrp.second, TrapMachineInsn::Load32);
+      NullCheckPolicy::emitTrapSite(this, fcrp.first, TrapMachineInsn::Load32,
+                                    debugOnlyStackMap);
+      NullCheckPolicy::emitTrapSite(this, fcrp.second, TrapMachineInsn::Load32,
+                                    debugOnlyStackMap);
 #endif
       pushI64(r);
       break;
@@ -7906,7 +8056,8 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       MOZ_ASSERT(wideningOp == FieldWideningOp::None);
       RegF32 r = needF32();
       FaultingCodeRange fcr = masm.loadFloat32(src, r);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load32);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load32,
+                                    debugOnlyStackMap);
       pushF32(r);
       break;
     }
@@ -7914,7 +8065,8 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       MOZ_ASSERT(wideningOp == FieldWideningOp::None);
       RegF64 r = needF64();
       FaultingCodeRange fcr = masm.loadDouble(src, r);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load64);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load64,
+                                    debugOnlyStackMap);
       pushF64(r);
       break;
     }
@@ -7923,7 +8075,8 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       MOZ_ASSERT(wideningOp == FieldWideningOp::None);
       RegV128 r = needV128();
       FaultingCodeRange fcr = masm.loadUnalignedSimd128(src, r);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load128);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Load128,
+                                    debugOnlyStackMap);
       pushV128(r);
       break;
     }
@@ -7932,7 +8085,8 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
       MOZ_ASSERT(wideningOp == FieldWideningOp::None);
       RegRef r = needRef();
       FaultingCodeRange fcr = masm.loadPtr(src, r);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord());
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord(),
+                                    debugOnlyStackMap);
       pushRef(r);
       break;
     }
@@ -7945,48 +8099,62 @@ void BaseCompiler::emitGcGet(StorageType type, FieldWideningOp wideningOp,
 template <typename T, typename NullCheckPolicy>
 void BaseCompiler::emitGcSetScalar(const T& dst, StorageType type,
                                    AnyReg value) {
+  // Trap::NullPointerDereference needs to match what
+  // NullCheckPolicy::emitTrapSite creates.
+  StackMap* debugOnlyStackMap =
+      NullCheckPolicy::createDebugOnlyStackMapForNonResumingTrap(
+          this, Trap::NullPointerDereference);
+
   switch (type.kind()) {
     case StorageType::I8: {
       FaultingCodeRange fcr = masm.store8(value.i32(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store8);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store8,
+                                    debugOnlyStackMap);
       break;
     }
     case StorageType::I16: {
       FaultingCodeRange fcr = masm.store16(value.i32(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store16);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store16,
+                                    debugOnlyStackMap);
       break;
     }
     case StorageType::I32: {
       FaultingCodeRange fcr = masm.store32(value.i32(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store32);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store32,
+                                    debugOnlyStackMap);
       break;
     }
     case StorageType::I64: {
 #ifdef JS_64BIT
       FaultingCodeRange fcr = masm.store64(value.i64(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store64);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store64,
+                                    debugOnlyStackMap);
 #else
       FaultingCodeRangePair fcrp = masm.store64(value.i64(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcrp.first, TrapMachineInsn::Store32);
-      NullCheckPolicy::emitTrapSite(this, fcrp.second,
-                                    TrapMachineInsn::Store32);
+      NullCheckPolicy::emitTrapSite(this, fcrp.first, TrapMachineInsn::Store32,
+                                    debugOnlyStackMap);
+      NullCheckPolicy::emitTrapSite(this, fcrp.second, TrapMachineInsn::Store32,
+                                    debugOnlyStackMap);
 #endif
       break;
     }
     case StorageType::F32: {
       FaultingCodeRange fcr = masm.storeFloat32(value.f32(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store32);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store32,
+                                    debugOnlyStackMap);
       break;
     }
     case StorageType::F64: {
       FaultingCodeRange fcr = masm.storeDouble(value.f64(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store64);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store64,
+                                    debugOnlyStackMap);
       break;
     }
 #ifdef ENABLE_JIT_SIMD
     case StorageType::V128: {
       FaultingCodeRange fcr = masm.storeUnalignedSimd128(value.v128(), dst);
-      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store128);
+      NullCheckPolicy::emitTrapSite(this, fcr, TrapMachineInsn::Store128,
+                                    debugOnlyStackMap);
       break;
     }
 #endif
@@ -8308,7 +8476,13 @@ bool BaseCompiler::emitStructGet(FieldWideningOp wideningOp) {
     RegPtr outlineBase = needPtr();
     FaultingCodeRange fcr =
         masm.loadPtr(Address(object, path.ilOffset()), outlineBase);
-    SignalNullCheck::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord());
+    SignalNullCheck::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord(),
+                                  nullptr);
+    if (compilerEnv_.debugEnabled() && fcr.isValid() &&
+        !createStackMap(Some(Trap::NullPointerDereference), fcr,
+                        HasDebugFrameWithLiveRefs::Maybe)) {
+      return false;
+    }
     // Load the value
     emitGcGet<Address, NoNullCheck>(fieldType, wideningOp,
                                     Address(outlineBase, path.oolOffset()));
@@ -8362,7 +8536,13 @@ bool BaseCompiler::emitStructSet() {
     // the offset where the OOL pointer is stored.  Hence `path.ilOffset()`.
     FaultingCodeRange fcr =
         masm.loadPtr(Address(object, path.ilOffset()), outlineBase);
-    SignalNullCheck::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord());
+    SignalNullCheck::emitTrapSite(this, fcr, TrapMachineInsnForLoadWord(),
+                                  nullptr);
+    if (compilerEnv_.debugEnabled() && fcr.isValid() &&
+        !createStackMap(Some(Trap::NullPointerDereference), fcr,
+                        HasDebugFrameWithLiveRefs::Maybe)) {
+      return false;
+    }
     // Consumes `value`. `object` is unchanged by this call.
     if (!emitGcStructSet<NoNullCheck>(object, outlineBase, path.oolOffset(),
                                       fieldType, value,
@@ -9072,8 +9252,13 @@ bool BaseCompiler::emitArrayFill() {
     MOZ_ASSERT(RegI32(scratch) != arrayNumElements);
     MOZ_ASSERT(RegI32(scratch) != index);
     MOZ_ASSERT(RegI32(scratch) != numElements);
-    masm.wasmBoundsCheckRange32(index, numElements, arrayNumElements, scratch,
-                                trapSiteDesc());
+    FaultingCodeRange fcr = masm.wasmBoundsCheckRange32(
+        index, numElements, arrayNumElements, scratch, trapSiteDesc());
+    if (compilerEnv_.debugEnabled() && fcr.isValid() &&
+        !createStackMap(Some(Trap::OutOfBounds), fcr,
+                        HasDebugFrameWithLiveRefs::Maybe)) {
+      return false;
+    }
   }
   // 3: arrayNumElements index numElements
 
@@ -9552,6 +9737,10 @@ static void MulI64x2(MacroAssembler& masm, RegV128 rs, RegV128 rsd,
                      RegV128 temp1, RegV128 temp2) {
   masm.mulInt64x2(rsd, rs, rsd, temp1, temp2);
 }
+#  elif defined(JS_CODEGEN_LOONG64)
+static void MulI64x2(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.mulInt64x2(rsd, rs, rsd);
+}
 #  endif
 
 static void MulF64x2(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
@@ -9607,6 +9796,38 @@ static void PMaxF64x2(MacroAssembler& masm, RegV128 rsd, RegV128 rs,
   masm.pseudoMaxFloat64x2(rsd, rs);
 }
 #  elif defined(JS_CODEGEN_ARM64)
+static void MinF32x4(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.minFloat32x4(rs, rsd);
+}
+
+static void MinF64x2(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.minFloat64x2(rs, rsd);
+}
+
+static void MaxF32x4(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.maxFloat32x4(rs, rsd);
+}
+
+static void MaxF64x2(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.maxFloat64x2(rs, rsd);
+}
+
+static void PMinF32x4(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.pseudoMinFloat32x4(rs, rsd);
+}
+
+static void PMinF64x2(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.pseudoMinFloat64x2(rs, rsd);
+}
+
+static void PMaxF32x4(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.pseudoMaxFloat32x4(rs, rsd);
+}
+
+static void PMaxF64x2(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
+  masm.pseudoMaxFloat64x2(rs, rsd);
+}
+#  elif defined(JS_CODEGEN_LOONG64)
 static void MinF32x4(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
   masm.minFloat32x4(rs, rsd);
 }
@@ -9721,6 +9942,16 @@ static void CmpI64x2ForOrdering(MacroAssembler& masm, Assembler::Condition cond,
                                 RegV128 rs, RegV128 rsd, RegV128 temp1,
                                 RegV128 temp2) {
   masm.compareForOrderingInt64x2(cond, rsd, rs, rsd, temp1, temp2);
+}
+#  elif defined(JS_CODEGEN_LOONG64)
+static void CmpI64x2ForEquality(MacroAssembler& masm, Assembler::Condition cond,
+                                RegV128 rs, RegV128 rsd) {
+  masm.compareInt64x2(cond, rs, rsd);
+}
+
+static void CmpI64x2ForOrdering(MacroAssembler& masm, Assembler::Condition cond,
+                                RegV128 rs, RegV128 rsd) {
+  masm.compareInt64x2(cond, rs, rsd);
 }
 #  else
 static void CmpI64x2ForEquality(MacroAssembler& masm, Assembler::Condition cond,
@@ -9929,7 +10160,7 @@ static void ShiftRightUI64x2(MacroAssembler& masm, RegI32 rs, RegV128 rsd,
   ShiftOpMask(masm, SimdOp::I64x2ShrU, rs, temp);
   masm.unsignedRightShiftInt64x2(temp, rsd);
 }
-#  elif defined(JS_CODEGEN_ARM64)
+#  elif defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_LOONG64)
 static void ShiftLeftI8x16(MacroAssembler& masm, RegI32 rs, RegV128 rsd,
                            RegI32 temp) {
   ShiftOpMask(masm, SimdOp::I8x16Shl, rs, temp);
@@ -10127,6 +10358,10 @@ static void WidenHighUI32x4(MacroAssembler& masm, RegV128 rs, RegV128 rd) {
 static void PopcntI8x16(MacroAssembler& masm, RegV128 rs, RegV128 rd) {
   masm.popcntInt8x16(rs, rd);
 }
+#  elif defined(JS_CODEGEN_LOONG64)
+static void PopcntI8x16(MacroAssembler& masm, RegV128 rs, RegV128 rd) {
+  masm.popcntInt8x16(rs, rd);
+}
 #  else
 static void PopcntI8x16(MacroAssembler& masm, RegV128 rs, RegV128 rd,
                         RegV128 temp) {
@@ -10301,6 +10536,22 @@ static void BitmaskI64x2(MacroAssembler& masm, RegV128 rs, RegI32 rd,
                          RegV128 temp) {
   masm.bitmaskInt64x2(rs, rd, temp);
 }
+#  elif defined(JS_CODEGEN_LOONG64)
+static void BitmaskI8x16(MacroAssembler& masm, RegV128 rs, RegI32 rd) {
+  masm.bitmaskInt8x16(rs, rd);
+}
+
+static void BitmaskI16x8(MacroAssembler& masm, RegV128 rs, RegI32 rd) {
+  masm.bitmaskInt16x8(rs, rd);
+}
+
+static void BitmaskI32x4(MacroAssembler& masm, RegV128 rs, RegI32 rd) {
+  masm.bitmaskInt32x4(rs, rd);
+}
+
+static void BitmaskI64x2(MacroAssembler& masm, RegV128 rs, RegI32 rd) {
+  masm.bitmaskInt64x2(rs, rd);
+}
 #  endif
 
 static void Swizzle(MacroAssembler& masm, RegV128 rs, RegV128 rsd) {
@@ -10315,11 +10566,22 @@ static void ConvertUI32x4ToF32x4(MacroAssembler& masm, RegV128 rs, RegV128 rd) {
   masm.unsignedConvertInt32x4ToFloat32x4(rs, rd);
 }
 
+#  if defined(JS_CODEGEN_LOONG64)
+static void ConvertF32x4ToI32x4(MacroAssembler& masm, RegV128 rs, RegV128 rd,
+                                RegV128 temp) {
+  masm.truncSatFloat32x4ToInt32x4(rs, rd, temp);
+}
+#  else
 static void ConvertF32x4ToI32x4(MacroAssembler& masm, RegV128 rs, RegV128 rd) {
   masm.truncSatFloat32x4ToInt32x4(rs, rd);
 }
+#  endif
 
 #  if defined(JS_CODEGEN_ARM64)
+static void ConvertF32x4ToUI32x4(MacroAssembler& masm, RegV128 rs, RegV128 rd) {
+  masm.unsignedTruncSatFloat32x4ToInt32x4(rs, rd);
+}
+#  elif defined(JS_CODEGEN_LOONG64)
 static void ConvertF32x4ToUI32x4(MacroAssembler& masm, RegV128 rs, RegV128 rd) {
   masm.unsignedTruncSatFloat32x4ToInt32x4(rs, rd);
 }
@@ -10368,6 +10630,13 @@ static void BitselectV128(MacroAssembler& masm, RegV128 rhs, RegV128 control,
                           RegV128 lhsDest, RegV128 temp) {
   // The masm interface is not great for the baseline compiler here, but it's
   // optimal for Ion, so just work around it.
+  masm.moveSimd128(control, temp);
+  masm.bitwiseSelectSimd128(lhsDest, rhs, temp);
+  masm.moveSimd128(temp, lhsDest);
+}
+#  elif defined(JS_CODEGEN_LOONG64)
+static void BitselectV128(MacroAssembler& masm, RegV128 rhs, RegV128 control,
+                          RegV128 lhsDest, RegV128 temp) {
   masm.moveSimd128(control, temp);
   masm.bitwiseSelectSimd128(lhsDest, rhs, temp);
   masm.moveSimd128(temp, lhsDest);
@@ -10448,6 +10717,10 @@ void BaseCompiler::emitDotI8x16I7x16AddS() {
   RegV128 rs0, rs1;
   pop2xV128(&rs0, &rs1);
 #    if defined(JS_CODEGEN_ARM64)
+  RegV128 temp = needV128();
+  masm.dotInt8x16Int7x16ThenAdd(rs0, rs1, rsd, temp);
+  freeV128(temp);
+#    elif defined(JS_CODEGEN_LOONG64)
   RegV128 temp = needV128();
   masm.dotInt8x16Int7x16ThenAdd(rs0, rs1, rsd, temp);
   freeV128(temp);
@@ -10654,6 +10927,14 @@ bool BaseCompiler::emitVectorLaneSelect() {
   freeV128(mask);
   pushV128(rhsDest);
 #    elif defined(JS_CODEGEN_ARM64)
+  RegV128 maskDest = popV128();
+  RegV128 rhs = popV128();
+  RegV128 lhs = popV128();
+  masm.laneSelectSimd128(maskDest, lhs, rhs, maskDest);
+  freeV128(lhs);
+  freeV128(rhs);
+  pushV128(maskDest);
+#    elif defined(JS_CODEGEN_LOONG64)
   RegV128 maskDest = popV128();
   RegV128 rhs = popV128();
   RegV128 lhs = popV128();
@@ -10868,9 +11149,11 @@ bool BaseCompiler::emitBody() {
           // registers.
           sync();
 
-          insertBreakablePoint(CallSiteKind::Breakpoint);
+          CodeOffset resumeOffset =
+              insertBreakablePoint(CallSiteKind::Breakpoint);
           // stackmap for: debug: per-insn breakpoint
-          if (!createStackMap(Nothing() /* stackmap pertains to a call */)) {
+          if (!createStackMap(Nothing() /* stackmap pertains to a call */,
+                              resumeOffset)) {
             return false;
           }
           previousBreakablePoint_ = masm.currentOffset();
@@ -12940,9 +13223,8 @@ bool js::wasm::BaselineCompileFunctions(const CodeMetadata& codeMeta,
 
     // Do the check.  This asserts if the check fails.
     auto checkThisTrapKind_debugMode = [](Trap t) -> bool {
-      // Trap kinds to check in debug mode
-      return t == Trap::InvalidConversionToInteger ||
-             t == Trap::IntegerOverflow || t == Trap::IntegerDivideByZero;
+      // In debug mode, we check all trap kinds.
+      return true;
     };
     auto checkThisTrapKind_normalMode = [](Trap t) -> bool {
       // Trap kinds to check in non-debug mode

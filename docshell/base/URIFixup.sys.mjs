@@ -397,16 +397,22 @@ URIFixup.prototype = {
           fixupConsecutiveDotsHost(info);
           return info;
         }
+        // " and * are accepted by the URL parser but are not valid DNS name
+        // characters. When keyword search is available, prefer it over
+        // attempting a connection that will fail at DNS resolution.
+        if (
+          keywordLookupRequested(fixupFlags) &&
+          /["*]/.test(info.fixedURI.host) &&
+          tryKeywordFixupForURIInfo(info.originalInput, info, isPrivateContext)
+        ) {
+          fixupConsecutiveDotsHost(info);
+          return info;
+        }
       }
     }
 
     // Handle "www.<something>" as a URI.
-    const asciiHost = info.fixedURI?.asciiHost;
-    if (
-      asciiHost?.length > 4 &&
-      asciiHost?.startsWith("www.") &&
-      asciiHost?.lastIndexOf(".") == 3
-    ) {
+    if (isWwwOnlyHostname(info.fixedURI?.asciiHost)) {
       return info;
     }
 
@@ -422,9 +428,7 @@ URIFixup.prototype = {
 
     // See if it is a keyword and whether a keyword must be fixed up.
     if (
-      keywordFixupEnabled(fixupFlags) &&
-      fixupFlags &
-        (FIXUP_FLAG_ALLOW_KEYWORD_LOOKUP | FIXUP_FLAG_FORCE_KEYWORD_LOOKUP) &&
+      keywordLookupRequested(fixupFlags) &&
       !inputHadDuffProtocol &&
       !checkSuffix(info).suffix &&
       keywordURIFixup(uriString, info, isPrivateContext)
@@ -443,11 +447,7 @@ URIFixup.prototype = {
 
     // If we still haven't been able to construct a valid URI, try to force a
     // keyword match.
-    if (
-      keywordFixupEnabled(fixupFlags) &&
-      fixupFlags &
-        (FIXUP_FLAG_ALLOW_KEYWORD_LOOKUP | FIXUP_FLAG_FORCE_KEYWORD_LOOKUP)
-    ) {
+    if (keywordLookupRequested(fixupFlags)) {
       tryKeywordFixupForURIInfo(info.originalInput, info, isPrivateContext);
     }
 
@@ -518,7 +518,7 @@ URIFixup.prototype = {
     if (engine.supportsResponseType("application/x-moz-keywordsearch")) {
       responseType = "application/x-moz-keywordsearch";
     }
-    let submission = engine.getSubmission(keyword, responseType);
+    let submission = engine.getSubmission(keyword, responseType, "urlbar");
     if (
       !submission ||
       // For security reasons (avoid redirecting to file, data, or other unsafe
@@ -537,6 +537,8 @@ URIFixup.prototype = {
 
     info.keywordProviderId = engine.id;
     info.keywordAsSent = keyword;
+    info.keywordPartnerCode = submission.partnerCode;
+    info.keywordTelemetryId = submission.telemetryId;
     info.preferredURI = submission.uri;
     return info;
   },
@@ -688,6 +690,20 @@ URIFixupInfo.prototype = {
   },
   get keywordAsSent() {
     return this._keywordAsSent || "";
+  },
+
+  set keywordPartnerCode(code) {
+    this._keywordPartnerCode = code;
+  },
+  get keywordPartnerCode() {
+    return this._keywordPartnerCode || "";
+  },
+
+  set keywordTelemetryId(id) {
+    this._keywordTelemetryId = id;
+  },
+  get keywordTelemetryId() {
+    return this._keywordTelemetryId || "";
   },
 
   set schemelessInput(changed) {
@@ -866,6 +882,8 @@ function tryKeywordFixupForURIInfo(uriString, fixupInfo, isPrivateContext) {
     );
     fixupInfo.keywordProviderId = keywordInfo.keywordProviderId;
     fixupInfo.keywordAsSent = keywordInfo.keywordAsSent;
+    fixupInfo.keywordPartnerCode = keywordInfo.keywordPartnerCode;
+    fixupInfo.keywordTelemetryId = keywordInfo.keywordTelemetryId;
     fixupInfo.preferredURI = keywordInfo.preferredURI;
     return true;
   } catch (ex) {}
@@ -1009,6 +1027,22 @@ function makeURIWithFixedLocalHosts(uriString, fixupFlags) {
     }
   }
   return uri;
+}
+
+function keywordLookupRequested(fixupFlags) {
+  return (
+    keywordFixupEnabled(fixupFlags) &&
+    !!(
+      fixupFlags &
+      (FIXUP_FLAG_ALLOW_KEYWORD_LOOKUP | FIXUP_FLAG_FORCE_KEYWORD_LOOKUP)
+    )
+  );
+}
+
+function isWwwOnlyHostname(host) {
+  return (
+    host?.length > 4 && host.startsWith("www.") && host.lastIndexOf(".") == 3
+  );
 }
 
 /**
@@ -1306,9 +1340,12 @@ function maybeAddPrefixAndSuffix(oldHost) {
   let numDots = (oldHost.match(/\./g) || []).length;
   if (numDots == 0) {
     newHost = prefix + oldHost + suffix;
-    Glean.urlfixup.suffix.get("fixup", suffix).add(1);
-  } else if (numDots == 1 && !oldHost.startsWith(prefix)) {
-    newHost = prefix + oldHost;
+  } else if (numDots == 1) {
+    if (prefix && oldHost == prefix) {
+      newHost = oldHost + suffix;
+    } else if (suffix && !oldHost.startsWith(prefix)) {
+      newHost = prefix + oldHost;
+    }
   }
   return newHost ? newHost : oldHost;
 }

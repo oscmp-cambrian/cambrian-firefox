@@ -75,12 +75,30 @@ var StarUI = {
     element.addEventListener("input", this);
     element.addEventListener("popuphidden", this);
     element.addEventListener("popupshown", this);
+
+    this._element("editBookmarkPanelDoneButton").addEventListener(
+      "click",
+      this
+    );
+    this._element("editBookmarkPanelRemoveButton").addEventListener(
+      "click",
+      this
+    );
     return (this.panel = element);
   },
 
   // nsIDOMEventListener
   handleEvent(aEvent) {
     switch (aEvent.type) {
+      case "click":
+        if (aEvent.currentTarget.id === "editBookmarkPanelDoneButton") {
+          this.panel.hidePopup();
+        } else if (
+          aEvent.currentTarget.id === "editBookmarkPanelRemoveButton"
+        ) {
+          this.removeBookmarkButtonCommand();
+        }
+        break;
       case "mousemove":
         clearTimeout(this._autoCloseTimer);
         // The autoclose timer is not disabled on generic mouseout
@@ -582,6 +600,16 @@ var PlacesCommandHook = {
     });
   },
 
+  async searchTabs(searchModeEntry) {
+    let win =
+      BrowserWindowTracker.getTopWindow() ??
+      (await BrowserWindowTracker.promiseOpenWindow());
+    win.focus();
+    win.gURLBar.search(UrlbarShared.RESTRICT_TOKENS.OPENPAGE, {
+      searchModeEntry,
+    });
+  },
+
   async searchHistory() {
     let win =
       BrowserWindowTracker.getTopWindow() ??
@@ -747,14 +775,7 @@ class HistoryMenu extends PlacesMenu {
     aEvent = BrowserUtils.getRootEvent(aEvent);
     let placesNode = aEvent.target._placesNode;
     if (placesNode) {
-      if (!PrivateBrowsingUtils.isWindowPrivate(window)) {
-        PlacesUIUtils.markPageAsTyped(placesNode.uri);
-      }
-      openUILink(placesNode.uri, aEvent, {
-        ignoreAlt: true,
-        triggeringPrincipal:
-          Services.scriptSecurityManager.getSystemPrincipal(),
-      });
+      PlacesUIUtils.openNodeWithEvent(placesNode, aEvent);
     }
   }
 }
@@ -1997,14 +2018,14 @@ var BookmarkingUI = {
         if (shortcutElem) {
           let shortcut = ShortcutUtils.prettifyShortcut(shortcutElem);
           let contextItemL10nId = isStarred
-            ? "main-context-menu-edit-bookmark-with-shortcut"
-            : "main-context-menu-bookmark-page-with-shortcut";
+            ? "main-context-menu-edit-bookmark-with-shortcut-2"
+            : "main-context-menu-bookmark-page-with-shortcut-2";
           let l10nArgs = { shortcut };
           document.l10n.setAttributes(contextItem, contextItemL10nId, l10nArgs);
         } else {
           let contextItemL10nId = isStarred
-            ? "main-context-menu-edit-bookmark"
-            : "main-context-menu-bookmark-page";
+            ? "main-context-menu-edit-bookmark-2"
+            : "main-context-menu-bookmark-page-2";
           document.l10n.setAttributes(contextItem, contextItemL10nId);
         }
       }

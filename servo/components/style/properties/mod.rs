@@ -23,16 +23,16 @@ pub mod generated {
 
 use crate::FxHashMap;
 use crate::applicable_declarations::RevertKind;
-use crate::custom_properties::{self, ComputedSubstitutionFunctions, SubstitutionResult};
+use crate::custom_properties::{self, ComputedSubstitutionFunctions};
 use crate::derives::*;
 use crate::dom::AttributeTracker;
 #[cfg(feature = "gecko")]
 use crate::gecko_bindings::structs::{CSSPropertyId, NonCustomCSSPropertyId, RefPtr};
 use crate::logical_geometry::WritingMode;
 use crate::parser::ParserContext;
-use crate::stylesheets::CssRuleType;
-use crate::stylesheets::Origin;
+use crate::stylesheets::{CssRuleType, CssRuleTypes, Origin};
 use crate::stylist::Stylist;
+use crate::substitution::{self, SubstitutionFunctionKind, SubstitutionResult};
 use crate::typed_om::{ToTyped, TypedValue};
 use crate::values::{computed, serialize_atom_name};
 use arrayvec::{ArrayVec, Drain as ArrayVecDrain};
@@ -43,6 +43,7 @@ use std::{
     fmt::{self, Write},
     mem,
 };
+use strum::VariantNames;
 use style_traits::{
     CssString, CssWriter, KeywordsCollectFn, ParseError, ParsingMode, SpecifiedValueInfo, ToCss,
 };
@@ -529,18 +530,17 @@ impl PropertyId {
         }
     }
 
-    fn allowed_in(&self, context: &ParserContext) -> bool {
-        let id = match self.non_custom_id() {
+    /// Returns this property id is allowed in this set of rules.
+    pub fn allowed_in_rule(&self, rule_types: CssRuleTypes) -> bool {
+        match self.non_custom_id() {
             // Custom properties are allowed everywhere, except `position-try`.
-            None => {
-                return !context
-                    .nesting_context
-                    .rule_types
-                    .contains(CssRuleType::PositionTry);
-            },
-            Some(id) => id,
-        };
-        id.allowed_in(context)
+            None => !rule_types.contains(CssRuleType::PositionTry),
+            Some(id) => id.allowed_in_rule(rule_types),
+        }
+    }
+
+    fn allowed_in(&self, context: &ParserContext) -> bool {
+        self.allowed_in_rule(context.rule_types()) && self.allowed_in_ignoring_rule_type(context)
     }
 
     #[inline]
@@ -569,6 +569,47 @@ impl PropertyId {
             id.collect_property_completion_keywords(f);
         }
         CSSWideKeyword::collect_completion_keywords(f);
+    }
+}
+
+/// Like PropertyId, but with a reference instead of an owned custom property name. Used
+/// when a reference to the author-specified property is required, such as with random().
+/// https://drafts.csswg.org/css-values-5/#valdef-random-property-scoped
+#[derive(Copy, Clone, Debug)]
+pub enum PropertyIdRef<'a> {
+    /// An alias for a shorthand or longhand property.
+    NonCustom(NonCustomPropertyId),
+    /// A reference to a custom property name.
+    Custom(&'a custom_properties::Name),
+}
+
+impl<'a> From<&'a PropertyId> for PropertyIdRef<'a> {
+    fn from(value: &'a PropertyId) -> Self {
+        match value {
+            PropertyId::NonCustom(id) => Self::NonCustom(*id),
+            PropertyId::Custom(name) => Self::Custom(name),
+        }
+    }
+}
+
+impl<'a> From<PropertyIdRef<'a>> for PropertyId {
+    fn from(value: PropertyIdRef<'a>) -> Self {
+        match value {
+            PropertyIdRef::NonCustom(id) => Self::NonCustom(id),
+            PropertyIdRef::Custom(name) => Self::Custom(name.clone()),
+        }
+    }
+}
+
+impl<'a> From<&'a custom_properties::Name> for PropertyIdRef<'a> {
+    fn from(value: &'a custom_properties::Name) -> Self {
+        Self::Custom(value)
+    }
+}
+
+impl<'a> From<NonCustomPropertyId> for PropertyIdRef<'a> {
+    fn from(value: NonCustomPropertyId) -> Self {
+        Self::NonCustom(value)
     }
 }
 
@@ -754,8 +795,9 @@ impl ShorthandId {
     }
 }
 
-/// The arbitrary substitution functions we support.
-pub const ARBITRARY_SUBSTITUTION_FUNCTIONS: &[&str] = &["var", "env", "attr"];
+/// The arbitrary substitution functions we support. Note that this may
+/// include functions that are behind a disabled pref.
+pub const ARBITRARY_SUBSTITUTION_FUNCTIONS: &[&str] = SubstitutionFunctionKind::VARIANTS;
 
 fn parse_non_custom_property_declaration_value_into(
     declarations: &mut SourcePropertyDeclaration,
@@ -770,16 +812,16 @@ fn parse_non_custom_property_declaration_value_into(
     parsed_custom: impl FnOnce(&mut SourcePropertyDeclaration, custom_properties::VariableValue),
 ) -> Result<(), ParseError> {
     let mut starts_with_curly_block = false;
+    input.look_for_arbitrary_substitution_functions(ARBITRARY_SUBSTITUTION_FUNCTIONS);
     if let Ok(token) = input.next() {
         match token {
             cssparser::Token::Ident(ident) => {
                 if let Ok(wk) = CSSWideKeyword::from_ident(ident)
                     && input.expect_exhausted().is_ok()
                 {
-                    return {
-                        parsed_wide_keyword(declarations, wk);
-                        Ok(())
-                    };
+                    parsed_wide_keyword(declarations, wk);
+                    let _ = input.seen_arbitrary_substitution_functions();
+                    return Ok(());
                 }
             },
             cssparser::Token::CurlyBracketBlock => {
@@ -790,7 +832,6 @@ fn parse_non_custom_property_declaration_value_into(
     };
 
     input.reset(start);
-    input.look_for_arbitrary_substitution_functions(ARBITRARY_SUBSTITUTION_FUNCTIONS);
 
     let mut saw_arbitrary_substitution_functions = false;
     let err = match parse_entirely_into(declarations, input) {
@@ -826,11 +867,12 @@ fn parse_non_custom_property_declaration_value_into(
         return Err(err);
     }
     input.reset(start);
-    let value = custom_properties::VariableValue::parse(
-        input,
-        Some(&context.namespaces.prefixes),
-        context.url_data,
-    )?;
+    let value = custom_properties::VariableValue::parse(context, input)?;
+    // If the parser says it saw arbitrary substitution functions, but the parsed value
+    // itself has no references, then the seen functions must be disabled by a pref.
+    if !value.has_references() {
+        return Err(err);
+    }
     parsed_custom(declarations, value);
     Ok(())
 }
@@ -862,6 +904,12 @@ impl PropertyDeclaration {
             PropertyDeclaration::CSSWideKeyword(ref declaration) => Some(declaration.keyword),
             _ => None,
         }
+    }
+
+    /// Returns whether this declaration's value contains `var()` references
+    /// and is thus not parsed yet.
+    pub fn is_unparsed(&self) -> bool {
+        matches!(*self, PropertyDeclaration::WithVariables(..))
     }
 
     /// Returns whether the declaration may be serialized as part of a shorthand.
@@ -912,11 +960,15 @@ impl PropertyDeclaration {
     pub fn parse_into(
         declarations: &mut SourcePropertyDeclaration,
         id: PropertyId,
-        context: &ParserContext,
+        context: &mut ParserContext,
         input: &mut Parser,
     ) -> Result<(), ParseError> {
         assert!(declarations.is_empty());
-        debug_assert!(id.allowed_in(context), "{:?}", id);
+        debug_assert!(
+            id.allowed_in(context),
+            "{id:?} is not allowed in this context {:?}",
+            context.rule_types()
+        );
         input.skip_whitespace();
 
         let start = input.state();
@@ -924,13 +976,12 @@ impl PropertyDeclaration {
             PropertyId::Custom(property_name) => {
                 let value = match input.try_parse(CSSWideKeyword::parse) {
                     Ok(keyword) => CustomDeclarationValue::CSSWideKeyword(keyword),
-                    Err(()) => CustomDeclarationValue::Unparsed(Arc::new(
-                        custom_properties::VariableValue::parse(
-                            input,
-                            Some(&context.namespaces.prefixes),
-                            context.url_data,
-                        )?,
-                    )),
+                    Err(()) => {
+                        CustomDeclarationValue::Unparsed(Arc::new(context.with_property_id(
+                            Some(PropertyIdRef::from(&property_name)),
+                            |context| custom_properties::VariableValue::parse(context, input),
+                        )?))
+                    },
                 };
                 declarations.push(PropertyDeclaration::Custom(CustomDeclaration {
                     name: property_name,
@@ -940,77 +991,83 @@ impl PropertyDeclaration {
             },
             PropertyId::NonCustom(id) => id,
         };
-        match non_custom_id.longhand_or_shorthand() {
-            Ok(longhand_id) => {
-                parse_non_custom_property_declaration_value_into(
-                    declarations,
-                    context,
-                    input,
-                    &start,
-                    |declarations, input| {
-                        let decl = input
-                            .parse_entirely(|input| longhand_id.parse_value(context, input))?;
-                        declarations.push(decl);
-                        Ok(())
-                    },
-                    |declarations, wk| {
-                        declarations.push(PropertyDeclaration::css_wide_keyword(longhand_id, wk));
-                    },
-                    |declarations, variable_value| {
-                        declarations.push(PropertyDeclaration::WithVariables(VariableDeclaration {
-                            id: longhand_id,
-                            value: Arc::new(UnparsedValue {
+
+        context.with_property_id(Some(PropertyIdRef::from(non_custom_id)), |context| {
+            match non_custom_id.longhand_or_shorthand() {
+                Ok(longhand_id) => {
+                    parse_non_custom_property_declaration_value_into(
+                        declarations,
+                        context,
+                        input,
+                        &start,
+                        |declarations, input| {
+                            let decl = input
+                                .parse_entirely(|input| longhand_id.parse_value(context, input))?;
+                            declarations.push(decl);
+                            Ok(())
+                        },
+                        |declarations, wk| {
+                            declarations
+                                .push(PropertyDeclaration::css_wide_keyword(longhand_id, wk));
+                        },
+                        |declarations, variable_value| {
+                            declarations.push(PropertyDeclaration::WithVariables(
+                                VariableDeclaration {
+                                    id: longhand_id,
+                                    value: Arc::new(UnparsedValue {
+                                        variable_value,
+                                        from_shorthand: None,
+                                    }),
+                                },
+                            ))
+                        },
+                    )?;
+                },
+                Err(shorthand_id) => {
+                    parse_non_custom_property_declaration_value_into(
+                        declarations,
+                        context,
+                        input,
+                        &start,
+                        // Not using parse_entirely here: each ShorthandId::parse_into function
+                        // needs to do so *before* pushing to `declarations`.
+                        |declarations, input| shorthand_id.parse_into(declarations, context, input),
+                        |declarations, wk| {
+                            if shorthand_id == ShorthandId::All {
+                                declarations.all_shorthand = AllShorthand::CSSWideKeyword(wk)
+                            } else {
+                                for longhand in shorthand_id.longhands() {
+                                    declarations
+                                        .push(PropertyDeclaration::css_wide_keyword(longhand, wk));
+                                }
+                            }
+                        },
+                        |declarations, variable_value| {
+                            let unparsed = Arc::new(UnparsedValue {
                                 variable_value,
-                                from_shorthand: None,
-                            }),
-                        }))
-                    },
-                )?;
-            },
-            Err(shorthand_id) => {
-                parse_non_custom_property_declaration_value_into(
-                    declarations,
-                    context,
-                    input,
-                    &start,
-                    // Not using parse_entirely here: each ShorthandId::parse_into function needs
-                    // to do so *before* pushing to `declarations`.
-                    |declarations, input| shorthand_id.parse_into(declarations, context, input),
-                    |declarations, wk| {
-                        if shorthand_id == ShorthandId::All {
-                            declarations.all_shorthand = AllShorthand::CSSWideKeyword(wk)
-                        } else {
-                            for longhand in shorthand_id.longhands() {
-                                declarations
-                                    .push(PropertyDeclaration::css_wide_keyword(longhand, wk));
+                                from_shorthand: Some(shorthand_id),
+                            });
+                            if shorthand_id == ShorthandId::All {
+                                declarations.all_shorthand = AllShorthand::WithVariables(unparsed)
+                            } else {
+                                for id in shorthand_id.longhands() {
+                                    declarations.push(PropertyDeclaration::WithVariables(
+                                        VariableDeclaration {
+                                            id,
+                                            value: unparsed.clone(),
+                                        },
+                                    ))
+                                }
                             }
-                        }
-                    },
-                    |declarations, variable_value| {
-                        let unparsed = Arc::new(UnparsedValue {
-                            variable_value,
-                            from_shorthand: Some(shorthand_id),
-                        });
-                        if shorthand_id == ShorthandId::All {
-                            declarations.all_shorthand = AllShorthand::WithVariables(unparsed)
-                        } else {
-                            for id in shorthand_id.longhands() {
-                                declarations.push(PropertyDeclaration::WithVariables(
-                                    VariableDeclaration {
-                                        id,
-                                        value: unparsed.clone(),
-                                    },
-                                ))
-                            }
-                        }
-                    },
-                )?;
-            },
-        }
-        if let Some(use_counters) = context.use_counters {
-            use_counters.non_custom_properties.record(non_custom_id);
-        }
-        Ok(())
+                        },
+                    )?;
+                },
+            }
+            if let Some(use_counters) = context.use_counters {
+                use_counters.non_custom_properties.record(non_custom_id);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1174,8 +1231,7 @@ impl<'a> PropertyDeclarationId<'a> {
     pub fn is_discrete_animatable(&self) -> bool {
         match self {
             Self::Longhand(longhand) => longhand.is_discrete_animatable(),
-            // TODO(bug 1885995): Refine this.
-            Self::Custom(_) => true,
+            Self::Custom(_) => false,
         }
     }
 
@@ -1490,10 +1546,7 @@ pub struct SourcePropertyDeclaration {
 
 // This is huge, but we allocate it on the stack and then never move it,
 // we only pass `&mut SourcePropertyDeclaration` references around.
-#[cfg(feature = "gecko")]
 size_of_test!(SourcePropertyDeclaration, 632);
-#[cfg(feature = "servo")]
-size_of_test!(SourcePropertyDeclaration, 568);
 
 impl SourcePropertyDeclaration {
     /// Create one with a single PropertyDeclaration.
@@ -1618,8 +1671,14 @@ impl UnparsedValue {
             }
         }
 
-        let SubstitutionResult { css, attr_taint } = match custom_properties::substitute(
+        let property_id = PropertyIdRef::from(match self.from_shorthand {
+            Some(shorthand_id) => NonCustomPropertyId::from(shorthand_id),
+            None => NonCustomPropertyId::from(longhand_id),
+        });
+
+        let SubstitutionResult { css, attr_taint } = match substitution::substitute(
             &self.variable_value,
+            Some(property_id),
             substitution_functions,
             stylist,
             computed_context,
@@ -1639,7 +1698,7 @@ impl UnparsedValue {
         // whether you want to do this!
         //
         // FIXME(emilio): ParsingMode is slightly fishy...
-        let context = ParserContext::new(
+        let context = ParserContext::new_with_property_id(
             Origin::Author,
             &self.variable_value.url_data,
             None,
@@ -1649,6 +1708,7 @@ impl UnparsedValue {
             None,
             None,
             attr_taint,
+            Some(property_id),
         );
 
         let mut input = Parser::new(&css);

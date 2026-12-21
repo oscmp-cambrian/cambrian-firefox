@@ -32,11 +32,6 @@ const {
 } = require("resource://devtools/client/netmonitor/src/utils/format-utils.js");
 
 const {
-  getSortedRequests,
-  getRequestById,
-} = require("resource://devtools/client/netmonitor/src/selectors/index.js");
-
-const {
   getUnicodeUrl,
   getUnicodeHostname,
 } = require("resource://devtools/client/shared/unicode-url.js");
@@ -218,6 +213,40 @@ registerCleanupFunction(() => {
   info("finish() was called, cleaning up...");
   Services.cookies.removeAll();
 });
+
+/**
+ * Scroll an element into view and click its center with real mouse events,
+ * as a user would.
+ *
+ * @param {Element} element
+ * @param {object} options
+ *        Passed to EventUtils.synthesizeMouseAtCenter, e.g. { button: 1 }.
+ */
+function clickInView(element, options = {}) {
+  // Centered, as sticky column headers would cover an element scrolled to the
+  // top edge.
+  element.scrollIntoView({ block: "center" });
+  EventUtils.synthesizeMouseAtCenter(
+    element,
+    options,
+    element.ownerDocument.defaultView
+  );
+}
+
+/**
+ * Select a request by clicking the file cell of its row, which has no mouse
+ * handler of its own. The cell is clicked rather than the file name, as a long
+ * file name overflows the cell and its center can be over another column or a
+ * column resizer.
+ *
+ * @param {Element} row
+ *        The .request-list-item element.
+ * @param {object} options
+ *        Passed to EventUtils.synthesizeMouseAtCenter, e.g. { button: 1 }.
+ */
+function clickOnRequestRow(row, options) {
+  clickInView(row.querySelector(".requests-list-file"), options);
+}
 
 async function disableCacheAndReload(toolbox, waitForLoad) {
   // Disable the cache for any toolbox that it is opened from this point on.
@@ -1150,10 +1179,7 @@ async function selectIndexAndWaitForSourceEditor(monitor, index) {
   );
   // Select the request first, as it may try to fetch whatever is the current request's
   // responseContent if we select the ResponseTab first.
-  EventUtils.sendMouseEvent(
-    { type: "mousedown" },
-    document.querySelectorAll(".request-list-item")[index]
-  );
+  clickOnRequestRow(document.querySelectorAll(".request-list-item")[index]);
   // We may already be on the ResponseTab, so only select it if needed.
   const editor = document.querySelector("#response-panel .cm-content");
   if (!editor) {
@@ -1172,11 +1198,11 @@ async function selectIndexAndWaitForSourceEditor(monitor, index) {
  * @param {number} count - Number of requests to be executed.
  */
 async function performRequests(monitor, tab, count) {
-  const wait = waitForNetworkEvents(monitor, count);
+  const onNetworkEvents = waitForNetworkEvents(monitor, count);
   await SpecialPowers.spawn(tab.linkedBrowser, [count], requestCount => {
     content.wrappedJSObject.performRequests(requestCount);
   });
-  await wait;
+  await onNetworkEvents;
 }
 
 function getCMEditor(monitor) {
@@ -1226,12 +1252,18 @@ function getSettingsMenuItem(monitor, itemKey) {
 /**
  * Wait for lazy fields to be loaded in a request.
  *
- * @param {object} Store - redux store containing request list.
+ * @param {object} monitor - The netmonitor instance.
  * @param {Array} fields - array of strings which contain field names to be checked
  * @param {number} id - The id of the request whose data we need to wait for
  * @param {number} index - The position of the request in the sorted request list.
  */
-function waitForRequestData(store, fields, id, index = 0) {
+function waitForRequestData(monitor, fields, id, index = 0) {
+  const { store, windowRequire } = monitor.panelWin;
+
+  const { getSortedRequests, getRequestById } = windowRequire(
+    "devtools/client/netmonitor/src/selectors/index"
+  );
+
   return waitUntil(() => {
     let item;
     if (id) {
@@ -1267,7 +1299,7 @@ async function validateRequests(requests, monitor, options = {}) {
   const { allowDifferentOrder } = options;
   const { document, store, windowRequire } = monitor.panelWin;
 
-  const { getDisplayedRequests } = windowRequire(
+  const { getDisplayedRequests, getSortedRequests } = windowRequire(
     "devtools/client/netmonitor/src/selectors/index"
   );
   const sortedRequests = getSortedRequests(store.getState());
@@ -1537,7 +1569,7 @@ function typeInNetmonitor(string, monitor) {
  */
 async function toggleUrlPreview(shouldExpand, monitor) {
   const { document } = monitor.panelWin;
-  const wait = waitUntil(() => {
+  const onUrlPreviewToggled = waitUntil(() => {
     const rowSize = document.querySelectorAll(
       "#headers-panel .url-preview tr.treeRow"
     ).length;
@@ -1550,7 +1582,7 @@ async function toggleUrlPreview(shouldExpand, monitor) {
     ),
     monitor
   );
-  return wait;
+  return onUrlPreviewToggled;
 }
 
 /**
@@ -1766,7 +1798,7 @@ function findRequestByInitiator(document, initiator) {
  *     The request item in the netmonitor table
  */
 async function triggerSaveResponseAs(monitor, request) {
-  EventUtils.sendMouseEvent({ type: "mousedown" }, request);
+  clickOnRequestRow(request);
   EventUtils.sendMouseEvent({ type: "contextmenu" }, request);
 
   info("Open the save dialog");

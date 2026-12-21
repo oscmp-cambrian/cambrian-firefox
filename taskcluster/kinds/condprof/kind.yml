@@ -14,14 +14,12 @@ transforms:
     - gecko_taskgraph.transforms.task:transforms
 
 task-defaults:
-    run-on-repo-type: [hg]
     treeherder:
         kind: other
         tier: 2
     scenarios:
         - settled
     run:
-        clone-with: hg
         using: run-task
         cwd: fetches/condprofile
         checkout: false
@@ -34,7 +32,7 @@ task-defaults:
     use-python: default
 tasks:
     windows2012-64-firefox:
-        worker-type: b-win2022
+        worker-type: b-win2025
         description: Creates or updates conditioned profiles on Win64
         run-on-projects: ['mozilla-central']
         treeherder:

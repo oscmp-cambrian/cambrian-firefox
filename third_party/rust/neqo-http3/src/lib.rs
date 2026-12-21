@@ -167,9 +167,12 @@ use std::{cell::RefCell, fmt::Debug, rc::Rc, time::Instant};
 use buffered_send_stream::BufferedStream;
 pub use client_events::{ConnectUdpEvent, Http3ClientEvent, WebTransportEvent};
 pub use conn_params::Http3Parameters;
-pub use connection::{Http3State, SessionAcceptAction};
+pub use connection::{Http3State, MAX_ANTICIPATED_INCOMING_STREAMS, SessionAcceptAction};
 pub use connection_client::Http3Client;
 use frames::HFrame;
+pub use headers_checks::{
+    connect_authority_valid, request_authority_valid, request_path_valid, request_scheme_valid,
+};
 pub use neqo_common::Header;
 use neqo_common::MessageType;
 use neqo_qpack::Error as QpackError;
@@ -265,11 +268,7 @@ pub enum Error {
     #[error("Stream limit reached")]
     StreamLimit,
     #[error("Transport error: {0}")]
-    Transport(
-        #[from]
-        #[source]
-        TransportError,
-    ),
+    Transport(#[source] TransportError),
     #[error("Transport stream does not exist")]
     TransportStreamDoesNotExist,
     #[error("Operation unavailable")]
@@ -283,9 +282,7 @@ impl Error {
     pub const fn code(&self) -> AppError {
         match self {
             Self::HttpNone => 0x100,
-            Self::HttpGeneralProtocol | Self::HttpGeneralProtocolStream | Self::InvalidHeader => {
-                0x101
-            }
+            Self::HttpGeneralProtocol | Self::HttpGeneralProtocolStream => 0x101,
             Self::HttpInternal(..) => 0x102,
             Self::HttpStreamCreation => 0x103,
             Self::HttpClosedCriticalStream => 0x104,
@@ -298,7 +295,7 @@ impl Error {
             Self::HttpRequestRejected => 0x10b,
             Self::HttpRequestCancelled => 0x10c,
             Self::HttpRequestIncomplete => 0x10d,
-            Self::HttpMessage => 0x10e,
+            Self::HttpMessage | Self::InvalidHeader => 0x10e,
             Self::HttpConnect => 0x10f,
             Self::HttpVersionFallback => 0x110,
             Self::Qpack(e) => e.code(),
@@ -330,38 +327,6 @@ impl Error {
         matches!(self, Self::HttpGeneralProtocolStream | Self::InvalidHeader)
     }
 
-    /// # Panics
-    ///
-    /// On unexpected errors, in debug mode.
-    #[must_use]
-    pub fn map_stream_send_errors(err: &Self) -> Self {
-        match err {
-            Self::Transport(TransportError::InvalidStreamId | TransportError::FinalSize) => {
-                Self::TransportStreamDoesNotExist
-            }
-            Self::Transport(TransportError::InvalidInput) => Self::InvalidInput,
-            _ => {
-                debug_assert!(false, "Unexpected error");
-                Self::TransportStreamDoesNotExist
-            }
-        }
-    }
-
-    /// # Panics
-    ///
-    /// On unexpected errors, in debug mode.
-    #[must_use]
-    pub fn map_stream_create_errors(err: &TransportError) -> Self {
-        match err {
-            TransportError::ConnectionState => Self::Unavailable,
-            TransportError::StreamLimit => Self::StreamLimit,
-            _ => {
-                debug_assert!(false, "Unexpected error");
-                Self::TransportStreamDoesNotExist
-            }
-        }
-    }
-
     /// # Errors
     ///
     /// Any error is mapped to the indicated type.
@@ -383,6 +348,20 @@ impl From<QpackError> for Error {
         match err {
             QpackError::ClosedCriticalStream => Self::HttpClosedCriticalStream,
             e => Self::Qpack(e),
+        }
+    }
+}
+
+impl From<TransportError> for Error {
+    fn from(err: TransportError) -> Self {
+        match err {
+            TransportError::InvalidStreamId | TransportError::FinalSize => {
+                Self::TransportStreamDoesNotExist
+            }
+            TransportError::InvalidInput => Self::InvalidInput,
+            TransportError::ConnectionState => Self::Unavailable,
+            TransportError::StreamLimit => Self::StreamLimit,
+            other => Self::Transport(other),
         }
     }
 }
@@ -533,6 +512,10 @@ impl Http3StreamInfo {
         } else {
             None
         }
+    }
+
+    pub(crate) const fn stream_type(&self) -> Http3StreamType {
+        self.stream_type
     }
 
     #[must_use]
@@ -712,7 +695,7 @@ mod tests {
             (Error::HttpNone, 0x100),
             (Error::HttpGeneralProtocol, 0x101),
             (Error::HttpGeneralProtocolStream, 0x101),
-            (Error::InvalidHeader, 0x101),
+            (Error::InvalidHeader, 0x10e),
             (Error::HttpInternal(0), 0x102),
             (Error::HttpStreamCreation, 0x103),
             (Error::HttpClosedCriticalStream, 0x104),
@@ -735,30 +718,17 @@ mod tests {
 
     #[test]
     fn error_mapping() {
-        use Error::{
-            InvalidInput, StreamLimit, Transport, TransportStreamDoesNotExist, Unavailable,
-        };
         use neqo_transport::Error as Te;
 
-        assert!(matches!(
-            Error::map_stream_send_errors(&Transport(Te::InvalidStreamId)),
-            TransportStreamDoesNotExist
-        ));
-        assert!(matches!(
-            Error::map_stream_send_errors(&Transport(Te::FinalSize)),
-            TransportStreamDoesNotExist
-        ));
-        assert!(matches!(
-            Error::map_stream_send_errors(&Transport(Te::InvalidInput)),
-            InvalidInput
-        ));
-        assert!(matches!(
-            Error::map_stream_create_errors(&Te::ConnectionState),
-            Unavailable
-        ));
-        assert!(matches!(
-            Error::map_stream_create_errors(&Te::StreamLimit),
-            StreamLimit
-        ));
+        for (input, expected) in [
+            (Te::InvalidStreamId, Error::TransportStreamDoesNotExist),
+            (Te::FinalSize, Error::TransportStreamDoesNotExist),
+            (Te::InvalidInput, Error::InvalidInput),
+            (Te::ConnectionState, Error::Unavailable),
+            (Te::StreamLimit, Error::StreamLimit),
+            (Te::NotConnected, Error::Transport(Te::NotConnected)),
+        ] {
+            assert_eq!(Error::from(input), expected);
+        }
     }
 }

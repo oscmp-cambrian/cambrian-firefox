@@ -10,6 +10,7 @@
 #include "vm/EnvironmentObject.h"
 #include "vm/PlainObject.h"  // js::PlainObject
 #include "vm/RegExpObject.h"
+#include "vm/TypedArrayObject.h"
 
 namespace js {
 namespace jit {
@@ -44,6 +45,10 @@ inline bool TemplateObject::isCallObject() const {
 
 inline bool TemplateObject::isBlockLexicalEnvironmentObject() const {
   return obj_->is<BlockLexicalEnvironmentObject>();
+}
+
+inline bool TemplateObject::isClassBodyLexicalEnvironmentObject() const {
+  return obj_->is<ClassBodyLexicalEnvironmentObject>();
 }
 
 inline bool TemplateObject::isPlainObject() const {

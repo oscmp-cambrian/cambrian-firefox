@@ -16,9 +16,6 @@ kind-dependencies:
     - repackage-signing-l10n
     - fetch
 
-task-defaults:
-    run-on-repo-type: [hg]
-
 only-for-build-platforms:
     - win32-shippable/opt
     - win64-shippable/opt
@@ -27,11 +24,12 @@ only-for-build-platforms:
 
 tasks:
     repackage-msi:
-        worker-type: 'b-win2022'
+        worker-type: 'b-win2025'
         from-deps:
             group-by: single-with-filters
         mozharness:
             use-magic-mh-args: false
+            sparse-profile: repackage-msi
             config:
                 by-build-platform:
                     win32\b.*:

@@ -12,14 +12,18 @@ use std::{
     time::Instant,
 };
 
-use neqo_common::{Header, header::HeadersExt as _, qdebug, qinfo, qtrace};
+use neqo_common::{Header, header::HeadersExt as _};
 use neqo_qpack as qpack;
 use neqo_transport::{Connection, StreamId};
+use tracing::{debug, info, trace};
 
 use crate::{
     CloseType, Error, Http3StreamInfo, Http3StreamType, HttpRecvStream, HttpRecvStreamEvents,
     MessageType, Priority, ReceiveOutput, RecvStream, Res, Stream,
-    frames::{FrameReader, HFrame, StreamReaderConnectionWrapper, hframe::HFrameType},
+    frames::{
+        FrameReader, HFrame, StreamReaderConnectionWrapper,
+        hframe::{HFrameType, MAX_HEADER_BYTES},
+    },
     headers_checks::{headers_valid, is_interim},
     priority::PriorityHandler,
     qlog,
@@ -71,13 +75,13 @@ pub struct RecvMessage {
     stream_type: Http3StreamType,
     qpack_decoder: Rc<RefCell<qpack::Decoder>>,
     conn_events: Box<dyn HttpRecvStreamEvents>,
-    stream_id: StreamId,
     priority_handler: PriorityHandler,
+    interim_budget: usize,
 }
 
 impl Display for RecvMessage {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "RecvMessage {}", self.stream_id)
+        write!(f, "RecvMessage {}", self.stream_info.stream_id())
     }
 }
 
@@ -101,8 +105,8 @@ impl RecvMessage {
             stream_type: message_info.stream_type,
             qpack_decoder,
             conn_events,
-            stream_id: message_info.stream_id,
             priority_handler,
+            interim_budget: MAX_HEADER_BYTES,
         }
     }
 
@@ -154,18 +158,26 @@ impl RecvMessage {
     }
 
     fn add_headers(&mut self, mut headers: Vec<Header>, fin: bool) -> Res<()> {
-        qtrace!("[{self}] Add new headers fin={fin}");
+        trace!("[{self}] Add new headers fin={fin}");
         let interim = match self.message_type {
             MessageType::Request => false,
             MessageType::Response => is_interim(&headers)?,
         };
         headers_valid(&headers, self.message_type)?;
-        if self.message_type == MessageType::Response {
-            headers.retain(Header::is_allowed_for_response);
-        }
 
         if fin && interim {
             return Err(Error::HttpGeneralProtocolStream);
+        }
+
+        if interim {
+            let size = headers.iter().map(Header::field_size).sum();
+            self.interim_budget = self
+                .interim_budget
+                .checked_sub(size)
+                .ok_or(Error::HttpExcessiveLoad)?;
+        }
+        if self.message_type == MessageType::Response {
+            headers.retain(Header::is_allowed_for_response);
         }
 
         let is_extended_connect = self.message_type == MessageType::Request
@@ -173,7 +185,7 @@ impl RecvMessage {
             && headers.find_header(":protocol").is_some();
         if is_extended_connect {
             self.conn_events
-                .extended_connect_new_session(self.stream_id, headers);
+                .extended_connect_new_session(self.stream_info.stream_id(), headers);
         } else {
             self.conn_events
                 .header_ready(&self.stream_info, headers, interim, fin);
@@ -201,7 +213,7 @@ impl RecvMessage {
     fn set_state_to_close_pending(&mut self, post_readable_event: bool) -> Res<()> {
         // Stream has received fin. Depending on headers state set header_ready
         // or data_readable event so that app can pick up the fin.
-        qtrace!(
+        trace!(
             "[{self}] set_state_to_close_pending: state={:?}",
             self.state
         );
@@ -232,14 +244,14 @@ impl RecvMessage {
         now: Instant,
     ) -> Res<()> {
         loop {
-            qdebug!("[{self}] state={:?}", self.state);
+            debug!("[{self}] state={:?}", self.state);
             match &mut self.state {
                 // In the following 3 states we need to read frames.
                 RecvMessageState::WaitingForResponseHeaders { frame_reader }
                 | RecvMessageState::WaitingForData { frame_reader }
                 | RecvMessageState::WaitingForFinAfterTrailers { frame_reader } => {
                     match frame_reader.receive(
-                        &mut StreamReaderConnectionWrapper::new(conn, self.stream_id),
+                        &mut StreamReaderConnectionWrapper::new(conn, self.stream_info.stream_id()),
                         now,
                     )? {
                         (None, true) => {
@@ -247,7 +259,7 @@ impl RecvMessage {
                         }
                         (None, false) => break Ok(()),
                         (Some(frame), fin) => {
-                            qdebug!(
+                            debug!(
                                 "[{self}] recv frame: {frame:?}; state={:?} fin={fin}",
                                 self.state,
                             );
@@ -286,7 +298,7 @@ impl RecvMessage {
                     let d_headers = self
                         .qpack_decoder
                         .borrow_mut()
-                        .decode_header_block(header_block, self.stream_id)?;
+                        .decode_header_block(header_block, self.stream_info.stream_id())?;
                     if let Some(headers) = d_headers {
                         self.add_headers(headers, done)?;
                         if matches!(
@@ -296,7 +308,7 @@ impl RecvMessage {
                             break Ok(());
                         }
                     } else {
-                        qinfo!("[{self}] decoding header is blocked");
+                        info!("[{self}] decoding header is blocked");
                         break Ok(());
                     }
                 }
@@ -351,7 +363,7 @@ impl RecvStream for RecvMessage {
         if !self.closing() {
             self.qpack_decoder
                 .borrow_mut()
-                .cancel_stream(self.stream_id);
+                .cancel_stream(self.stream_info.stream_id());
         }
         self.conn_events.recv_closed(&self.stream_info, close_type);
         self.state = RecvMessageState::Closed;
@@ -364,6 +376,7 @@ impl RecvStream for RecvMessage {
         buf: &mut [u8],
         now: Instant,
     ) -> Res<(usize, bool)> {
+        let stream_id = self.stream_info.stream_id();
         let mut written = 0;
         loop {
             match self.state {
@@ -372,8 +385,8 @@ impl RecvStream for RecvMessage {
                 } => {
                     let to_read = min(*remaining_data_len, buf.len() - written);
                     let (amount, fin) =
-                        conn.stream_recv(self.stream_id, &mut buf[written..written + to_read])?;
-                    qlog::h3_data_moved_up(conn.qlog_mut(), self.stream_id, amount, now);
+                        conn.stream_recv(stream_id, &mut buf[written..written + to_read])?;
+                    qlog::h3_data_moved_up(conn.qlog_mut(), stream_id, amount, now);
 
                     debug_assert!(amount <= to_read);
                     *remaining_data_len -= amount;
@@ -422,7 +435,8 @@ impl HttpRecvStream for RecvMessage {
     }
 
     fn priority_update_frame(&mut self) -> Option<HFrame> {
-        self.priority_handler.maybe_encode_frame(self.stream_id)
+        self.priority_handler
+            .maybe_encode_frame(self.stream_info.stream_id())
     }
 
     fn priority_update_sent(&mut self) -> Res<()> {

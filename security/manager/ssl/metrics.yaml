@@ -323,6 +323,18 @@ verification_used_cert_from:
       - dkeeler@mozilla.com
     expires: never
     denominator_metric: tls.certificate_verifications
+  pkcs11_module:
+    type: rate
+    description: >
+      How many successfully-built certificate chains used a certificate from a third-party PKCS#11 module.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2088996
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2088996
+    notification_emails:
+      - dkeeler@mozilla.com
+    expires: never
+    denominator_metric: tls.certificate_verifications
 
 pkcs11:
   third_party_modules_loaded:
@@ -355,11 +367,12 @@ pkcs11:
       - default
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1905453
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2068820
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1905453
     notification_emails:
       - haftandilian@mozilla.com
-    expires: 159
+    expires: 185
     extra_keys:
       filename:
         type: string
@@ -382,9 +395,10 @@ pkcs11:
       - haftandilian@mozilla.com
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1905453
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2068820
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1905453
-    expires: 159
+    expires: 185
 
   builtin_roots_module_source:
     type: labeled_counter

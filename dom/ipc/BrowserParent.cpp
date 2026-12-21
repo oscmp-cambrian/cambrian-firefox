@@ -22,6 +22,7 @@
 #include "mozilla/MiscEvents.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/NativeKeyBindingsType.h"
+#include "mozilla/NeverDestroyed.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/ProcessHangMonitor.h"
@@ -72,6 +73,7 @@
 #include "nsFrameLoaderOwner.h"
 #include "nsFrameManager.h"
 #include "nsIAppWindow.h"
+#include "nsIArray.h"
 #include "nsIBaseWindow.h"
 #include "nsIBrowser.h"
 #include "nsIBrowserController.h"
@@ -138,10 +140,6 @@
 #include "nsSubDocumentFrame.h"
 #include "nsThreadUtils.h"
 
-#ifdef XP_WIN
-#  include "FxRWindowManager.h"
-#endif
-
 #if defined(XP_WIN) && defined(ACCESSIBILITY)
 #  include "mozilla/a11y/AccessibleWrap.h"
 #  include "mozilla/a11y/Compatibility.h"
@@ -173,13 +171,6 @@ LazyLogModule gBrowserFocusLog("BrowserFocus");
 
 #define LOGBROWSERFOCUS(args) \
   MOZ_LOG(gBrowserFocusLog, mozilla::LogLevel::Debug, args)
-
-/* static */
-BrowserParent* BrowserParent::sFocus = nullptr;
-/* static */
-BrowserParent* BrowserParent::sTopLevelWebFocus = nullptr;
-/* static */
-BrowserParent* BrowserParent::sLastMouseRemoteTarget = nullptr;
 
 // The flags passed by the webProgress notifications are 16 bits shifted
 // from the ones registered by webProgressListeners.
@@ -260,13 +251,11 @@ constinit Maybe<RequestingAccessKeyEventData::Data>
 
 namespace dom {
 
-BrowserParent::LayerToBrowserParentTable*
-    BrowserParent::sLayerToBrowserParentTable = nullptr;
+StaticAutoPtr<BrowserParent::LayerToBrowserParentTable>
+    BrowserParent::sLayerToBrowserParentTable;
 
 NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(BrowserParent)
-  NS_INTERFACE_MAP_ENTRY_CONCRETE(BrowserParent)
   NS_INTERFACE_MAP_ENTRY(nsIAuthPromptProvider)
-  NS_INTERFACE_MAP_ENTRY(nsISupportsWeakReference)
   NS_INTERFACE_MAP_ENTRY(nsIDOMEventListener)
   NS_INTERFACE_MAP_ENTRY_AMBIGUOUS(nsISupports, nsIDOMEventListener)
 NS_INTERFACE_MAP_END
@@ -274,17 +263,17 @@ NS_INTERFACE_MAP_END
 NS_IMPL_CYCLE_COLLECTION_CLASS(BrowserParent)
 
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(BrowserParent)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mFrameLoader)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mDestroyingFrameLoader)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mBrowsingContext)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mFrameElement)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mBrowserDOMWindow)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mBrowserHost)
   tmp->UnlinkManager();
-  NS_IMPL_CYCLE_COLLECTION_UNLINK_WEAK_REFERENCE
+  NS_IMPL_CYCLE_COLLECTION_UNLINK_WEAK_PTR
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(BrowserParent)
-  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mFrameLoader)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mDestroyingFrameLoader)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mBrowsingContext)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mFrameElement)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mBrowserDOMWindow)
@@ -296,15 +285,17 @@ NS_IMPL_CYCLE_COLLECTING_ADDREF(BrowserParent)
 NS_IMPL_CYCLE_COLLECTING_RELEASE(BrowserParent)
 
 BrowserParent::BrowserParent(ContentParent* aManager, const TabId& aTabId,
+                             uint64_t aRootOuterWindowId,
                              const TabContext& aContext,
                              CanonicalBrowsingContext* aBrowsingContext,
                              uint32_t aChromeFlags)
     : TabContext(aContext),
       mTabId(aTabId),
+      mRootOuterWindowId(aRootOuterWindowId),
       mBrowsingContext(aBrowsingContext),
       mFrameElement(nullptr),
       mBrowserDOMWindow(nullptr),
-      mFrameLoader(nullptr),
+      mDestroyingFrameLoader(nullptr),
       mChromeFlags(aChromeFlags),
       mContentCache(*this),
       mRect(0, 0, 0, 0),
@@ -325,8 +316,6 @@ BrowserParent::BrowserParent(ContentParent* aManager, const TabId& aTabId,
       mHasPresented(false),
       mIsReadyToHandleInputEvents(false),
       mIsMouseEnterIntoWidgetEventSuppressed(false),
-      mLockedNativePointer(false),
-      mWaitingForNativeMouseMoveAfterUnlock(false),
       mShowingTooltip(false) {
   MOZ_ASSERT(aManager);
 
@@ -365,11 +354,29 @@ BrowserParent::~BrowserParent() {
 }
 
 /* static */
-BrowserParent* BrowserParent::GetFocused() { return sFocus; }
+WeakPtr<BrowserParent>& BrowserParent::FocusSlot() {
+  static NeverDestroyed<WeakPtr<BrowserParent>> sFocus;
+  return *sFocus;
+}
+
+/* static */
+WeakPtr<BrowserParent>& BrowserParent::TopLevelWebFocusSlot() {
+  static NeverDestroyed<WeakPtr<BrowserParent>> sTopLevelWebFocus;
+  return *sTopLevelWebFocus;
+}
+
+/* static */
+WeakPtr<BrowserParent>& BrowserParent::LastMouseRemoteTargetSlot() {
+  static NeverDestroyed<WeakPtr<BrowserParent>> sLastMouseRemoteTarget;
+  return *sLastMouseRemoteTarget;
+}
+
+/* static */
+BrowserParent* BrowserParent::GetFocused() { return FocusSlot().get(); }
 
 /* static */
 BrowserParent* BrowserParent::GetLastMouseRemoteTarget() {
-  return sLastMouseRemoteTarget;
+  return LastMouseRemoteTargetSlot().get();
 }
 
 /*static*/
@@ -401,11 +408,8 @@ already_AddRefed<BrowserParent> BrowserParent::GetBrowserParentFromLayersId(
   if (!sLayerToBrowserParentTable) {
     return nullptr;
   }
-  nsWeakPtr weak = sLayerToBrowserParentTable->Get(uint64_t(aLayersId));
-  if (!weak) {
-    return nullptr;
-  }
-  RefPtr<BrowserParent> browserParent = do_QueryReferent(weak);
+  RefPtr<BrowserParent> browserParent =
+      sLayerToBrowserParentTable->Get(uint64_t(aLayersId)).get();
   return browserParent.forget();
 }
 
@@ -427,8 +431,8 @@ void BrowserParent::AddBrowserParentToTable(layers::LayersId aLayersId,
   if (!sLayerToBrowserParentTable) {
     sLayerToBrowserParentTable = new LayerToBrowserParentTable();
   }
-  sLayerToBrowserParentTable->InsertOrUpdate(
-      uint64_t(aLayersId), do_GetWeakReference(aBrowserParent));
+  sLayerToBrowserParentTable->InsertOrUpdate(uint64_t(aLayersId),
+                                             aBrowserParent);
 }
 
 void BrowserParent::RemoveBrowserParentFromTable(layers::LayersId aLayersId) {
@@ -437,7 +441,6 @@ void BrowserParent::RemoveBrowserParentFromTable(layers::LayersId aLayersId) {
   }
   sLayerToBrowserParentTable->Remove(uint64_t(aLayersId));
   if (sLayerToBrowserParentTable->Count() == 0) {
-    delete sLayerToBrowserParentTable;
     sLayerToBrowserParentTable = nullptr;
   }
 }
@@ -678,7 +681,17 @@ void BrowserParent::SetOwnerElement(Element* aElement) {
 }
 
 void BrowserParent::CacheFrameLoader(nsFrameLoader* aFrameLoader) {
-  mFrameLoader = aFrameLoader;
+  mDestroyingFrameLoader = aFrameLoader;
+}
+
+void BrowserParent::SetOwnerFrameLoader(nsFrameLoader* aFrameLoader) {
+  mOwnerFrameLoader = aFrameLoader;
+
+  VisitChildren([aFrameLoader](BrowserBridgeParent* aBrowser) {
+    if (auto* browserParent = aBrowser->GetBrowserParent()) {
+      browserParent->SetOwnerFrameLoader(aFrameLoader);
+    }
+  });
 }
 
 void BrowserParent::AddWindowListeners() {
@@ -713,14 +726,13 @@ void BrowserParent::Deactivated() {
     // Reuse the normal tooltip hiding method.
     (void)RecvHideTooltip();
   }
-  UnlockNativePointer();
   UnsetTopLevelWebFocus(this);
-  if (sFocus == this) {
-    sFocus = sTopLevelWebFocus;
+  if (FocusSlot() == this) {
+    FocusSlot() = TopLevelWebFocusSlot();
     LOGBROWSERFOCUS(
         ("Deactivated moved focus to top-level web; old: %p, new: %p", this,
-         sFocus));
-    IMEStateManager::OnFocusMovedBetweenBrowsers(this, sFocus);
+         FocusSlot().get()));
+    IMEStateManager::OnFocusMovedBetweenBrowsers(this, FocusSlot().get());
   }
   UnsetLastMouseRemoteTarget(this);
   PointerLockManager::ReleaseLockedRemoteTarget(this);
@@ -775,7 +787,7 @@ void BrowserParent::Destroy() {
   }
 }
 
-mozilla::ipc::IPCResult BrowserParent::RecvDidUnsuppressPainting() {
+mozilla::ipc::IPCResult BrowserParent::RecvReadyToReplaceRetainedPaint() {
   if (!mFrameElement) {
     return IPC_OK();
   }
@@ -785,6 +797,24 @@ mozilla::ipc::IPCResult BrowserParent::RecvDidUnsuppressPainting() {
     subdocFrame->ClearRetainedPaintData();
   }
   return IPC_OK();
+}
+
+mozilla::ipc::IPCResult
+BrowserParent::RecvReadyToReplaceRetainedPaintNormalPriority() {
+  // Only an initial about:blank document sends this. The frame retains the
+  // paint of the previous document only while a BFCache swap waits for a
+  // document that has been loaded or restored, so the initial document must not
+  // replace it. If that document never comes, for example because the load
+  // fails after the swap, the previous document stays visible until this
+  // BrowserParent is destroyed.
+  if (mFrameElement) {
+    nsSubDocumentFrame* subdocFrame =
+        do_QueryFrame(mFrameElement->GetPrimaryFrame());
+    if (subdocFrame && subdocFrame->HasRetainedPaintData()) {
+      return IPC_OK();
+    }
+  }
+  return RecvReadyToReplaceRetainedPaint();
 }
 
 mozilla::ipc::IPCResult BrowserParent::RecvEnsureLayersConnected(
@@ -806,7 +836,7 @@ void BrowserParent::ActorDestroy(ActorDestroyReason why) {
   // Need to close undeleted ContentPermissionRequestParents before tab is
   // closed.
   // FIXME: Why is PContentPermissionRequest not managed by PBrowser?
-  nsTArray<PContentPermissionRequestParent*> parentArray =
+  nsTArray<RefPtr<ContentPermissionRequestParent>> parentArray =
       nsContentPermissionUtils::GetContentPermissionRequestParentById(mTabId);
   for (auto& permissionRequestParent : parentArray) {
     (void)PContentPermissionRequestParent::Send__delete__(
@@ -820,7 +850,7 @@ void BrowserParent::ActorDestroy(ActorDestroyReason why) {
 
   ContentProcessManager* cpm = ContentProcessManager::GetSingleton();
   if (cpm) {
-    cpm->UnregisterRemoteFrame(mTabId);
+    cpm->UnregisterRemoteFrame(this);
   }
 
   if (mRemoteLayerTreeOwner.IsInitialized()) {
@@ -885,7 +915,7 @@ void BrowserParent::ActorDestroy(ActorDestroyReason why) {
     }
   }
 
-  mFrameLoader = nullptr;
+  mDestroyingFrameLoader = nullptr;
 
   // If we were destroyed due to our ManagedEndpoints being dropped, make a
   // point of showing the subframe crashed UI. We don't fire the full
@@ -1123,9 +1153,7 @@ mozilla::ipc::IPCResult BrowserParent::RecvSetDimensions(
   // Nothing further down keeps the size near the size of the screen that the
   // window is on, so do it here. We allow twice the screen size because the
   // size we get for a screen is not always accurate, on Wayland in particular,
-  // and all we need is to keep the size in a range the window can be given. For
-  // a request that carries inner dimensions this is a looser bound than it
-  // looks, since the outer size is larger.
+  // and all we need is to keep the size in a range the window can be given.
   nsCOMPtr<nsIWidget> mainWidget;
   treeOwnerAsWin->GetMainWidget(getter_AddRefs(mainWidget));
   if (mainWidget) {
@@ -1141,10 +1169,7 @@ mozilla::ipc::IPCResult BrowserParent::RecvSetDimensions(
     }
   }
 
-  // treeOwner is the chrome tree owner, but we wan't the content tree owner.
-  nsCOMPtr<nsIWebBrowserChrome> webBrowserChrome = do_GetInterface(treeOwner);
-  NS_ENSURE_TRUE(webBrowserChrome, IPC_OK());
-  webBrowserChrome->SetDimensions(std::move(aRequest));
+  treeOwnerAsWin->SetDimensions(std::move(aRequest));
   return IPC_OK();
 }
 
@@ -1292,6 +1317,23 @@ BrowserParent::AllocPSessionStoreParent() {
 IPCResult BrowserParent::RecvNewWindowGlobal(
     ManagedEndpoint<PWindowGlobalParent>&& aEndpoint,
     const WindowGlobalInit& aInit) {
+  if (!nsContentUtils::IsProcessSpecificIdFrom(aInit.context().mInnerWindowId,
+                                               OtherChildID())) {
+    return IPC_FAIL(this, "Invalid inner window ID from content process");
+  }
+
+  // The root BrowsingContext should use mRootOuterWindowId, other contexts
+  // always use an OuterWindowId generated by this content process.
+  if (aInit.context().mBrowsingContextId == mBrowsingContext->Id()) {
+    if (aInit.context().mOuterWindowId != mRootOuterWindowId) {
+      return IPC_FAIL(this,
+                      "Expected root outer window ID from content process");
+    }
+  } else if (!nsContentUtils::IsProcessSpecificIdFrom(
+                 aInit.context().mOuterWindowId, OtherChildID())) {
+    return IPC_FAIL(this, "Invalid outer window ID from content process");
+  }
+
   RefPtr<CanonicalBrowsingContext> browsingContext =
       CanonicalBrowsingContext::Get(aInit.context().mBrowsingContextId);
   if (!browsingContext) {
@@ -1312,38 +1354,36 @@ IPCResult BrowserParent::RecvNewWindowGlobal(
     return IPC_FAIL(this, "Cannot create without valid documentURI");
   }
 
-  nsCOMPtr<nsIURI> docURI = aInit.documentURI();
-
   // Ensure we never load a document with a content principal in
   // the wrong type of webIsolated process
   // NOTE: Keep the AllowSystem condition in sync with the similar check in
   // DocumentLoadListener::TriggerRedirectToRealChannel.
   EnumSet<ValidatePrincipalOptions> validationOptions = {};
-  if (xpc::IsInAutomation()) {
-    // Automation-Only: chrome://reftest/** + blank subframes
-    bool isChromeReftest = false;
-    if (docURI->SchemeIs("chrome")) {
-      nsAutoCString host;
-      docURI->GetHost(host);
-      isChromeReftest = host.EqualsLiteral("reftest");
-    }
-
-    if (isChromeReftest ||
-        (NS_IsAboutBlank(docURI) && parentWgp && parentWgp->Manager() == this &&
-         parentWgp->DocumentPrincipal()->IsSystemPrincipal())) {
-      validationOptions += ValidatePrincipalOptions::AllowSystemIfLoaded;
-    }
+  if (StaticPrefs::
+          dom_ipc_validatePrincipal_testing_allowContentSystemDocuments() &&
+      xpc::IsInAutomation()) {
+    validationOptions += ValidatePrincipalOptions::AllowSystemIfLoaded;
   }
   if (!Manager()->ValidatePrincipal(aInit.principal(), validationOptions)) {
     return ContentParent::PrincipalValidationIpcFail(aInit.principal(), this,
                                                      __func__);
   }
 
-  // Construct our new WindowGlobalParent, bind, and initialize it.
+  // Construct our new WindowGlobalParent from the fields derived here, bind it,
+  // and reconcile the fields the content process sent.
+  WindowGlobalInit derivedInit(aInit);
+  derivedInit.context().mFields =
+      WindowGlobalActor::ComputeInitialFields(browsingContext);
   RefPtr<WindowGlobalParent> wgp =
-      WindowGlobalParent::CreateDisconnected(aInit, Manager());
-  BindPWindowGlobalEndpoint(std::move(aEndpoint), wgp);
-  wgp->Init();
+      WindowGlobalParent::CreateDisconnected(derivedInit, Manager());
+  if (!wgp) {
+    return IPC_FAIL(this, "Failed to create WindowGlobalParent");
+  }
+
+  if (NS_WARN_IF(!BindPWindowGlobalEndpoint(std::move(aEndpoint), wgp))) {
+    return IPC_FAIL(this, "BindPWindowGlobalEndpoint failed");
+  }
+  wgp->InitFromContentProcess(aInit.context().mFields, Manager());
   return IPC_OK();
 }
 
@@ -1399,6 +1439,11 @@ void BrowserParent::MouseEnterIntoWidget() {
   mIsMouseEnterIntoWidgetEventSuppressed = true;
 }
 
+struct BrowserParent::SentMouseEventData {
+  nsID mUUID;
+  WidgetMouseEventCommand mCommand;
+};
+
 void BrowserParent::SendRealMouseEvent(WidgetMouseEvent& aMouseOrPointerEvent) {
   if (mIsDestroyed) {
     return;
@@ -1411,13 +1456,14 @@ void BrowserParent::SendRealMouseEvent(WidgetMouseEvent& aMouseOrPointerEvent) {
   if (aMouseOrPointerEvent.mReason == WidgetMouseEvent::eReal) {
     if (aMouseOrPointerEvent.mMessage == eMouseExitFromWidget) {
       // Since we are leaving this remote target, so don't need to update
-      // sLastMouseRemoteTarget, and if we are sLastMouseRemoteTarget, reset it
-      // to null.
+      // LastMouseRemoteTargetSlot(), and if we are LastMouseRemoteTargetSlot(),
+      // reset it to null.
       BrowserParent::UnsetLastMouseRemoteTarget(this);
     } else {
       // Last remote target should not be changed without eMouseExitFromWidget.
-      MOZ_ASSERT_IF(sLastMouseRemoteTarget, sLastMouseRemoteTarget == this);
-      sLastMouseRemoteTarget = this;
+      MOZ_ASSERT_IF(LastMouseRemoteTargetSlot(),
+                    LastMouseRemoteTargetSlot().get() == this);
+      LastMouseRemoteTargetSlot() = this;
     }
   }
 
@@ -1554,17 +1600,31 @@ void BrowserParent::SendRealMouseEvent(WidgetMouseEvent& aMouseOrPointerEvent) {
     return;
   }
 
+  nsID uuid = {};
+  if (aMouseOrPointerEvent.mCommand &&
+      StaticPrefs::dom_event_mouse_xbuttons_enabled()) {
+    MOZ_ASSERT(aMouseOrPointerEvent.mMessage == eMouseUp,
+               "mCommand should only be set for eMouseUp.");
+    MOZ_ASSERT(aMouseOrPointerEvent.mButton == MouseButton::eX1 ||
+                   aMouseOrPointerEvent.mButton == MouseButton::eX2,
+               "mCommand should only be set for X1/X2 button presses.");
+    uuid = nsID::GenerateUUID();
+    SentMouseEventData data{uuid, aMouseOrPointerEvent.mCommand};
+    mWaitingReplyMouseEvents.AppendElement(data);
+  }
+
   DebugOnly<bool> ret =
       isInputPriorityEventEnabled
           ? aMouseOrPointerEvent.mClass == ePointerEventClass
                 ? SendRealPointerButtonEvent(
                       *aMouseOrPointerEvent.AsPointerEvent(), guid, blockId)
-                : SendRealMouseButtonEvent(aMouseOrPointerEvent, guid, blockId)
+                : SendRealMouseButtonEvent(aMouseOrPointerEvent, guid, blockId,
+                                           uuid)
       : aMouseOrPointerEvent.mClass == ePointerEventClass
           ? SendNormalPriorityRealPointerButtonEvent(
                 *aMouseOrPointerEvent.AsPointerEvent(), guid, blockId)
           : SendNormalPriorityRealMouseButtonEvent(aMouseOrPointerEvent, guid,
-                                                   blockId);
+                                                   blockId, uuid);
   NS_WARNING_ASSERTION(ret, "SendRealMouseButtonEvent() failed");
   MOZ_ASSERT(!ret || aMouseOrPointerEvent.HasBeenPostedToRemoteProcess());
 }
@@ -1927,14 +1987,8 @@ mozilla::ipc::IPCResult BrowserParent::RecvSynthesizeNativeMouseEvent(
 
 mozilla::ipc::IPCResult BrowserParent::RecvSynthesizeNativeMouseMove(
     const LayoutDeviceIntPoint& aPoint, const Maybe<uint64_t>& aCallbackId) {
-  NS_ENSURE_TRUE(
-      xpc::IsInAutomation()
-          // This is used by pointer lock API.  So, even if it's not
-          // in the automation mode, we need to accept the request.
-          || (mLockedNativePointer || mWaitingForNativeMouseMoveAfterUnlock),
-      IPC_FAIL(this, "Unexpected event"));
+  NS_ENSURE_TRUE(xpc::IsInAutomation(), IPC_FAIL(this, "Unexpected event"));
 
-  mWaitingForNativeMouseMoveAfterUnlock = false;
   nsCOMPtr<nsISynthesizedEventCallback> callback =
       SynthesizedEventCallback::MaybeCreate(this, aCallbackId);
   if (nsCOMPtr<nsIWidget> widget = GetWidget()) {
@@ -2045,42 +2099,6 @@ mozilla::ipc::IPCResult BrowserParent::RecvSynthesizeNativeTouchpadPan(
   return IPC_OK();
 }
 
-mozilla::ipc::IPCResult BrowserParent::RecvLockNativePointer(
-    const nsIWidget::NativePointerLockMode& aNativePointerLockMode) {
-  // XXX(edgar): LockNativePointer IPC message can be removed if pointer lock
-  // is handled mainly from parent process.
-  NS_ENSURE_TRUE(
-      !StaticPrefs::dom_pointer_lock_reset_to_center_from_parent_enabled(),
-      IPC_FAIL(this, "Unexpected request"));
-
-  if (nsCOMPtr<nsIWidget> widget = GetWidget()) {
-    mLockedNativePointer = true;
-    widget->LockNativePointer(aNativePointerLockMode);
-  }
-  return IPC_OK();
-}
-
-void BrowserParent::UnlockNativePointer() {
-  if (!mLockedNativePointer) {
-    return;
-  }
-  if (nsCOMPtr<nsIWidget> widget = GetWidget()) {
-    widget->UnlockNativePointer();
-    mLockedNativePointer = false;
-    mWaitingForNativeMouseMoveAfterUnlock = true;
-  }
-}
-
-mozilla::ipc::IPCResult BrowserParent::RecvUnlockNativePointer() {
-  // XXX(edgar): LockNativePointer IPC message can be removed if pointer lock
-  // is handled mainly from parent process.
-  NS_ENSURE_TRUE(
-      !StaticPrefs::dom_pointer_lock_reset_to_center_from_parent_enabled(),
-      IPC_FAIL(this, "Unexpected request"));
-  UnlockNativePointer();
-  return IPC_OK();
-}
-
 mozilla::ipc::IPCResult BrowserParent::RecvSetNativePointerLockMode(
     const nsIWidget::NativePointerLockMode& aNativePointerLockMode) {
   if (nsCOMPtr<nsIWidget> widget = GetWidget()) {
@@ -2133,7 +2151,11 @@ void BrowserParent::SendRealKeyEvent(WidgetKeyboardEvent& aEvent) {
   NS_WARNING_ASSERTION(ok, "PBrowserParent::SendRealKeyEvent() failed");
   MOZ_ASSERT(!ok || aEvent.HasBeenPostedToRemoteProcess());
   if (ok && aEvent.IsWaitingReplyFromRemoteProcess()) {
-    mWaitingReplyKeyboardEvents.AppendElement(sendKeyEventData);
+    // Although mAlternativeCharCodes contains only 3 items at most and each
+    // item is small, but let's assign it only when we actually store the data
+    // for avoiding unnecessary allocation.
+    sendKeyEventData.mAlternativeCharCodes = aEvent.mAlternativeCharCodes;
+    mWaitingReplyKeyboardEvents.AppendElement(std::move(sendKeyEventData));
   }
 }
 
@@ -2797,7 +2819,11 @@ mozilla::ipc::IPCResult BrowserParent::RecvReplyKeyEvent(
             NS_WARN_IF(data.mModifiers != aEvent.mModifiers) ||
             // The child process should've already cleared the editor commands
             // because we don't use them.
-            NS_WARN_IF(aEvent.HasEditCommands())) {
+            NS_WARN_IF(aEvent.HasEditCommands()) ||
+            // Let's avoid triggering unintended keyboard shortcuts or access
+            // keys.
+            NS_WARN_IF(data.mAlternativeCharCodes !=
+                       aEvent.mAlternativeCharCodes)) {
           // Got different event data from what we stored before dispatching an
           // event with the ID.
           return Nothing();
@@ -2848,12 +2874,21 @@ mozilla::ipc::IPCResult BrowserParent::RecvReplyKeyEvent(
     localEvent.GetAccessKeyCandidates(accessCharCodes);
     if (esm->HandleAccessKey(&localEvent, presContext, accessCharCodes)) {
       status = nsEventStatus_eConsumeNoDefault;
+      // If there is a keyboard event listener, localEvent.PreventDefault() will
+      // be called by EventListenerManager. However, otherwise, the default
+      // shortcut keys in OS may be executed later unless we explicitly consume
+      // the event itself here. To prevent to execute both access key and
+      // shortcut key in OS, we should call PreventDefault() explicitly here.
+      localEvent.PreventDefault();
     }
   }
 
-  RefPtr<Element> frameElement = mFrameElement;
-  EventDispatcher::Dispatch(frameElement, presContext, &localEvent, nullptr,
-                            &status);
+  if (const RefPtr<Element> frameElement = mFrameElement) {
+    EventDispatcher::Dispatch(frameElement, presContext, &localEvent, nullptr,
+                              &status);
+  } else {
+    MOZ_ASSERT(localEvent.DefaultPrevented());
+  }
 
   if (!localEvent.DefaultPrevented() &&
       !localEvent.mFlags.mIsSynthesizedForTests) {
@@ -2864,6 +2899,35 @@ mozilla::ipc::IPCResult BrowserParent::RecvReplyKeyEvent(
     }
   }
 
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult BrowserParent::RecvReplyMouseEvent(bool aPreventDefault,
+                                                           const nsID& aUUID) {
+  MOZ_ASSERT(aUUID != nsID{}, "This should not be sent with zeroed UUID.");
+  // First, check that we are expecting a reply with the UUID
+  // and find the command we should execute as the default action.
+  WidgetMouseEventCommand command;
+  for (const size_t i : IntegerRange(mWaitingReplyMouseEvents.Length())) {
+    const SentMouseEventData& data = mWaitingReplyMouseEvents[i];
+    if (data.mUUID.Equals(aUUID)) {
+      command = data.mCommand;
+      mWaitingReplyMouseEvents.RemoveElementAt(i);
+      break;
+    }
+  }
+  if (NS_WARN_IF(!command)) {
+    return IPC_FAIL(this, "Didn't find mouse event.");
+  }
+  if (aPreventDefault) {
+    // Don't perform default action.
+    return IPC_OK();
+  }
+  RefPtr<nsIWidget> widget = GetWidget();
+  if (NS_WARN_IF(!widget)) {
+    return IPC_OK();
+  }
+  command.Run(widget);
   return IPC_OK();
 }
 
@@ -3337,7 +3401,7 @@ void BrowserParent::SetTopLevelWebFocus(BrowserParent* aBrowserParent) {
   BrowserParent* old = GetFocused();
   if (aBrowserParent && !aBrowserParent->GetBrowserBridgeParent()) {
     // top-level Web content
-    sTopLevelWebFocus = aBrowserParent;
+    TopLevelWebFocusSlot() = aBrowserParent;
     BrowserParent* bp = UpdateFocus();
     if (old != bp) {
       LOGBROWSERFOCUS(
@@ -3350,10 +3414,10 @@ void BrowserParent::SetTopLevelWebFocus(BrowserParent* aBrowserParent) {
 /* static */
 void BrowserParent::UnsetTopLevelWebFocus(BrowserParent* aBrowserParent) {
   BrowserParent* old = GetFocused();
-  if (sTopLevelWebFocus == aBrowserParent) {
+  if (TopLevelWebFocusSlot() == aBrowserParent) {
     // top-level Web content
-    sTopLevelWebFocus = nullptr;
-    sFocus = nullptr;
+    TopLevelWebFocusSlot() = nullptr;
+    FocusSlot() = nullptr;
     if (old) {
       LOGBROWSERFOCUS(
           ("UnsetTopLevelWebFocus moved focus to chrome; old: %p", old));
@@ -3385,8 +3449,8 @@ mozilla::ipc::IPCResult BrowserParent::RecvPerformHapticFeedback(
 
 /* static */
 BrowserParent* BrowserParent::UpdateFocus() {
-  if (!sTopLevelWebFocus) {
-    sFocus = nullptr;
+  if (!TopLevelWebFocusSlot()) {
+    FocusSlot() = nullptr;
     return nullptr;
   }
   nsFocusManager* fm = nsFocusManager::GetFocusManager();
@@ -3402,7 +3466,7 @@ BrowserParent* BrowserParent::UpdateFocus() {
       WindowGlobalParent* globalTop = canonicalTop->GetCurrentWindowGlobal();
       if (globalTop) {
         RefPtr<BrowserParent> globalTopParent = globalTop->GetBrowserParent();
-        if (sTopLevelWebFocus == globalTopParent) {
+        if (TopLevelWebFocusSlot() == globalTopParent.get()) {
           CanonicalBrowsingContext* canonical = bc->Canonical();
           MOZ_ASSERT(
               canonical,
@@ -3411,8 +3475,8 @@ BrowserParent* BrowserParent::UpdateFocus() {
           WindowGlobalParent* global = canonical->GetCurrentWindowGlobal();
           if (global) {
             RefPtr<BrowserParent> parent = global->GetBrowserParent();
-            sFocus = parent;
-            return sFocus;
+            FocusSlot() = parent.get();
+            return FocusSlot().get();
           }
           LOGBROWSERFOCUS(
               ("Focused BrowsingContext did not have WindowGlobalParent."));
@@ -3423,21 +3487,21 @@ BrowserParent* BrowserParent::UpdateFocus() {
       }
     }
   }
-  sFocus = sTopLevelWebFocus;
-  return sFocus;
+  FocusSlot() = TopLevelWebFocusSlot();
+  return FocusSlot().get();
 }
 
 /* static */
 void BrowserParent::UnsetTopLevelWebFocusAll() {
-  if (sTopLevelWebFocus) {
-    UnsetTopLevelWebFocus(sTopLevelWebFocus);
+  if (TopLevelWebFocusSlot()) {
+    UnsetTopLevelWebFocus(TopLevelWebFocusSlot().get());
   }
 }
 
 /* static */
 void BrowserParent::UnsetLastMouseRemoteTarget(BrowserParent* aBrowserParent) {
-  if (sLastMouseRemoteTarget == aBrowserParent) {
-    sLastMouseRemoteTarget = nullptr;
+  if (LastMouseRemoteTargetSlot() == aBrowserParent) {
+    LastMouseRemoteTargetSlot() = nullptr;
   }
 }
 
@@ -3550,13 +3614,8 @@ already_AddRefed<nsFrameLoader> BrowserParent::GetFrameLoader(
     return nullptr;
   }
 
-  if (mFrameLoader) {
-    RefPtr<nsFrameLoader> fl = mFrameLoader;
-    return fl.forget();
-  }
-  RefPtr<Element> frameElement(mFrameElement);
-  RefPtr<nsFrameLoaderOwner> frameLoaderOwner = do_QueryObject(frameElement);
-  return frameLoaderOwner ? frameLoaderOwner->GetFrameLoader() : nullptr;
+  RefPtr<nsFrameLoader> fl = mOwnerFrameLoader.get();
+  return fl.forget();
 }
 
 void BrowserParent::TryCacheDPIAndScale() {
@@ -3672,7 +3731,7 @@ void BrowserParent::SetRenderLayers(bool aEnabled) {
 }
 
 void BrowserParent::SetRenderLayersInternal(bool aEnabled) {
-  (void)SendRenderLayers(aEnabled);
+  (void)SendRenderLayers(aEnabled, NextRenderLayersEpoch());
 
   // Ask the child to repaint/unload layers using the PHangMonitor
   // channel/thread (which may be less congested).
@@ -3702,6 +3761,16 @@ void BrowserParent::PreserveLayers(bool aPreserveLayers) {
   }
   mIsPreservingLayers = aPreserveLayers;
   (void)SendPreserveLayers(aPreserveLayers);
+}
+
+void BrowserParent::TransferLayerState(bool aRenderLayers, bool aPreserveLayers,
+                                       bool aPriorityHint) {
+  PreserveLayers(aPreserveLayers);
+  if (mRenderLayers != aRenderLayers) {
+    mRenderLayers = aRenderLayers;
+    SetRenderLayersInternal(aRenderLayers);
+  }
+  SetPriorityHint(aPriorityHint);
 }
 
 void BrowserParent::NotifyResolutionChanged() {
@@ -3856,6 +3925,11 @@ void BrowserParent::LayerTreeUpdate(bool aActive) {
     return;
   }
 
+  // The frame element shows another page while this one sits in the bfcache.
+  if (mBrowsingContext->IsInBFCache()) {
+    return;
+  }
+
   RefPtr<Element> frameElement = mFrameElement;
   if (NS_WARN_IF(!frameElement)) {
     return;
@@ -3914,7 +3988,8 @@ mozilla::ipc::IPCResult BrowserParent::RecvInvokeDragSession(
     nsTArray<IPCTransferableData>&& aTransferables, const uint32_t& aAction,
     Maybe<BigBuffer>&& aVisualDnDData, const uint32_t& aStride,
     const gfx::SurfaceFormat& aFormat, const LayoutDeviceIntRect& aDragRect,
-    nsIPrincipal* aPrincipal, nsIPolicyContainer* aPolicyContainer,
+    Tainted<RefPtr<nsIPrincipal>>&& aPrincipal,
+    nsIPolicyContainer* aPolicyContainer,
     const CookieJarSettingsArgs& aCookieJarSettingsArgs,
     const MaybeDiscarded<WindowContext>& aSourceWindowContext,
     const MaybeDiscarded<WindowContext>& aSourceTopWindowContext) {
@@ -3949,7 +4024,8 @@ mozilla::ipc::IPCResult BrowserParent::RecvInvokeDragSession(
     return IPC_OK();
   }
 
-  if (!Manager()->ValidatePrincipal(aPrincipal, {})) {
+  auto principal = Manager()->ValidatePrincipal(aPrincipal);
+  if (!principal) {
     return ContentParent::PrincipalValidationIpcFail(aPrincipal, this,
                                                      __func__);
   }
@@ -3959,7 +4035,7 @@ mozilla::ipc::IPCResult BrowserParent::RecvInvokeDragSession(
                                       getter_AddRefs(cookieJarSettings));
 
   RefPtr<RemoteDragStartData> dragStartData = new RemoteDragStartData(
-      this, std::move(aTransferables), aDragRect, aPrincipal, aPolicyContainer,
+      this, std::move(aTransferables), aDragRect, *principal, aPolicyContainer,
       cookieJarSettings, aSourceWindowContext.GetMaybeDiscarded(),
       aSourceTopWindowContext.GetMaybeDiscarded());
 
@@ -4148,7 +4224,10 @@ mozilla::ipc::IPCResult BrowserParent::RecvVisitURI(
   }
   nsCOMPtr<IHistory> history = components::History::Service();
   if (history) {
-    (void)history->VisitURI(widget, aURI, aLastVisitedURI, aFlags, aBrowserId);
+    // The container isn't sent by the content process, so it can't be forged.
+    (void)history->VisitURI(
+        widget, aURI, aLastVisitedURI, aFlags, aBrowserId,
+        mBrowsingContext->OriginAttributesRef().mUserContextId);
   }
   return IPC_OK();
 }
@@ -4254,12 +4333,9 @@ mozilla::ipc::IPCResult BrowserParent::RecvScrollForKeyboard(
 }
 
 mozilla::ipc::IPCResult BrowserParent::RecvIsWindowSupportingProtectedMedia(
-    const uint64_t& aOuterWindowID,
-    IsWindowSupportingProtectedMediaResolver&& aResolve) {
+    const uint64_t&, IsWindowSupportingProtectedMediaResolver&& aResolve) {
 #ifdef XP_WIN
-  bool isFxrWindow =
-      FxRWindowManager::GetInstance()->IsFxRWindow(aOuterWindowID);
-  aResolve(!isFxrWindow);
+  aResolve(true);
 #else
 #  ifdef FUZZING_SNAPSHOT
   return IPC_FAIL(this, "Should only be called on Windows");
@@ -4271,15 +4347,8 @@ mozilla::ipc::IPCResult BrowserParent::RecvIsWindowSupportingProtectedMedia(
 }
 
 mozilla::ipc::IPCResult BrowserParent::RecvIsWindowSupportingWebVR(
-    const uint64_t& aOuterWindowID,
-    IsWindowSupportingWebVRResolver&& aResolve) {
-#ifdef XP_WIN
-  bool isFxrWindow =
-      FxRWindowManager::GetInstance()->IsFxRWindow(aOuterWindowID);
-  aResolve(!isFxrWindow);
-#else
+    const uint64_t&, IsWindowSupportingWebVRResolver&& aResolve) {
   aResolve(true);
-#endif
 
   return IPC_OK();
 }
@@ -4294,7 +4363,7 @@ BrowserParent* BrowserParent::TopLevelBrowserParent() {
 
 mozilla::ipc::IPCResult BrowserParent::RecvRequestPointerLock(
     const bool& aUnadjustedMovement, RequestPointerLockResolver&& aResolve) {
-  if (sTopLevelWebFocus != TopLevelBrowserParent()) {
+  if (TopLevelWebFocusSlot().get() != TopLevelBrowserParent()) {
     aResolve("PointerLockDeniedNotFocused"_ns);
     return IPC_OK();
   }

@@ -151,7 +151,8 @@ class nsDisplayTextOverflowMarker final : public nsPaintedDisplayItem {
       // On OS X, web authors can turn off subpixel text rendering using the
       // CSS property -moz-osx-font-smoothing. If they do that, we don't need
       // to use component alpha layers for the affected text.
-      if (mFrame->StyleFont()->mFont.smoothing == NS_FONT_SMOOTHING_GRAYSCALE) {
+      if (mFrame->StyleFont()->mFont.smoothing ==
+          mozilla::StyleFontSmoothing::Grayscale) {
         return nsRect();
       }
     }
@@ -221,9 +222,9 @@ void nsDisplayTextOverflowMarker::PaintTextToContext(
 
   if (mTextRun) {
     gfx::Point gfxPt(pt.x, pt.y);
-    auto& paletteCache = mFrame->PresContext()->FontPaletteCache();
+    auto* paletteValueSet = mFrame->PresContext()->GetFontPaletteValueSet();
     mTextRun->Draw(gfxTextRun::Range(mTextRun), gfxPt,
-                   gfxTextRun::DrawParams(aCtx, paletteCache), aImgParams);
+                   gfxTextRun::DrawParams(aCtx, paletteValueSet), aImgParams);
     return;
   }
 
@@ -276,11 +277,9 @@ TextOverflow::TextOverflow(nsDisplayListBuilder* aBuilder,
       mBlock(aBlockFrame),
       mScrollContainerFrame(
           nsLayoutUtils::GetScrollContainerFrameFor(aBlockFrame)),
-      mMarkerList(aBuilder),
       mBlockSize(aBlockFrame->GetSize()),
       mBlockWM(aBlockFrame->GetWritingMode()),
       mCanHaveInlineAxisScrollbar(false),
-      mInLineClampContext(aBlockFrame->IsInLineClampContext()),
       mAdjustForPixelSnapping(false) {
   if (mScrollContainerFrame) {
     auto scrollbarStyle =
@@ -482,9 +481,9 @@ void TextOverflow::AnalyzeMarkerEdges(nsIFrame* aFrame,
 LogicalRect TextOverflow::ExamineLineFrames(nsLineBox* aLine,
                                             FrameHashtable* aFramesToHide,
                                             AlignmentEdges* aAlignmentEdges) {
-  // No ellipsing for 'clip' style.
-  bool suppressIStart = mIStart.IsSuppressed(mInLineClampContext);
-  bool suppressIEnd = mIEnd.IsSuppressed(mInLineClampContext);
+  // No ellipsing for 'clip' style except for line-clamp containers.
+  bool suppressIStart = mIStart.IsIStartSuppressed();
+  bool suppressIEnd = mIEnd.IsIEndSuppressed();
   if (mCanHaveInlineAxisScrollbar) {
     LogicalPoint pos(mBlockWM, mScrollContainerFrame->GetScrollPosition(),
                      mBlockSize);
@@ -563,6 +562,7 @@ LogicalRect TextOverflow::ExamineLineFrames(nsLineBox* aLine,
   bool clippedIStartMarker = false;
   bool clippedIEndMarker = false;
   do {
+    aAlignmentEdges->mIEndOuter.reset();
     // Setup marker strings as needed.
     if (guessIStart) {
       mIStart.SetupString(mBlock);
@@ -601,7 +601,6 @@ LogicalRect TextOverflow::ExamineLineFrames(nsLineBox* aLine,
     }
     if (!foundVisibleTextOrAtomic && retryEmptyLine) {
       aAlignmentEdges->mAssignedInner = false;
-      aAlignmentEdges->mIEndOuter = 0;
       aFramesToHide->Clear();
       pass = -1;
       if (mIStart.IsNeeded() && mIStart.mActive && !clippedIStartMarker) {
@@ -638,18 +637,17 @@ LogicalRect TextOverflow::ExamineLineFrames(nsLineBox* aLine,
       mIStart.mActive = guessIStart = istartWantsMarker;
       mIEnd.mISize = mIEnd.mIntrinsicISize;
       mIEnd.mActive = guessIEnd = iendWantsMarker;
-      // If we wanted to place a block ellipsis but didn't, due to not having
-      // any visible content to align to or the line's content being scrolled
-      // out of view, then clip the ellipsis so that it looks like it is aligned
-      // with the out of view content.
-      if (mIEnd.IsNeeded() && mIEnd.mActive && mIEnd.HasBlockEllipsis()) {
+      // Clip the block ellipsis only when there is out-of-view content to align
+      // it to, rather than a genuinely empty line.
+      if (mIEnd.IsNeeded() && mIEnd.mActive && mIEnd.HasBlockEllipsis() &&
+          aAlignmentEdges->mIEndOuter) {
         NS_ASSERTION(nonSnappedContentArea.IStart(mBlockWM) >
-                         aAlignmentEdges->mIEndOuter,
+                         *aAlignmentEdges->mIEndOuter,
                      "Expected the alignment edge for the out of view content "
                      "to be before the start of the content area");
         mIEnd.mISize = std::max(
             mIEnd.mIntrinsicISize - (nonSnappedContentArea.IStart(mBlockWM) -
-                                     aAlignmentEdges->mIEndOuter),
+                                     *aAlignmentEdges->mIEndOuter),
             0);
       }
       continue;
@@ -687,10 +685,15 @@ void TextOverflow::ProcessLine(const nsDisplayListSet& aLists, nsLineBox* aLine,
   mIStart.Reset();
   mIStart.mActive = !mIStart.mTextOverflowStyle->IsClip();
   mIEnd.Reset();
+  Maybe<Marker> prevIEnd;
   if (aLine->HasLineClampEllipsis()) {
+    prevIEnd = Some(mIEnd);
     mIEnd.mBlockEllipsis = mBlock->GetLineClampBlockEllipsis();
+    // Force mIEnd to be recomputed for this line, since we now have a block
+    // ellipsis.
+    mIEnd.mInitialized = false;
   }
-  mIEnd.mActive = !mIEnd.IsSuppressed(mInLineClampContext);
+  mIEnd.mActive = !mIEnd.IsIEndSuppressed();
 
   FrameHashtable framesToHide(64);
   AlignmentEdges alignmentEdges;
@@ -701,9 +704,9 @@ void TextOverflow::ProcessLine(const nsDisplayListSet& aLists, nsLineBox* aLine,
   if (!needIStart && !needIEnd) {
     return;
   }
-  NS_ASSERTION(!mIStart.IsSuppressed(mInLineClampContext) || !needIStart,
+  NS_ASSERTION(!mIStart.IsIStartSuppressed() || !needIStart,
                "left marker when not needed");
-  NS_ASSERTION(!mIEnd.IsSuppressed(mInLineClampContext) || !needIEnd,
+  NS_ASSERTION(!mIEnd.IsIEndSuppressed() || !needIEnd,
                "right marker when not needed");
 
   // If there is insufficient space for both markers then keep the one on the
@@ -732,16 +735,12 @@ void TextOverflow::ProcessLine(const nsDisplayListSet& aLists, nsLineBox* aLine,
                               alignmentEdges.ISize(), 1);
     insideMarkersArea.IntersectRect(insideMarkersArea, alignmentRect);
   } else {
-    // There was no content on the line that was visible at the current scolled
-    // position.  If we wanted to place a block ellipsis but failed due to
-    // having no visible content to align it to, we still need to ensure it
-    // is displayed.  It goes at the start of the line, even though it's an
-    // IEnd marker, since that is the side of the line that the content has
-    // been scrolled past.  We set the insideMarkersArea to a zero-sized
-    // rectangle placed next to the scrolled-out-of-view content.
+    // Place the block ellipsis next to scrolled-out-of-view content, or at the
+    // line's start if there is no content to align it to.
     if (mIEnd.HasBlockEllipsis()) {
-      insideMarkersArea = LogicalRect(mBlockWM, alignmentEdges.mIEndOuter,
-                                      insideMarkersArea.BStart(mBlockWM), 0, 1);
+      insideMarkersArea = LogicalRect(
+          mBlockWM, alignmentEdges.mIEndOuter.valueOr(aLine->IStart()),
+          insideMarkersArea.BStart(mBlockWM), 0, 1);
     }
   }
 
@@ -752,6 +751,11 @@ void TextOverflow::ProcessLine(const nsDisplayListSet& aLists, nsLineBox* aLine,
   }
   CreateMarkers(aLine, needIStart, needIEnd, insideMarkersArea, contentArea,
                 aLineNumber);
+  if (prevIEnd) {
+    // Restore previous mIEnd since we've painted the block ellipsis and may
+    // need the text-overflow marker for subsequent lines.
+    mIEnd = prevIEnd.extract();
+  }
 }
 
 void TextOverflow::PruneDisplayListContents(
@@ -850,10 +854,10 @@ bool TextOverflow::CanHaveOverflowMarkers(nsBlockFrame* aBlockFrame,
 
   // Make text-overflow: ellipsis work on the <input> editor.
   if (aBlockFrame->Style()->GetPseudoType() ==
-      PseudoStyleType::MozTextControlEditingRoot) {
+          PseudoStyleType::MozTextControlEditingRoot &&
+      MOZ_LIKELY(IsTextInputScrolledContent(aBlockFrame->GetParent()))) {
     MOZ_ASSERT(IsInlineAxisOverflowVisible(*aBlockFrame),
                "The control editing root must create overflow");
-    MOZ_DIAGNOSTIC_ASSERT(IsTextInputScrolledContent(aBlockFrame->GetParent()));
     auto* scc = static_cast<ScrollContainerFrame*>(
         aBlockFrame->GetParent()->GetParent());
     if (scc->GetScrollPosition() != nsPoint()) {

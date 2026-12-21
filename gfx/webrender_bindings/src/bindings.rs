@@ -40,14 +40,13 @@ use webrender::render_backend_pool::{PoolMemberSetup, RenderBackendPool};
 use webrender::sw_compositor::SwCompositor;
 use webrender::{
     api::units::*, api::*, create_webrender_instance, render_api::*, set_profiler_hooks, AsyncPropertySampler,
-    AsyncScreenshotHandle, ClipRadius, Compositor, CompositorCapabilities, CompositorConfig, CompositorInputConfig,
-    CompositorKind, CompositorSurfaceTransform, CompositorSurfaceUsage, Device, DeviceOptions, FrameBuilderConfig,
-    LayerCompositor,
+    AsyncScreenshotHandle, ClipRadius, Compositor, CompositorCapabilities, CompositorConfig, CompositorKind,
+    CompositorSurfaceTransform, Device, DeviceOptions, FrameBuilderConfig, GlBackendConfig, GpuBackendConfig,
     MappableCompositor, MappedTileInfo, NativeSurfaceHandle, NativeSurfaceId, NativeSurfaceInfo, NativeTileId,
-    PartialPresentCompositor,
     PendingShadersToPrecache, PipelineInfo, ProfilerHooks, RecordedFrameHandle, RenderBackendHooks, Renderer,
     RendererStats, SWGLCompositeSurfaceInfo, SceneBuilderHooks, ShaderPrecacheFlags, Shaders, SharedShaders,
-    TextureCacheConfig, UploadMethod, WebRenderOptions, WindowProperties, WindowVisibility, ONE_TIME_USAGE_HINT,
+    SwapchainMode, TextureCacheConfig, UploadMethod, WebRenderOptions, WindowProperties, WindowVisibility,
+    ONE_TIME_USAGE_HINT,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
@@ -186,12 +185,17 @@ pub struct DocumentHandle {
 
 impl DocumentHandle {
     pub fn new(
-        api: RenderApi,
+        mut api: RenderApi,
         hit_tester: Option<Arc<dyn ApiHitTester>>,
         size: DeviceIntSize,
         id: u32,
     ) -> DocumentHandle {
         let doc = api.add_document_with_id(size, id);
+        if static_prefs::pref!("gfx.webrender.enforce-embed-policy") {
+            let mut txn = Transaction::new();
+            txn.set_embed_policy_enforcement(true);
+            api.send_transaction(doc, txn);
+        }
         let hit_tester_request = if hit_tester.is_none() {
             // Request the hit tester early to reduce the likelihood of blocking on the
             // first hit testing query.
@@ -370,6 +374,7 @@ pub struct WrImageDescriptor {
     pub opacity: OpacityType,
     // TODO(gw): Remove this flag (use prim flags instead).
     pub prefer_compositor_surface: bool,
+    pub is_drm_source: bool,
 }
 
 impl<'a> From<&'a WrImageDescriptor> for ImageDescriptor {
@@ -378,6 +383,10 @@ impl<'a> From<&'a WrImageDescriptor> for ImageDescriptor {
 
         if desc.opacity == OpacityType::Opaque {
             flags |= ImageDescriptorFlags::IS_OPAQUE;
+        }
+
+        if desc.is_drm_source {
+            flags |= ImageDescriptorFlags::IS_DRM_SOURCE;
         }
 
         ImageDescriptor {
@@ -438,7 +447,9 @@ impl ExternalImageHandler for WrExternalImageHandler {
         ExternalImage {
             uv: TexelRect::new(image.u0, image.v0, image.u1, image.v1),
             source: match image.image_type {
-                WrExternalImageType::NativeTexture => ExternalImageSource::NativeTexture(ExternalTextureHandle(image.handle)),
+                WrExternalImageType::NativeTexture => {
+                    ExternalImageSource::NativeTexture(ExternalTextureHandle(image.handle))
+                },
                 WrExternalImageType::RawData => {
                     ExternalImageSource::RawData(unsafe { make_slice(image.buff, image.size) })
                 },
@@ -511,11 +522,6 @@ pub struct WrComputedTransformData {
     pub scale_from: LayoutSize,
     pub vertical_flip: bool,
     pub rotation: WrRotation,
-}
-
-#[repr(C)]
-pub struct WrTransformInfo {
-    pub transform: LayoutTransform,
 }
 
 fn get_proc_address(glcontext_ptr: *mut c_void, name: &str) -> *const c_void {
@@ -1098,6 +1104,15 @@ impl SceneBuilderHooks for APZCallbacks {
     fn deregister(&self) {
         unsafe { apz_deregister_updater(self.window_id) }
     }
+
+    fn embed_policy_violation(&self, _document_id: DocumentId, embedder: PipelineId, child: PipelineId) {
+        let msg = CString::new(format!(
+            "WebRender ignored an iframe of pipeline {:?} in pipeline {:?}",
+            child, embedder
+        ))
+        .unwrap();
+        unsafe { gfx_critical_note(msg.as_ptr()) };
+    }
 }
 
 struct RenderBackendCallbacks;
@@ -1297,6 +1312,7 @@ fn placeholder_frame_builder_config() -> FrameBuilderConfig {
         low_quality_pinch_zoom: false,
         max_shared_surface_size: 4096,
         enable_dithering: false,
+        enable_yuv_overlay_stability: false,
     }
 }
 
@@ -1425,7 +1441,7 @@ fn wr_device_new(gl_context: *mut c_void, pc: Option<&mut WrProgramCache>) -> De
     let cached_programs = pc.map(|cached_programs| Rc::clone(cached_programs.rc_get()));
 
     Device::new(
-        gl,
+        GpuBackendConfig::Gl(GlBackendConfig::new(gl)),
         DeviceOptions {
             crash_annotator: Some(Box::new(MozCrashAnnotator)),
             resource_override_path,
@@ -1433,11 +1449,9 @@ fn wr_device_new(gl_context: *mut c_void, pc: Option<&mut WrProgramCache>) -> De
             upload_method,
             batched_upload_threshold: 512 * 512,
             cached_programs,
-            allow_texture_storage_support: true,
             allow_texture_swizzling: true,
             dump_shader_source: None,
             surface_origin_is_top_left: false,
-            panic_on_gl_error: false,
         },
     )
 }
@@ -1446,7 +1460,6 @@ extern "C" {
     fn wr_compositor_create_surface(
         compositor: *mut c_void,
         id: NativeSurfaceId,
-        virtual_offset: DeviceIntPoint,
         tile_size: DeviceIntSize,
         is_opaque: bool,
     );
@@ -1521,26 +1534,19 @@ extern "C" {
         stride: &mut i32,
     );
     fn wr_compositor_unmap_tile(compositor: *mut c_void);
-
-    fn wr_partial_present_compositor_set_buffer_damage_region(
+    fn wr_compositor_get_swapchain_mode(
         compositor: *mut c_void,
-        rects: *const DeviceIntRect,
-        n_rects: usize,
+        uses_os_layers: &mut bool,
+        max_partial_present_rects: &mut usize,
     );
 }
 
 pub struct WrCompositor(*mut c_void);
 
 impl Compositor for WrCompositor {
-    fn create_surface(
-        &mut self,
-        id: NativeSurfaceId,
-        virtual_offset: DeviceIntPoint,
-        tile_size: DeviceIntSize,
-        is_opaque: bool,
-    ) {
+    fn create_surface(&mut self, id: NativeSurfaceId, tile_size: DeviceIntSize, is_opaque: bool) {
         unsafe {
-            wr_compositor_create_surface(self.0, id, virtual_offset, tile_size, is_opaque);
+            wr_compositor_create_surface(self.0, id, tile_size, is_opaque);
         }
     }
 
@@ -1580,12 +1586,7 @@ impl Compositor for WrCompositor {
         }
     }
 
-    fn bind(
-        &mut self,
-        id: NativeTileId,
-        dirty_rect: DeviceIntRect,
-        valid_rect: DeviceIntRect,
-    ) -> NativeSurfaceInfo {
+    fn bind(&mut self, id: NativeTileId, dirty_rect: DeviceIntRect, valid_rect: DeviceIntRect) -> NativeSurfaceInfo {
         let mut surface_info = NativeSurfaceInfo {
             origin: DeviceIntPoint::zero(),
             handle: NativeSurfaceHandle::DEFAULT,
@@ -1663,8 +1664,6 @@ impl Compositor for WrCompositor {
         }
     }
 
-    fn enable_native_compositor(&mut self, _enable: bool) {}
-
     fn deinit(&mut self) {
         unsafe {
             wr_compositor_deinit(self.0);
@@ -1686,323 +1685,58 @@ impl Compositor for WrCompositor {
             visibility
         }
     }
-}
 
-struct NativeLayer {
-    id: NativeSurfaceId,
-    size: DeviceIntSize,
-    is_opaque: bool,
-    frames_since_used: usize,
-    usage: CompositorSurfaceUsage,
-}
-
-pub struct WrLayerCompositor {
-    compositor: *mut c_void,
-    next_layer_id: u64,
-    surface_pool: Vec<NativeLayer>,
-    visual_tree: Vec<NativeLayer>,
-    enable_screenshot: bool,
-    frames_since_using_multiple_layers: Option<u32>,
-}
-
-impl WrLayerCompositor {
-    fn new(compositor: *mut c_void) -> Self {
-        WrLayerCompositor {
-            compositor,
-            next_layer_id: 0,
-            surface_pool: Vec::new(),
-            visual_tree: Vec::new(),
-            enable_screenshot: false,
-            frames_since_using_multiple_layers: None,
-        }
-    }
-
-    fn reuse_same_tree(&mut self, input: &CompositorInputConfig) -> bool {
-        if input.layers.len() != self.visual_tree.len() {
-            return false;
-        }
-
-        for (request, layer) in input.layers.iter().zip(self.visual_tree.iter()) {
-            if layer.is_opaque != request.is_opaque || !layer.usage.matches(&request.usage) {
-                return false;
-            }
-
-            match layer.usage {
-                CompositorSurfaceUsage::Content => {
-                    if layer.size != request.clip_rect.size() {
-                        return false;
-                    }
-                },
-                CompositorSurfaceUsage::External { .. } => {},
-                CompositorSurfaceUsage::DebugOverlay => {},
-            };
-        }
-
-        for (request, layer) in input.layers.iter().zip(self.visual_tree.iter_mut()) {
-            layer.frames_since_used = 0;
-
-            // Copy across (potentially) updated external image id
-            layer.usage = request.usage;
-            match layer.usage {
-                CompositorSurfaceUsage::Content | CompositorSurfaceUsage::DebugOverlay => {},
-                CompositorSurfaceUsage::External { external_image_id, .. } => unsafe {
-                    wr_compositor_attach_external_image(self.compositor, layer.id, external_image_id);
-                },
-            }
-        }
-
-        true
-    }
-
-    fn use_multiple_layers_except_debug_layer(&mut self, input: &CompositorInputConfig) -> bool {
-        let is_debug_layer = |usage: &CompositorSurfaceUsage| -> bool {
-            match usage {
-                CompositorSurfaceUsage::DebugOverlay => true,
-                CompositorSurfaceUsage::Content | CompositorSurfaceUsage::External { .. } => false,
-            }
-        };
-
-        let count = input
-            .layers
-            .iter()
-            .filter(|layer| !is_debug_layer(&layer.usage))
-            .count();
-
-        count > 1
-    }
-}
-
-impl LayerCompositor for WrLayerCompositor {
-    // Begin compositing a frame with the supplied input config
-    fn begin_frame(&mut self, input: &CompositorInputConfig) -> bool {
-        const FRAME_COUNT_BEFORE_DISABLING_SYNC_DCOMP_COMMIT: u32 = 60;
-
-        let mut destroy_all_layers = false;
-        if self.enable_screenshot != input.enable_screenshot {
-            if input.enable_screenshot {
-                // Screenshot should not use multiple layers.
-                assert!(!self.use_multiple_layers_except_debug_layer(input));
-                // Force to disable requesting sync dcomp commit.
-                self.frames_since_using_multiple_layers = None;
-            } else {
-                assert!(self.frames_since_using_multiple_layers.is_none());
-            }
-            self.enable_screenshot = input.enable_screenshot;
-            destroy_all_layers = true;
-        }
-
-        if self.use_multiple_layers_except_debug_layer(input) {
-            assert!(!self.enable_screenshot);
-
-            if self.frames_since_using_multiple_layers.is_none() {
-                destroy_all_layers = true;
-            }
-            // Use of multiple layers requests sync dcomp commit.
-            self.frames_since_using_multiple_layers = Some(0);
-        } else {
-            match self.frames_since_using_multiple_layers {
-                None => {
-                    // Do not request sync dcomp commit.
-                },
-                Some(count) => {
-                    if count < FRAME_COUNT_BEFORE_DISABLING_SYNC_DCOMP_COMMIT {
-                        // Keep to requet sync dcomp commit to avoid frequent layers creation.
-                        self.frames_since_using_multiple_layers = Some(count + 1);
-                    } else {
-                        destroy_all_layers = true;
-                        // Stop to requet sync dcomp commit.
-                        self.frames_since_using_multiple_layers = None;
-                    }
-                },
-            }
-        };
-
-        // Request sync dcomp commit if multiple layers are using/used.
-        let needs_sync_dcomp_commit = self.frames_since_using_multiple_layers.is_some();
-
-        // Discard all layers to recreate them
-        if destroy_all_layers {
-            let mut layers_to_destroy = Vec::new();
-            self.surface_pool.append(&mut self.visual_tree);
-            assert!(self.visual_tree.is_empty());
-            mem::swap(&mut self.surface_pool, &mut layers_to_destroy);
-            for layer in layers_to_destroy {
-                unsafe {
-                    wr_compositor_destroy_surface(self.compositor, layer.id);
-                }
-            }
-        }
-
-        unsafe {
-            wr_compositor_begin_frame(self.compositor);
-        }
-
-        let reuse = self.reuse_same_tree(input);
-        if reuse {
-            // Do not request full render.
-            return false;
-        }
-
-        self.surface_pool.append(&mut self.visual_tree);
-        assert!(self.visual_tree.is_empty());
-
-        for request in input.layers {
-            let size = request.clip_rect.size();
-
-            let existing_index = self
-                .surface_pool
-                .iter()
-                .position(|layer| layer.is_opaque == request.is_opaque && layer.usage.matches(&request.usage));
-
-            let mut layer = match existing_index {
-                Some(existing_index) => {
-                    let mut layer = self.surface_pool.swap_remove(existing_index);
-
-                    layer.frames_since_used = 0;
-
-                    // Copy across (potentially) updated external image id
-                    layer.usage = request.usage;
-
-                    layer
-                },
-                None => {
-                    let id = NativeSurfaceId(self.next_layer_id);
-                    self.next_layer_id += 1;
-
-                    unsafe {
-                        match request.usage {
-                            CompositorSurfaceUsage::Content | CompositorSurfaceUsage::DebugOverlay => {
-                                wr_compositor_create_swapchain_surface(
-                                    self.compositor,
-                                    id,
-                                    size,
-                                    request.is_opaque,
-                                    needs_sync_dcomp_commit,
-                                );
-                            },
-                            CompositorSurfaceUsage::External { .. } => {
-                                wr_compositor_create_external_surface(self.compositor, id, request.is_opaque);
-                            },
-                        }
-                    }
-
-                    NativeLayer {
-                        id,
-                        size,
-                        is_opaque: request.is_opaque,
-                        frames_since_used: 0,
-                        usage: request.usage,
-                    }
-                },
-            };
-
-            match layer.usage {
-                CompositorSurfaceUsage::Content | CompositorSurfaceUsage::DebugOverlay => {
-                    if layer.size.width != size.width || layer.size.height != size.height {
-                        unsafe {
-                            wr_compositor_resize_swapchain(self.compositor, layer.id, size);
-                        }
-                        layer.size = size;
-                    }
-                },
-                CompositorSurfaceUsage::External { external_image_id, .. } => unsafe {
-                    wr_compositor_attach_external_image(self.compositor, layer.id, external_image_id);
-                },
-            }
-
-            self.visual_tree.push(layer);
-        }
-
-        for layer in &mut self.surface_pool {
-            layer.frames_since_used += 1;
-        }
-
-        // Request full render.
-        true
-    }
-
-    // Bind a layer by index for compositing into
-    fn bind_layer(&mut self, index: usize, dirty_rects: &[DeviceIntRect]) {
-        let layer = &self.visual_tree[index];
-
-        unsafe {
-            wr_compositor_bind_swapchain(self.compositor, layer.id, dirty_rects.as_ptr(), dirty_rects.len());
-        }
-    }
-
-    // Finish compositing a layer and present the swapchain
-    fn present_layer(&mut self, index: usize, dirty_rects: &[DeviceIntRect]) {
-        let layer = &self.visual_tree[index];
-
-        unsafe {
-            wr_compositor_present_swapchain(self.compositor, layer.id, dirty_rects.as_ptr(), dirty_rects.len());
-        }
-    }
-
-    fn add_surface(
+    fn create_swapchain_surface(
         &mut self,
-        index: usize,
-        transform: CompositorSurfaceTransform,
-        clip_rect: DeviceIntRect,
-        image_rendering: ImageRendering,
-        rounded_clip_rect: DeviceIntRect,
-        rounded_clip_radii: ClipRadius,
+        id: NativeSurfaceId,
+        size: DeviceIntSize,
+        is_opaque: bool,
+        needs_sync_commit: bool,
     ) {
-        let layer = &self.visual_tree[index];
-
         unsafe {
-            wr_compositor_add_surface(
-                self.compositor,
-                layer.id,
-                &transform,
-                clip_rect,
-                image_rendering,
-                rounded_clip_rect,
-                rounded_clip_radii,
-            );
+            wr_compositor_create_swapchain_surface(self.0, id, size, is_opaque, needs_sync_commit);
         }
     }
 
-    // Finish compositing this frame
-    fn end_frame(&mut self) {
+    fn resize_swapchain(&mut self, id: NativeSurfaceId, size: DeviceIntSize) {
         unsafe {
-            wr_compositor_end_frame(self.compositor);
+            wr_compositor_resize_swapchain(self.0, id, size);
         }
+    }
 
-        // Destroy any unused surface pool entries
-        let mut layers_to_destroy = Vec::new();
+    fn bind_swapchain(&mut self, id: NativeSurfaceId, dirty_rects: &[DeviceIntRect]) {
+        unsafe {
+            wr_compositor_bind_swapchain(self.0, id, dirty_rects.as_ptr(), dirty_rects.len());
+        }
+    }
 
-        self.surface_pool.retain(|layer| {
-            let keep = layer.frames_since_used < 3;
-
-            if !keep {
-                layers_to_destroy.push(layer.id);
-            }
-
-            keep
-        });
-
-        for layer_id in layers_to_destroy {
-            unsafe {
-                wr_compositor_destroy_surface(self.compositor, layer_id);
-            }
+    fn present_swapchain(&mut self, id: NativeSurfaceId, dirty_rects: &[DeviceIntRect]) {
+        unsafe {
+            wr_compositor_present_swapchain(self.0, id, dirty_rects.as_ptr(), dirty_rects.len());
         }
     }
 
     fn get_window_properties(&self) -> WindowProperties {
         unsafe {
             let mut props: WindowProperties = Default::default();
-            wr_compositor_get_window_properties(self.compositor, &mut props);
+            wr_compositor_get_window_properties(self.0, &mut props);
             props
         }
     }
-}
 
-impl Drop for WrLayerCompositor {
-    fn drop(&mut self) {
-        for layer in self.surface_pool.iter().chain(self.visual_tree.iter()) {
-            unsafe {
-                wr_compositor_destroy_surface(self.compositor, layer.id);
+    fn get_swapchain_mode(&self) -> SwapchainMode {
+        let mut uses_os_layers = false;
+        let mut max_partial_present_rects = 0;
+        unsafe {
+            wr_compositor_get_swapchain_mode(self.0, &mut uses_os_layers, &mut max_partial_present_rects);
+        }
+        if uses_os_layers {
+            SwapchainMode::OsLayers {
+                max_partial_present_rects,
+            }
+        } else {
+            SwapchainMode::WindowFramebuffer {
+                max_partial_present_rects,
             }
         }
     }
@@ -2072,16 +1806,6 @@ impl MappableCompositor for WrCompositor {
     }
 }
 
-pub struct WrPartialPresentCompositor(*mut c_void);
-
-impl PartialPresentCompositor for WrPartialPresentCompositor {
-    fn set_buffer_damage_region(&mut self, rects: &[DeviceIntRect]) {
-        unsafe {
-            wr_partial_present_compositor_set_buffer_damage_region(self.0, rects.as_ptr(), rects.len());
-        }
-    }
-}
-
 /// A wrapper around a strong reference to a Shaders object, and around the
 /// Device object that was used to create the shaders.
 ///
@@ -2147,9 +1871,6 @@ pub extern "C" fn wr_window_new(
     document_id: u32,
     compositor: *mut c_void,
     use_native_compositor: bool,
-    use_partial_present: bool,
-    max_partial_present_rects: usize,
-    draw_previous_partial_present_regions: bool,
     out_handle: &mut *mut DocumentHandle,
     out_renderer: &mut *mut Renderer,
     out_max_texture_size: *mut i32,
@@ -2162,7 +1883,7 @@ pub extern "C" fn wr_window_new(
     low_quality_pinch_zoom: bool,
     max_shared_surface_size: i32,
     enable_subpixel_aa: bool,
-    use_layer_compositor: bool,
+    limit_sdr_yuv_external_composites: bool,
 ) -> bool {
     assert!(unsafe { is_in_render_thread() });
 
@@ -2229,23 +1950,13 @@ pub extern "C" fn wr_window_new(
                 use_native_compositor,
             )),
         }
-    } else if use_layer_compositor {
-        CompositorConfig::Layer {
-            compositor: Box::new(WrLayerCompositor::new(compositor)),
-        }
     } else if use_native_compositor {
         CompositorConfig::Native {
             compositor: Box::new(WrCompositor(compositor)),
         }
     } else {
-        CompositorConfig::Draw {
-            max_partial_present_rects,
-            draw_previous_partial_present_regions,
-            partial_present: if use_partial_present {
-                Some(Box::new(WrPartialPresentCompositor(compositor)))
-            } else {
-                None
-            },
+        CompositorConfig::Layer {
+            compositor: Box::new(WrCompositor(compositor)),
         }
     };
 
@@ -2274,8 +1985,9 @@ pub extern "C" fn wr_window_new(
         false
     };
 
-    let enable_shared_instance_buffer =
-        static_prefs::pref!("gfx.webrender.shared-instance-buffer");
+    let enable_yuv_overlay_stability = cfg!(target_os = "windows");
+
+    let enable_shared_instance_buffer = static_prefs::pref!("gfx.webrender.shared-instance-buffer");
 
     let opts = WebRenderOptions {
         enable_aa: true,
@@ -2338,20 +2050,25 @@ pub extern "C" fn wr_window_new(
         surface_origin_is_top_left,
         compositor_config,
         enable_gpu_markers,
-        panic_on_gl_error,
         picture_tile_size,
         texture_cache_config,
         reject_software_rasterizer,
         low_quality_pinch_zoom,
         max_shared_surface_size,
         enable_dithering,
+        enable_yuv_overlay_stability,
+        limit_sdr_yuv_external_composites,
         enable_shared_instance_buffer,
         ..Default::default()
     };
 
     let window_size = DeviceIntSize::new(window_width, window_height);
     let notifier = Box::new(CppNotifier { window_id });
-    let (renderer, sender) = match create_webrender_instance(gl, notifier, opts, shaders.map(|sh| &sh.shaders)) {
+    let backend = GpuBackendConfig::Gl(GlBackendConfig {
+        panic_on_error: panic_on_gl_error,
+        ..GlBackendConfig::new(gl)
+    });
+    let (renderer, sender) = match create_webrender_instance(backend, notifier, opts, shaders.map(|sh| &sh.shaders)) {
         Ok((renderer, sender)) => (renderer, sender),
         Err(e) => {
             warn!(" Failed to create a Renderer: {:?}", e);
@@ -2544,6 +2261,22 @@ pub extern "C" fn wr_transaction_remove_pipeline(txn: &mut Transaction, pipeline
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wr_transaction_set_embed_policy(
+    txn: &mut Transaction,
+    pipeline_id: WrPipelineId,
+    restricted: bool,
+    namespaces: *const u32,
+    namespace_count: usize,
+) {
+    let policy = if restricted {
+        webrender::api::EmbedPolicy::Restricted(make_slice(namespaces, namespace_count).to_vec())
+    } else {
+        webrender::api::EmbedPolicy::Unrestricted
+    };
+    txn.set_embed_policy(pipeline_id, policy);
+}
+
+#[no_mangle]
 pub extern "C" fn wr_transaction_set_display_list(
     txn: &mut Transaction,
     epoch: WrEpoch,
@@ -2552,10 +2285,12 @@ pub extern "C" fn wr_transaction_set_display_list(
     dl_descriptor: BuiltDisplayListDescriptor,
     dl_items_data: &mut WrVecU8,
     dl_spatial_tree_data: &mut WrVecU8,
+    dl_interner_delta: &mut WrVecU8,
 ) {
     let payload = DisplayListPayload {
         items_data: dl_items_data.flush_into_vec(),
         spatial_tree: dl_spatial_tree_data.flush_into_vec(),
+        interner_delta: dl_interner_delta.flush_into_vec(),
     };
 
     let dl = BuiltDisplayList::from_data(payload, dl_descriptor);
@@ -2739,7 +2474,7 @@ pub extern "C" fn wr_resource_updates_add_blob_image(
         descriptor.into(),
         Arc::new(bytes.flush_into_vec()),
         visible_rect,
-        if descriptor.format == ImageFormat::BGRA8 || adjusted > tile_size {
+        if descriptor.format == ImageFormat::BGRA8 || adjusted > tile_size || tile_size > DEFAULT_TILE_SIZE {
             Some(adjusted)
         } else {
             None
@@ -2877,6 +2612,15 @@ pub extern "C" fn wr_resource_updates_add_snapshot_image(txn: &mut Transaction, 
 #[no_mangle]
 pub extern "C" fn wr_resource_updates_delete_snapshot_image(txn: &mut Transaction, key: SnapshotImageKey) {
     txn.delete_snapshot_image(key);
+}
+
+#[no_mangle]
+pub extern "C" fn wr_resource_updates_adopt_snapshot_image(
+    txn: &mut Transaction,
+    from: SnapshotImageKey,
+    to: SnapshotImageKey,
+) {
+    txn.adopt_snapshot_image(from, to);
 }
 
 #[no_mangle]
@@ -3018,9 +2762,10 @@ fn read_font_descriptor(bytes: &mut WrVecU8, index: u32) -> NativeFontHandle {
     // portion of the descriptor (= starting offset of the path).
     // Here, we split the descriptor into its two components for further use.
     let chars = bytes.flush_into_vec();
+    let offset = chars.len().min(index as usize);
     NativeFontHandle {
-        name: String::from_utf8(chars[..index as usize].to_vec()).unwrap_or("".to_string()),
-        path: String::from_utf8(chars[index as usize..].to_vec()).unwrap_or("".to_string()),
+        name: String::from_utf8(chars[..offset].to_vec()).unwrap_or("".to_string()),
+        path: String::from_utf8(chars[offset..].to_vec()).unwrap_or("".to_string()),
     }
 }
 
@@ -3193,18 +2938,95 @@ pub enum WrRotation {
 /// IMPORTANT: If you add fields to this struct, you need to also add initializers
 /// for those fields in WebRenderAPI.h.
 #[repr(C)]
-pub struct WrStackingContextParams {
-    pub clip: WrStackingContextClip,
-    pub animation: *const WrAnimationProperty,
-    pub opacity: *const f32,
-    pub computed_transform: *const WrComputedTransformData,
-    pub snapshot: *const SnapshotInfo,
+pub struct WrReferenceFrameParams {
+    pub transform: LayoutTransform,
+    /// Non-zero if the transform is animated, in which case `transform` is the
+    /// value used while the animation is not in effect.
+    pub animation_id: u64,
     pub transform_style: TransformStyle,
-    pub reference_frame_kind: WrReferenceFrameKind,
+    pub kind: WrReferenceFrameKind,
     pub is_2d_scale_translation: bool,
     pub should_snap: bool,
     pub paired_with_perspective: bool,
     pub scrolling_relative_to: *const u64,
+}
+
+#[no_mangle]
+pub extern "C" fn wr_dp_define_reference_frame(
+    state: &mut WrState,
+    parent_spatial_id: WrSpatialId,
+    origin: LayoutPoint,
+    params: &WrReferenceFrameParams,
+) -> WrSpatialId {
+    debug_assert!(unsafe { !is_in_render_thread() });
+
+    let transform = if params.animation_id != 0 {
+        PropertyBinding::Binding(PropertyBindingKey::new(params.animation_id), params.transform)
+    } else {
+        PropertyBinding::Value(params.transform)
+    };
+
+    let kind = match params.kind {
+        WrReferenceFrameKind::Transform => {
+            debug_assert!(params.scrolling_relative_to.is_null());
+            ReferenceFrameKind::Transform {
+                is_2d_scale_translation: params.is_2d_scale_translation,
+                should_snap: params.should_snap,
+                paired_with_perspective: params.paired_with_perspective,
+            }
+        },
+        WrReferenceFrameKind::Perspective => ReferenceFrameKind::Perspective {
+            scrolling_relative_to: unsafe { params.scrolling_relative_to.as_ref() }
+                .map(|scroll_id| ExternalScrollId(*scroll_id, state.pipeline_id)),
+        },
+    };
+
+    let spatial_id = state.frame_builder.dl_builder.define_reference_frame(
+        origin,
+        parent_spatial_id.to_webrender(state.pipeline_id),
+        params.transform_style,
+        transform,
+        kind,
+    );
+    WrSpatialId { id: spatial_id.0 }
+}
+
+#[no_mangle]
+pub extern "C" fn wr_dp_define_computed_frame(
+    state: &mut WrState,
+    parent_spatial_id: WrSpatialId,
+    origin: LayoutPoint,
+    data: &WrComputedTransformData,
+) -> WrSpatialId {
+    debug_assert!(unsafe { !is_in_render_thread() });
+
+    let rotation = match data.rotation {
+        WrRotation::Degree0 => Rotation::Degree0,
+        WrRotation::Degree90 => Rotation::Degree90,
+        WrRotation::Degree180 => Rotation::Degree180,
+        WrRotation::Degree270 => Rotation::Degree270,
+    };
+    let spatial_id = state.frame_builder.dl_builder.define_computed_frame(
+        origin,
+        parent_spatial_id.to_webrender(state.pipeline_id),
+        Some(data.scale_from),
+        data.vertical_flip,
+        rotation,
+    );
+    WrSpatialId { id: spatial_id.0 }
+}
+
+/// IMPORTANT: If you add fields to this struct, you need to also add initializers
+/// for those fields in WebRenderAPI.h.
+#[repr(C)]
+pub struct WrStackingContextParams {
+    pub clip: WrStackingContextClip,
+    /// Only opacity animations; transform animations belong to the reference
+    /// frame.
+    pub animation: *const WrAnimationProperty,
+    pub opacity: *const f32,
+    pub snapshot: *const SnapshotInfo,
+    pub transform_style: TransformStyle,
     pub prim_flags: PrimitiveFlags,
     pub mix_blend_mode: MixBlendMode,
     pub flags: StackingContextFlags,
@@ -3213,16 +3035,14 @@ pub struct WrStackingContextParams {
 #[no_mangle]
 pub extern "C" fn wr_dp_push_stacking_context(
     state: &mut WrState,
-    bounds: LayoutRect,
     spatial_id: WrSpatialId,
     params: &WrStackingContextParams,
-    transform: *const WrTransformInfo,
     filters: *const FilterOp,
     filter_count: usize,
     filter_datas: *const WrFilterData,
     filter_datas_count: usize,
     glyph_raster_space: RasterSpace,
-) -> WrSpatialId {
+) {
     debug_assert!(unsafe { !is_in_render_thread() });
 
     let c_filters = unsafe { make_slice(filters, filter_count) };
@@ -3243,10 +3063,6 @@ pub extern "C" fn wr_dp_push_stacking_context(
         })
         .collect();
 
-    let transform_ref = unsafe { transform.as_ref() };
-    let mut transform_binding = transform_ref.map(|info| PropertyBinding::Value(info.transform));
-
-    let computed_ref = unsafe { params.computed_transform.as_ref() };
     let opacity_ref = unsafe { params.opacity.as_ref() };
     let mut has_opacity_animation = false;
     let anim = unsafe { params.animation.as_ref() };
@@ -3267,16 +3083,7 @@ pub extern "C" fn wr_dp_push_stacking_context(
                 ));
                 has_opacity_animation = true;
             },
-            WrAnimationType::Transform => {
-                transform_binding = Some(PropertyBinding::Binding(
-                    PropertyBindingKey::new(anim.id),
-                    // Same as above opacity case.
-                    transform_ref
-                        .map(|info| info.transform)
-                        .unwrap_or_else(LayoutTransform::identity),
-                ));
-            },
-            _ => unreachable!("{:?} should not create a stacking context", anim.effect_type),
+            _ => unreachable!("{:?} should not be a stacking context animation", anim.effect_type),
         }
     }
 
@@ -3286,79 +3093,10 @@ pub extern "C" fn wr_dp_push_stacking_context(
         }
     }
 
-    let mut wr_spatial_id = spatial_id.to_webrender(state.pipeline_id);
     let wr_clip_id = params.clip.to_webrender(state.pipeline_id);
 
-    // Note: 0 has special meaning in WR land, standing for ROOT_REFERENCE_FRAME.
-    // However, it is never returned by `push_reference_frame`, and we need to return
-    // an option here across FFI, so we take that 0 value for the None semantics.
-    // This is resolved into proper `Maybe<WrSpatialId>` inside `WebRenderAPI::PushStackingContext`.
-    let mut result = WrSpatialId { id: 0 };
-    if let Some(transform_binding) = transform_binding {
-        let scrolling_relative_to = match unsafe { params.scrolling_relative_to.as_ref() } {
-            Some(scroll_id) => {
-                debug_assert_eq!(params.reference_frame_kind, WrReferenceFrameKind::Perspective);
-                Some(ExternalScrollId(*scroll_id, state.pipeline_id))
-            },
-            None => None,
-        };
-
-        let reference_frame_kind = match params.reference_frame_kind {
-            WrReferenceFrameKind::Transform => ReferenceFrameKind::Transform {
-                is_2d_scale_translation: params.is_2d_scale_translation,
-                should_snap: params.should_snap,
-                paired_with_perspective: params.paired_with_perspective,
-            },
-            WrReferenceFrameKind::Perspective => ReferenceFrameKind::Perspective { scrolling_relative_to },
-        };
-        wr_spatial_id = state.frame_builder.dl_builder.push_reference_frame(
-            bounds.min,
-            wr_spatial_id,
-            params.transform_style,
-            transform_binding,
-            reference_frame_kind,
-        );
-
-        result.id = wr_spatial_id.0;
-        assert_ne!(wr_spatial_id.0, 0);
-    } else if let Some(data) = computed_ref {
-        let rotation = match data.rotation {
-            WrRotation::Degree0 => Rotation::Degree0,
-            WrRotation::Degree90 => Rotation::Degree90,
-            WrRotation::Degree180 => Rotation::Degree180,
-            WrRotation::Degree270 => Rotation::Degree270,
-        };
-        wr_spatial_id = state.frame_builder.dl_builder.push_computed_frame(
-            bounds.min,
-            wr_spatial_id,
-            Some(data.scale_from),
-            data.vertical_flip,
-            rotation,
-        );
-
-        result.id = wr_spatial_id.0;
-        assert_ne!(wr_spatial_id.0, 0);
-    } else if bounds.min != LayoutPoint::zero() {
-        // Inherit the stacking context's transform style so this translate-only
-        // reference frame doesn't introduce a 3D flattening boundary for
-        // preserve-3d contexts.
-        wr_spatial_id = state.frame_builder.dl_builder.push_reference_frame(
-            bounds.min,
-            wr_spatial_id,
-            params.transform_style,
-            PropertyBinding::Value(LayoutTransform::identity()),
-            ReferenceFrameKind::Transform {
-                is_2d_scale_translation: true,
-                should_snap: false,
-                paired_with_perspective: false,
-            },
-        );
-        result.id = wr_spatial_id.0;
-        assert_ne!(wr_spatial_id.0, 0);
-    }
-
     state.frame_builder.dl_builder.push_stacking_context(
-        wr_spatial_id,
+        spatial_id.to_webrender(state.pipeline_id),
         params.prim_flags,
         wr_clip_id,
         params.transform_style,
@@ -3369,8 +3107,6 @@ pub extern "C" fn wr_dp_push_stacking_context(
         params.flags,
         unsafe { params.snapshot.as_ref() }.cloned(),
     );
-
-    result
 }
 
 #[no_mangle]
@@ -3379,12 +3115,9 @@ pub extern "C" fn wr_dp_push_debug(state: &mut WrState, val: u32) {
 }
 
 #[no_mangle]
-pub extern "C" fn wr_dp_pop_stacking_context(state: &mut WrState, is_reference_frame: bool) {
+pub extern "C" fn wr_dp_pop_stacking_context(state: &mut WrState) {
     debug_assert!(unsafe { !is_in_render_thread() });
     state.frame_builder.dl_builder.pop_stacking_context();
-    if is_reference_frame {
-        state.frame_builder.dl_builder.pop_reference_frame();
-    }
 }
 
 #[no_mangle]
@@ -3435,25 +3168,106 @@ pub extern "C" fn wr_dp_define_rounded_rect_clip(
     state: &mut WrState,
     space: WrSpatialId,
     complex: ComplexClipRegion,
+    anti_aliased: bool,
 ) -> WrClipId {
     debug_assert!(unsafe { is_in_main_thread() });
 
-    let clip_id = state
-        .frame_builder
-        .dl_builder
-        .define_clip_rounded_rect(space.to_webrender(state.pipeline_id), complex);
+    let space = space.to_webrender(state.pipeline_id);
+    let dl_builder = &mut state.frame_builder.dl_builder;
+    let clip_id = if anti_aliased {
+        dl_builder.define_anti_aliased_clip_rounded_rect(space, complex)
+    } else {
+        dl_builder.define_clip_rounded_rect(space, complex)
+    };
     WrClipId::from_webrender(clip_id)
 }
 
 #[no_mangle]
-pub extern "C" fn wr_dp_define_rect_clip(state: &mut WrState, space: WrSpatialId, clip_rect: LayoutRect) -> WrClipId {
+pub extern "C" fn wr_dp_define_border_clip(
+    state: &mut WrState,
+    space: WrSpatialId,
+    rect: LayoutRect,
+    widths: LayoutSideOffsets,
+    top: BorderSide,
+    right: BorderSide,
+    bottom: BorderSide,
+    left: BorderSide,
+    radius: BorderRadius,
+    inset: LayoutSideOffsets,
+) -> WrClipId {
+    debug_assert!(unsafe { is_in_main_thread() });
+    let border = NormalBorder {
+        top,
+        right,
+        bottom,
+        left,
+        radius,
+        inset,
+        do_aa: true,
+    };
+    let clip_id =
+        state
+            .frame_builder
+            .dl_builder
+            .define_clip_border(space.to_webrender(state.pipeline_id), rect, border, widths);
+    WrClipId::from_webrender(clip_id)
+}
+
+#[no_mangle]
+pub extern "C" fn wr_dp_define_rect_clip(
+    state: &mut WrState,
+    space: WrSpatialId,
+    clip_rect: LayoutRect,
+    anti_aliased: bool,
+) -> WrClipId {
     debug_assert!(unsafe { is_in_main_thread() });
 
-    let clip_id = state
-        .frame_builder
-        .dl_builder
-        .define_clip_rect(space.to_webrender(state.pipeline_id), clip_rect);
+    let space = space.to_webrender(state.pipeline_id);
+    let dl_builder = &mut state.frame_builder.dl_builder;
+    let clip_id = if anti_aliased {
+        dl_builder.define_anti_aliased_clip_rect(space, clip_rect)
+    } else {
+        dl_builder.define_clip_rect(space, clip_rect)
+    };
     WrClipId::from_webrender(clip_id)
+}
+
+/// Define a clip to the inside of a path. The commands and points are in the
+/// layout of a `Path`, and the points are relative to `rect`'s origin. `aabb`
+/// contains every point, and `rect` also clips the path's content.
+#[no_mangle]
+pub extern "C" fn wr_dp_define_path_clip(
+    state: &mut WrState,
+    space: WrSpatialId,
+    commands: *const PathCommand,
+    command_count: usize,
+    points: *const LayoutPoint,
+    point_count: usize,
+    aabb: LayoutRect,
+    rect: LayoutRect,
+    fill_rule: FillRule,
+) -> WrClipId {
+    debug_assert!(unsafe { is_in_main_thread() });
+
+    let commands = unsafe { make_slice(commands, command_count) };
+    let points = unsafe { make_slice(points, point_count) };
+    let space = space.to_webrender(state.pipeline_id);
+
+    let clip_id = state.frame_builder.dl_builder.define_clip_path(
+        space,
+        &Path::from_slices(commands, points, aabb),
+        rect,
+        fill_rule,
+    );
+    WrClipId::from_webrender(clip_id)
+}
+
+#[no_mangle]
+pub extern "C" fn wr_dp_get_accumulated_scroll_offset(state: &mut WrState, space: WrSpatialId) -> LayoutVector2D {
+    debug_assert!(unsafe { is_in_main_thread() });
+
+    let space = space.to_webrender(state.pipeline_id);
+    state.frame_builder.dl_builder.accumulated_scroll_offset_px(space)
 }
 
 #[no_mangle]
@@ -3747,6 +3561,7 @@ pub extern "C" fn wr_dp_push_image(
     color: ColorF,
     prefer_compositor_surface: bool,
     supports_external_compositing: bool,
+    rasterized_for_rect: bool,
 ) {
     debug_assert!(unsafe { is_in_main_thread() || is_in_compositor_thread() });
 
@@ -3760,6 +3575,9 @@ pub extern "C" fn wr_dp_push_image(
 
     if force_antialiasing {
         flags |= PrimitiveFlags::ANTIALISED;
+    }
+    if rasterized_for_rect {
+        flags |= PrimitiveFlags::RASTERIZED_FOR_RECT;
     }
 
     let prim_info = CommonItemProperties {
@@ -4176,6 +3994,7 @@ pub extern "C" fn wr_dp_push_border(
     rect: LayoutRect,
     clip: LayoutRect,
     is_backface_visible: bool,
+    force_antialiasing: bool,
     parent: &WrSpaceAndClipChain,
     do_aa: AntialiasBorder,
     widths: LayoutSideOffsets,
@@ -4200,12 +4019,15 @@ pub extern "C" fn wr_dp_push_border(
 
     let space_and_clip = parent.to_webrender(state.pipeline_id);
 
-    let prim_info = CommonItemProperties {
+    let mut prim_info = CommonItemProperties {
         clip_rect: clip,
         clip_chain_id: space_and_clip.clip_chain_id,
         spatial_id: space_and_clip.spatial_id,
         flags: prim_flags(is_backface_visible, /* prefer_compositor_surface */ false),
     };
+    if force_antialiasing {
+        prim_info.flags |= PrimitiveFlags::ANTIALISED;
+    }
 
     state
         .frame_builder
@@ -4272,8 +4094,8 @@ pub extern "C" fn wr_dp_push_border_gradient(
     height: i32,
     fill: bool,
     slice: DeviceIntSideOffsets,
-    start_point: LayoutPoint,
-    end_point: LayoutPoint,
+    start_point: LayoutVector2D,
+    end_point: LayoutVector2D,
     stops: *const GradientStop,
     stops_count: usize,
     extend_mode: ExtendMode,
@@ -4283,11 +4105,13 @@ pub extern "C" fn wr_dp_push_border_gradient(
     let stops_slice = unsafe { make_slice(stops, stops_count) };
     let stops_vector = stops_slice.to_owned();
 
-    let (gradient, stops_vector) =
-        state
-            .frame_builder
-            .dl_builder
-            .create_gradient(start_point, end_point, stops_vector, extend_mode);
+    let (gradient, stops_vector) = state.frame_builder.dl_builder.create_gradient(
+        start_point,
+        end_point,
+        stops_vector,
+        extend_mode,
+        AlphaMode::Premultiplied,
+    );
 
     let border_details = BorderDetails::NinePatch(NinePatchBorder {
         source: NinePatchBorderSource::Gradient(gradient),
@@ -4323,7 +4147,7 @@ pub extern "C" fn wr_dp_push_border_radial_gradient(
     parent: &WrSpaceAndClipChain,
     widths: LayoutSideOffsets,
     fill: bool,
-    center: LayoutPoint,
+    center: LayoutVector2D,
     radius: LayoutSize,
     stops: *const GradientStop,
     stops_count: usize,
@@ -4341,11 +4165,13 @@ pub extern "C" fn wr_dp_push_border_radial_gradient(
         widths.left as i32,
     );
 
-    let (gradient, stops_vector) =
-        state
-            .frame_builder
-            .dl_builder
-            .create_radial_gradient(center, radius, stops_vector, extend_mode);
+    let (gradient, stops_vector) = state.frame_builder.dl_builder.create_radial_gradient(
+        center,
+        radius,
+        stops_vector,
+        extend_mode,
+        AlphaMode::Premultiplied,
+    );
 
     let border_details = BorderDetails::NinePatch(NinePatchBorder {
         source: NinePatchBorderSource::RadialGradient(gradient),
@@ -4381,7 +4207,7 @@ pub extern "C" fn wr_dp_push_border_conic_gradient(
     parent: &WrSpaceAndClipChain,
     widths: LayoutSideOffsets,
     fill: bool,
-    center: LayoutPoint,
+    center: LayoutVector2D,
     angle: f32,
     stops: *const GradientStop,
     stops_count: usize,
@@ -4399,11 +4225,13 @@ pub extern "C" fn wr_dp_push_border_conic_gradient(
         widths.left as i32,
     );
 
-    let (gradient, stops_vector) =
-        state
-            .frame_builder
-            .dl_builder
-            .create_conic_gradient(center, angle, stops_vector, extend_mode);
+    let (gradient, stops_vector) = state.frame_builder.dl_builder.create_conic_gradient(
+        center,
+        angle,
+        stops_vector,
+        extend_mode,
+        AlphaMode::Premultiplied,
+    );
 
     let border_details = BorderDetails::NinePatch(NinePatchBorder {
         source: NinePatchBorderSource::ConicGradient(gradient),
@@ -4436,12 +4264,14 @@ pub extern "C" fn wr_dp_push_linear_gradient(
     rect: LayoutRect,
     clip: LayoutRect,
     is_backface_visible: bool,
+    force_antialiasing: bool,
     parent: &WrSpaceAndClipChain,
-    start_point: LayoutPoint,
-    end_point: LayoutPoint,
+    start: LayoutVector2D,
+    end: LayoutVector2D,
     stops: *const GradientStop,
     stops_count: usize,
     extend_mode: ExtendMode,
+    alpha_mode: AlphaMode,
     tile_size: LayoutSize,
     tile_spacing: LayoutSize,
 ) {
@@ -4454,16 +4284,19 @@ pub extern "C" fn wr_dp_push_linear_gradient(
         state
             .frame_builder
             .dl_builder
-            .create_gradient(start_point, end_point, stops_vector, extend_mode);
+            .create_gradient(start, end, stops_vector, extend_mode, alpha_mode);
 
     let space_and_clip = parent.to_webrender(state.pipeline_id);
 
-    let prim_info = CommonItemProperties {
+    let mut prim_info = CommonItemProperties {
         clip_rect: clip,
         clip_chain_id: space_and_clip.clip_chain_id,
         spatial_id: space_and_clip.spatial_id,
         flags: prim_flags(is_backface_visible, /* prefer_compositor_surface */ false),
     };
+    if force_antialiasing {
+        prim_info.flags |= PrimitiveFlags::ANTIALISED;
+    }
 
     state
         .frame_builder
@@ -4477,12 +4310,14 @@ pub extern "C" fn wr_dp_push_radial_gradient(
     rect: LayoutRect,
     clip: LayoutRect,
     is_backface_visible: bool,
+    force_antialiasing: bool,
     parent: &WrSpaceAndClipChain,
-    center: LayoutPoint,
+    center: LayoutVector2D,
     radius: LayoutSize,
     stops: *const GradientStop,
     stops_count: usize,
     extend_mode: ExtendMode,
+    alpha_mode: AlphaMode,
     tile_size: LayoutSize,
     tile_spacing: LayoutSize,
 ) {
@@ -4495,16 +4330,19 @@ pub extern "C" fn wr_dp_push_radial_gradient(
         state
             .frame_builder
             .dl_builder
-            .create_radial_gradient(center, radius, stops_vector, extend_mode);
+            .create_radial_gradient(center, radius, stops_vector, extend_mode, alpha_mode);
 
     let space_and_clip = parent.to_webrender(state.pipeline_id);
 
-    let prim_info = CommonItemProperties {
+    let mut prim_info = CommonItemProperties {
         clip_rect: clip,
         clip_chain_id: space_and_clip.clip_chain_id,
         spatial_id: space_and_clip.spatial_id,
         flags: prim_flags(is_backface_visible, /* prefer_compositor_surface */ false),
     };
+    if force_antialiasing {
+        prim_info.flags |= PrimitiveFlags::ANTIALISED;
+    }
 
     state.frame_builder.dl_builder.push_radial_gradient(
         &prim_info,
@@ -4523,11 +4361,12 @@ pub extern "C" fn wr_dp_push_conic_gradient(
     clip: LayoutRect,
     is_backface_visible: bool,
     parent: &WrSpaceAndClipChain,
-    center: LayoutPoint,
+    center: LayoutVector2D,
     angle: f32,
     stops: *const GradientStop,
     stops_count: usize,
     extend_mode: ExtendMode,
+    alpha_mode: AlphaMode,
     tile_size: LayoutSize,
     tile_spacing: LayoutSize,
 ) {
@@ -4540,7 +4379,7 @@ pub extern "C" fn wr_dp_push_conic_gradient(
         state
             .frame_builder
             .dl_builder
-            .create_conic_gradient(center, angle, stops_vector, extend_mode);
+            .create_conic_gradient(center, angle, stops_vector, extend_mode, alpha_mode);
 
     let space_and_clip = parent.to_webrender(state.pipeline_id);
 
@@ -4649,11 +4488,13 @@ pub unsafe extern "C" fn wr_api_end_builder(
     dl_descriptor: &mut BuiltDisplayListDescriptor,
     dl_items_data: &mut WrVecU8,
     dl_spatial_tree: &mut WrVecU8,
+    dl_interner_delta: &mut WrVecU8,
 ) {
     let (_, dl) = state.frame_builder.dl_builder.end();
     let (payload, descriptor) = dl.into_data();
     *dl_items_data = WrVecU8::from_vec(payload.items_data);
     *dl_spatial_tree = WrVecU8::from_vec(payload.spatial_tree);
+    *dl_interner_delta = WrVecU8::from_vec(payload.interner_delta);
     *dl_descriptor = descriptor;
 }
 
@@ -4698,6 +4539,7 @@ extern "C" {
     // TODO: figure out the API for tiled blob images.
     pub fn wr_moz2d_render_cb(
         blob: ByteSlice,
+        id_namespace: WrIdNamespace,
         format: ImageFormat,
         render_rect: &LayoutIntRect,
         visible_rect: &DeviceIntRect,

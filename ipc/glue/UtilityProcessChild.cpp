@@ -14,6 +14,7 @@
 #include "mozilla/ipc/UtilityProcessSandboxing.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/RemoteMediaManagerParent.h"
+#include "mozilla/StaticPrefs_dom.h"
 
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
 #  include "mozilla/Sandbox.h"
@@ -137,11 +138,13 @@ bool UtilityProcessChild::Init(mozilla::ipc::UntypedEndpoint&& aEndpoint,
 
   // Notify the parent process that we have finished our init and that it can
   // now resolve the pending promise of process startup
-  SendInitCompleted();
+  if (!StaticPrefs::dom_ipc_utilityProcess_testing_skipInitCompleted()) {
+    SendInitCompleted();
 
-  PROFILER_MARKER_UNTYPED(
-      "UtilityProcessChild::SendInitCompleted", IPC,
-      MarkerOptions(MarkerTiming::IntervalUntilNowFrom(mChildStartTime)));
+    PROFILER_MARKER_UNTYPED(
+        "UtilityProcessChild::SendInitCompleted", IPC,
+        MarkerOptions(MarkerTiming::IntervalUntilNowFrom(mChildStartTime)));
+  }
 
   RunOnShutdown(
       [sandboxKind = mSandbox] {
@@ -164,8 +167,8 @@ void CGSShutdownServerConnections();
 
 mozilla::ipc::IPCResult UtilityProcessChild::RecvInit(
     const Maybe<FileDescriptor>& aBrokerFd,
-    const bool& aCanRecordReleaseTelemetry,
-    const bool& aIsReadyForBackgroundProcessing) {
+    [[maybe_unused]] const bool& aCanRecordReleaseTelemetry,
+    [[maybe_unused]] const bool& aIsReadyForBackgroundProcessing) {
   // Do this now (before closing WindowServer on macOS) to avoid risking
   // blocking in GetCurrentProcess() called on that platform
   mozilla::ipc::SetThisProcessName("Utility Process");
@@ -308,17 +311,14 @@ mozilla::ipc::IPCResult UtilityProcessChild::RecvStartJSOracleService(
 }
 
 #ifndef ANDROID
-mozilla::ipc::IPCResult UtilityProcessChild::RecvStartHWInferenceService(
-    Endpoint<PHWInferenceChild>&& aEndpoint) {
+already_AddRefed<hwinference::PHWInferenceChild>
+UtilityProcessChild::AllocPHWInferenceChild() {
   PROFILER_MARKER_UNTYPED(
-      "UtilityProcessChild::RecvStartHWInferenceService", OTHER,
+      "UtilityProcessChild::AllocPHWInferenceChild", OTHER,
       MarkerOptions(MarkerTiming::IntervalUntilNowFrom(mChildStartTime)));
 
   mHWInferenceInstance = MakeRefPtr<hwinference::HWInferenceChild>();
-  if (!aEndpoint.Bind(mHWInferenceInstance)) {
-    return IPC_FAIL(this, "Invalid endpoint");
-  }
-  return IPC_OK();
+  return do_AddRef(mHWInferenceInstance);
 }
 #endif  // !ANDROID
 
@@ -390,7 +390,8 @@ mozilla::ipc::IPCResult UtilityProcessChild::RecvShutdown() {
         mProfilerController->GrabShutdownProfileAndShutdown();
     mProfilerController = nullptr;
 
-    if (const size_t len = shutdownProfileAndAdditionalInformation.SizeOf();
+    if (const size_t len =
+            shutdownProfileAndAdditionalInformation.InlineIPCSize();
         len >= size_t(IPC::Channel::kMaximumMessageSize)) {
       shutdownProfileAndAdditionalInformation.mProfile = nsPrintfCString(
           "*Profile from pid %u bigger (%zu) than IPC max (%zu)",
@@ -444,6 +445,12 @@ void UtilityProcessChild::ActorDestroy(ActorDestroyReason aWhy) {
   }
 
   mJSOracleInstance = nullptr;
+
+#  ifndef ANDROID
+  // A managed actor holds its manager; keeping it alive here would keep this
+  // process' toplevel alive too.
+  mHWInferenceInstance = nullptr;
+#  endif  // !ANDROID
 
 #  ifdef XP_WIN
   mWindowsUtilsInstance = nullptr;

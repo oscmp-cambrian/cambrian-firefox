@@ -22,6 +22,7 @@
 #include "mozilla/dom/SRIMetadata.h"
 #include "mozilla/dom/SanitizerBinding.h"
 #include "mozilla/dom/ShadowIncludingTreeIterator.h"
+#include "mozilla/dom/ShadowRoot.h"
 #include "nsAtom.h"
 #include "nsAttrName.h"
 #include "nsComponentManagerUtils.h"
@@ -191,7 +192,7 @@ const nsStaticAtom* const kAttributesHTML[] = {
   nsGkAtoms::cols,
   nsGkAtoms::colspan,
   nsGkAtoms::content,
-  nsGkAtoms::contenteditable,
+  // nsGkAtoms::contenteditable is checked in SanitizeAttributes.
   nsGkAtoms::contextmenu,
   nsGkAtoms::controls,
   nsGkAtoms::coords,
@@ -202,7 +203,7 @@ const nsStaticAtom* const kAttributesHTML[] = {
   nsGkAtoms::draggable,
   nsGkAtoms::enctype,
   nsGkAtoms::face,
-  nsGkAtoms::_for,
+  // nsGkAtoms::_for ("for" attribute) is checked in SanitizeAttributes.
   nsGkAtoms::frame,
   nsGkAtoms::headers,
   nsGkAtoms::height,
@@ -1009,8 +1010,8 @@ bool nsTreeSanitizer::MustFlatten(int32_t aNamespace, nsAtom* aLocal) {
       return true;
     }
     if (mDropForms &&
-        (nsGkAtoms::form == aLocal || nsGkAtoms::input == aLocal ||
-         nsGkAtoms::option == aLocal || nsGkAtoms::optgroup == aLocal)) {
+        (nsGkAtoms::form == aLocal || nsGkAtoms::option == aLocal ||
+         nsGkAtoms::optgroup == aLocal || nsGkAtoms::output == aLocal)) {
       return true;
     }
     if (mFullDocument &&
@@ -1064,6 +1065,7 @@ bool nsTreeSanitizer::MustPrune(int32_t aNamespace, nsAtom* aLocal,
     }
     if (mDropForms &&
         (nsGkAtoms::select == aLocal || nsGkAtoms::button == aLocal ||
+         nsGkAtoms::input == aLocal || nsGkAtoms::textarea == aLocal ||
          nsGkAtoms::datalist == aLocal)) {
       return true;
     }
@@ -1183,6 +1185,13 @@ static bool UTF16StringStartsWith(const char16_t* aStr, uint32_t aLength,
 
 void nsTreeSanitizer::SanitizeAttributes(mozilla::dom::Element* aElement,
                                          AllowedAttributes aAllowed) {
+  // Clear the custom element data introduced by the "is" attribute.
+  if (aElement->HasCustomElementData()) {
+    MOZ_ASSERT(aElement->GetCustomElementData()->GetIs(aElement),
+               "CustomElementData without an |is| attribute?");
+    aElement->ClearCustomElementData();
+  }
+
   int32_t ac = (int)aElement->GetAttrCount();
 
   for (int32_t i = ac - 1; i >= 0; --i) {
@@ -1225,6 +1234,12 @@ void nsTreeSanitizer::SanitizeAttributes(mozilla::dom::Element* aElement,
         // document-wide metadata or styling overrides with non-conforming
         // <meta name itemprop> or
         // <link rel itemprop>
+        continue;
+      }
+      if (!mDropForms && (attrLocal == nsGkAtoms::_for ||
+                          attrLocal == nsGkAtoms::contenteditable)) {
+        // Unless SanitizerDropForms is set, accept "for" attribute (this is
+        // primarily meant for <label for>) and the "contenteditable" attribute.
         continue;
       }
       const char16_t* localStr = attrLocal->GetUTF16String();
@@ -1274,7 +1289,8 @@ void nsTreeSanitizer::SanitizeAttributes(mozilla::dom::Element* aElement,
   // If we've got HTML audio or video, add the controls attribute, because
   // otherwise the content is unplayable with scripts removed.
   if (aElement->IsAnyOfHTMLElements(nsGkAtoms::video, nsGkAtoms::audio)) {
-    aElement->SetAttr(kNameSpaceID_None, nsGkAtoms::controls, u""_ns, false);
+    aElement->SetAttr(kNameSpaceID_None, nsGkAtoms::controls, u""_ns, false,
+                      IsKnownNewAttr::No);
   }
 }
 
@@ -1400,6 +1416,12 @@ void nsTreeSanitizer::SanitizeChildren(nsINode* aRoot) {
         SanitizeChildren(frag);
         mFullDocument = wasFullDocument;
       }
+      if (RefPtr<ShadowRoot> shadow = elt->GetShadowRoot()) {
+        bool wasFullDocument = mFullDocument;
+        mFullDocument = false;
+        SanitizeChildren(shadow);
+        mFullDocument = wasFullDocument;
+      }
       if (nsGkAtoms::style == localName) {
         // If styles aren't allowed, style elements got pruned above. Even
         // if styles are allowed, non-HTML, non-SVG style elements got pruned
@@ -1451,11 +1473,6 @@ void nsTreeSanitizer::SanitizeChildren(nsINode* aRoot) {
       NS_ASSERTION(ns == kNameSpaceID_XHTML || ns == kNameSpaceID_SVG ||
                        ns == kNameSpaceID_MathML,
                    "Should have only HTML, MathML or SVG here!");
-      if (elt->HasCustomElementData()) {
-        MOZ_ASSERT(elt->GetCustomElementData()->GetIs(elt),
-                   "CustomElementData without an |is| attribute?");
-        elt->ClearCustomElementData();
-      }
       AllowedAttributes allowed;
       if (ns == kNameSpaceID_XHTML) {
         allowed.mNames = sAttributesHTML;

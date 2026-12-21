@@ -28,6 +28,7 @@
 #include "js/Utility.h"  // JS::FreePolicy
 #include "js/Wrapper.h"
 #include "js/experimental/JSStencil.h"
+#include "js/loader/LoadedScript.h"
 #include "jsapi.h"
 #include "jsfriendapi.h"
 #include "mozilla/AlreadyAddRefed.h"
@@ -125,25 +126,21 @@ using namespace mozilla;
 using namespace mozilla::dom;
 using namespace mozilla::dom::ipc;
 
-struct FrameMessageMarker {
-  static constexpr Span<const char> MarkerTypeName() {
-    return MakeStringSpan("FrameMessage");
-  }
-  static void StreamJSONMarkerData(baseprofiler::SpliceableJSONWriter& aWriter,
-                                   const ProfilerString16View& aMessageName,
-                                   bool aIsSync) {
-    aWriter.UniqueStringProperty("name", NS_ConvertUTF16toUTF8(aMessageName));
-    aWriter.BoolProperty("sync", aIsSync);
-  }
-  static MarkerSchema MarkerTypeDisplay() {
-    using MS = MarkerSchema;
-    MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyLabelFormat("name", "Message Name", MS::Format::UniqueString);
-    schema.AddKeyLabelFormat("sync", "Sync", MS::Format::String);
-    schema.SetTooltipLabel("FrameMessage - {marker.name}");
-    schema.SetTableLabel("{marker.data.name}");
-    return schema;
-  }
+struct FrameMessageMarker : public BaseMarkerType<FrameMessageMarker> {
+  static constexpr const char* Name = "FrameMessage";
+  using MS = MarkerSchema;
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"name", MS::InputType::String, "Message Name", MS::Format::UniqueString},
+      {"sync", MS::InputType::Boolean, "Sync"},
+  };
+  static constexpr const char* TooltipLabel = "FrameMessage - {marker.name}";
+  static constexpr const char* TableLabel = "{marker.data.name}";
+  // The name distinguishes the send/receive direction and the message kind.
+  static constexpr bool ETWStoreName = true;
 };
 
 #define CACHE_PREFIX(type) "mm/" type
@@ -826,7 +823,8 @@ void MessageManagerReporter::CountReferents(
     nsFrameMessageManager* aMessageManager,
     MessageManagerReferentCount* aReferentCount) {
   for (const auto& entry : aMessageManager->mListeners) {
-    nsAutoTObserverArray<nsMessageListenerInfo, 1>* listeners = entry.GetWeak();
+    nsAutoTObserverArray<nsMessageListenerInfo, 1>* listeners =
+        entry.GetRawPtr();
     uint32_t listenerCount = listeners->Length();
     if (listenerCount == 0) {
       continue;
@@ -1013,6 +1011,14 @@ void nsMessageManagerScriptExecutor::LoadScriptInternal(
         cx, JS::InstantiateGlobalStencil(cx, instantiateOptions, stencil));
 
     if (script) {
+      // Create a ScriptFetchInfo for this script, this info can be used to get
+      // the baseURL of the script when resolving a module specifier.
+      nsCOMPtr<nsIURI> uri;
+      if (NS_SUCCEEDED(
+              NS_NewURI(getter_AddRefs(uri), NS_ConvertUTF16toUTF8(aURL)))) {
+        ScriptLoader::AssociateFetchInfoWithSystemClassicScript(script, uri);
+      }
+
       if (aRunInUniqueScope) {
         JS::Rooted<JSObject*> scope(cx);
         bool ok = js::ExecuteInFrameScriptEnvironment(cx, aMessageManager,
@@ -1407,7 +1413,8 @@ nsresult NS_NewChildProcessMessageManager(nsISupports** aResult) {
 
 void nsFrameMessageManager::MarkForCC() {
   for (const auto& entry : mListeners) {
-    nsAutoTObserverArray<nsMessageListenerInfo, 1>* listeners = entry.GetWeak();
+    nsAutoTObserverArray<nsMessageListenerInfo, 1>* listeners =
+        entry.GetRawPtr();
     uint32_t count = listeners->Length();
     for (uint32_t i = 0; i < count; i++) {
       listeners->ElementAt(i).mListener->MarkForCC();

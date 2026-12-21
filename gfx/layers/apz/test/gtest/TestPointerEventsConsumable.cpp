@@ -23,7 +23,8 @@ class APZCArePointerEventsConsumable : public APZCTreeManagerTester {
     CreateScrollData(treeShape, layerVisibleRect);
     SetScrollableFrameMetrics(root, START_SCROLL_ID, CSSRect(0, 0, 500, 500));
 
-    registration = MakeUnique<ScopedLayerTreeRegistration>(LayersId{0}, mcc);
+    registration =
+        std::make_unique<ScopedLayerTreeRegistration>(LayersId{0}, mcc);
 
     UpdateHitTestingTree();
 
@@ -39,7 +40,8 @@ class APZCArePointerEventsConsumable : public APZCTreeManagerTester {
     SetScrollableFrameMetrics(layers[1], START_SCROLL_ID + 1,
                               CSSRect(0, 0, 200, 200));
     SetScrollHandoff(layers[1], root);
-    registration = MakeUnique<ScopedLayerTreeRegistration>(LayersId{0}, mcc);
+    registration =
+        std::make_unique<ScopedLayerTreeRegistration>(LayersId{0}, mcc);
     UpdateHitTestingTree();
 
     ApzcOf(root)->GetFrameMetrics().SetIsRootContent(true);
@@ -53,8 +55,8 @@ class APZCArePointerEventsConsumable : public APZCTreeManagerTester {
     return new TouchBlockState(aApzc, flags, counter);
   }
 
-  void UpdateOverscrollBehavior(ViewID aScrollId, OverscrollBehavior aX,
-                                OverscrollBehavior aY) {
+  void UpdateOverscrollBehavior(ViewID aScrollId, StyleOverscrollBehavior aX,
+                                StyleOverscrollBehavior aY) {
     auto* layer = layers[aScrollId - START_SCROLL_ID];
     ModifyFrameMetrics(layer, [aX, aY](ScrollMetadata& sm, FrameMetrics& _) {
       OverscrollBehaviorInfo overscroll;
@@ -234,8 +236,8 @@ TEST_F(APZCArePointerEventsConsumable, NestedElementCannotScroll) {
   // Because no handoff will happen, we are not able to use the parent's
   // room to scroll.
   // Bug 1814886: Once fixed, change expected value to {false, true}.
-  UpdateOverscrollBehavior(START_SCROLL_ID + 1, OverscrollBehavior::None,
-                           OverscrollBehavior::None);
+  UpdateOverscrollBehavior(START_SCROLL_ID + 1, StyleOverscrollBehavior::None,
+                           StyleOverscrollBehavior::None);
   expected = {true, true};
   actual = apzc->ArePointerEventsConsumable(blockState, touchMove);
   EXPECT_EQ(expected, actual);

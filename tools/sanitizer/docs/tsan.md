@@ -45,7 +45,7 @@ to get the build mentioned above unpacked into a directory called `firefox-tsan`
 
 If for some reason you can't use the pre-built binaries mentioned in the
 previous section (e.g. you need to test a patch), you can either build
-Firefox yourself (see the following section) or use the {ref}`try server <Pushing to Try>`
+Firefox yourself (see the following section) or use the {doc}`try server </tools/try/index>`
 to create the customized build for you. Pushing to try requires L1 commit
 access. If you don't have this access yet you can request access (see
 [Becoming A Mozilla
@@ -71,7 +71,7 @@ fixes for TSan on Firefox.
 Sanitizer support in Rust is genuinely experimental,
 so our build system only works with a specially patched version of Rust
 that we build in our CI. To install that specific version (or update to a newer
-version), run the following in the root of your mozilla-central checkout:
+version), run the following in the root of your Firefox checkout:
 
 ```
 ./mach artifact toolchain --from-build linux64-rust-dev
@@ -92,13 +92,13 @@ free to "install" the toolchain wherever you please.
 
 #### Getting the source
 
-Using that or any later revision, all you need to do is to {ref}`get yourself
-a clone of mozilla-central <Firefox Contributors' Quick Reference>`.
+Using that or any later revision, all you need to do is to {doc}`get yourself
+a clone of the Firefox repository </contributing/contribution_quickref>`.
 
 #### Adjusting the build configuration
 
 Create the build configuration file `mozconfig` with the following
-content in your mozilla-central directory:
+content in your Firefox source directory:
 
 ```
 # Combined .mozconfig file for TSan on Linux+Mac

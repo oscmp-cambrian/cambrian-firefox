@@ -14,8 +14,6 @@ from taskgraph.util.copy import deepcopy
 from taskgraph.util.schema import Schema, optionally_keyed_by, resolve_keyed_by
 from taskgraph.util.treeherder import join_symbol, split_symbol
 
-from gecko_taskgraph.transforms.test import linux_perf_platform_restrictions
-
 transforms = TransformSequence()
 
 # Target tasks methods that only select tasks meant to be profiled.
@@ -286,10 +284,16 @@ def setup_gecko_profile_from_try_config(config, jobs):
         config.params.get("try_task_config", {}).get("gecko-profile", False)
         or config.params.get("target_tasks_method") in PROFILING_TARGET_TASKS_METHODS
     )
-    simpleperf_compatible_tests = ["-homeview-", "-applink-", "-restore-"]
+    resource_tests = ["-background-resource-", "-foreground-resource-"]
+    simpleperf_compatible_tests = [
+        "-homeview-",
+        "-applink-",
+        "-restore-",
+        *resource_tests,
+    ]
 
     for job in jobs:
-        # For simpleperf-compatible startup tests, add simpleperf support
+        # For simpleperf-compatible tests, add simpleperf support
         if (
             any(test in job["name"] for test in simpleperf_compatible_tests)
             and gecko_profile
@@ -300,8 +304,9 @@ def setup_gecko_profile_from_try_config(config, jobs):
                 "--simpleperf",
                 "--simpleperf-path",
                 "$MOZ_FETCHES_DIR/android-simpleperf",
-                "--geckoprofiler",
             ]
+            if not any(test in job["name"] for test in resource_tests):
+                simpleperf_args.append("--geckoprofiler")
             job["run"]["command"] += " " + " ".join(simpleperf_args)
 
             # Add required toolchain dependencies
@@ -425,7 +430,7 @@ def setup_regression_detector(config, jobs):
 @transforms.add
 def apply_perftest_tier_optimization(config, jobs):
     for job in jobs:
-        job["optimization"] = {"skip-unless-backstop": None}
+        job["optimization"] = {"perf-cadence-backstop": None}
         job["treeherder"]["tier"] = max(job["treeherder"]["tier"], 2)
         yield job
 
@@ -436,9 +441,6 @@ def set_perftest_attributes(config, jobs):
         attributes = job.setdefault("attributes", {})
         attributes["perftest_name"] = job["name"]
         yield job
-
-
-transforms.add(linux_perf_platform_restrictions.restrict_perftest_to_2404)
 
 
 @transforms.add

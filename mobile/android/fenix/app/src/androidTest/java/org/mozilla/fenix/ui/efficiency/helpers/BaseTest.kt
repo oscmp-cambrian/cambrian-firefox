@@ -151,12 +151,12 @@ abstract class BaseTest(
                     finalFailure = t
                 } finally {
                     attemptFinalization.finishCleanup()
-                    runCatching {
+                    try {
                         reporter.record(
                             "attemptEnd",
                             attemptFinalization.terminalFields(description.displayName, finalFailure),
                         )
-                    }
+                    } catch (_: Throwable) {}
                 }
                 _executionContext = null
                 finalFailure?.let { throw it }
@@ -214,6 +214,7 @@ abstract class BaseTest(
                                 skipOnboarding = cfg.skipOnboarding,
                                 isPageLoadTranslationsPromptEnabled = cfg.isPageLoadTranslationsPromptEnabled,
                                 isPocketEnabled = cfg.isPocketEnabled,
+                                isBookmarksHomeFeatureEnabled = cfg.isBookmarksHomeFeatureEnabled,
                                 isRecentlyVisitedFeatureEnabled = cfg.isRecentlyVisitedFeatureEnabled,
                                 shouldUseExpandedToolbar = cfg.shouldUseExpandedToolbar,
                                 isTabStripEnabled = cfg.isTabStripEnabled,

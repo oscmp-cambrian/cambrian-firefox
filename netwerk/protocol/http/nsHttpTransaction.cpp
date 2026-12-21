@@ -6,6 +6,7 @@
 #include "nsHttpTransaction.h"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 #include "HTTPSRecordResolver.h"
@@ -16,6 +17,7 @@
 #include "mozilla/AppShutdown.h"
 #include "mozilla/Components.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/SlicedInputStream.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/Tokenizer.h"
 #include "mozilla/glean/NetwerkMetrics.h"
@@ -55,6 +57,7 @@
 #include "nsITLSSocketControl.h"
 #include "nsIThrottledInputChannel.h"
 #include "nsITransport.h"
+#include "nsIWeakReferenceUtils.h"
 #include "nsMultiplexInputStream.h"
 #include "nsNetCID.h"
 #include "nsNetUtil.h"
@@ -159,16 +162,11 @@ void nsHttpTransaction::SetClassOfService(ClassOfService cos) {
 nsHttpTransaction::~nsHttpTransaction() {
   LOG(("Destroying nsHttpTransaction @%p\n", this));
 
-  if (mTokenBucketCancel) {
-    if (OnSocketThread()) {
-      mTokenBucketCancel->Cancel(NS_ERROR_ABORT);
-    } else {
-      MOZ_DIAGNOSTIC_ASSERT(false,
-                            "Token bucket not canceled before off-thread "
-                            "destruction");
-    }
-    mTokenBucketCancel = nullptr;
-  }
+  // A queued token bucket event keeps a strong reference to this transaction
+  // (TokenBucketCancelable::mEvent), so the transaction cannot be destroyed
+  // while still queued. By the time we get here the event has been admitted or
+  // canceled on the socket thread, which cleared mTokenBucketCancel.
+  MOZ_DIAGNOSTIC_ASSERT(!mTokenBucketCancel);
 
   // Force the callbacks and connection to be released right now
   {
@@ -191,7 +189,6 @@ nsresult nsHttpTransaction::Init(
     HttpTrafficCategory trafficCategory, nsIRequestContext* requestContext,
     ClassOfService classOfService, uint32_t initialRwin,
     bool responseTimeoutEnabled, uint64_t channelId,
-    TransactionObserverFunc&& transactionObserver,
     nsILoadInfo::IPAddressSpace aParentIpAddressSpace,
     const struct LNAPerms& aLnaPermissionStatus) {
   nsresult rv;
@@ -226,7 +223,6 @@ nsresult nsHttpTransaction::Init(
   MOZ_ASSERT(target->IsOnCurrentThread());
 
   mChannelId = channelId;
-  mTransactionObserver = std::move(transactionObserver);
   mBrowserId = browserId;
 
   mTrafficCategory = trafficCategory;
@@ -245,11 +241,11 @@ nsresult nsHttpTransaction::Init(
 
   if (NS_FAILED(rv)) return rv;
 
-  mConnInfo = cinfo->Clone();
+  mConnInfo = cinfo;
   // No lock needed: the transaction is initialized on the main thread only,
   // so there is no possibility of a race at this point.
   MOZ_PUSH_IGNORE_THREAD_SAFETY
-  mFinalizedConnInfo = mConnInfo;
+  mFinalizedConnInfo = cinfo;
   mCallbacks = callbacks;
   mEarlyHintObserver = do_QueryInterface(eventsink);
   MOZ_POP_THREAD_SAFETY
@@ -300,8 +296,58 @@ nsresult nsHttpTransaction::Init(
   if (NS_FAILED(rv)) return rv;
 
   mHasRequestBody = !!requestBody;
-  if (mHasRequestBody && !requestContentLength) {
+  // A streaming upload body has no length known up front, so a zero length
+  // does not mean there is nothing to send.
+  if (mHasRequestBody && !requestContentLength && !mRequestBodyIsStreaming) {
     mHasRequestBody = false;
+  }
+
+  // The originating channel keeps its own reference to this upload stream and
+  // may seek or clone it on the main thread (to rewind for a 307/308 redirect
+  // or an auth retry) while this transaction reads it on the socket thread.
+  // Input streams are not safe for concurrent access from multiple threads, so
+  // read from a private clone and leave the channel's stream untouched by the
+  // socket thread. Parent-process upload streams are normalized to be cloneable
+  // (see HttpBaseChannel's NormalizeUploadStream).
+  //
+  // A streaming body is usually an async pipe; cloning it adds a second reader
+  // that nobody reads, so the pipe would hold on to every segment written to it
+  // and buffer the whole upload in memory.  HttpBaseChannel::CloneUploadStream
+  // refuses to tee such a stream for the same reason.  A pipe can't be rewound,
+  // so the channel never touches it.  A seekable streaming body (a Blob's
+  // stream) can be, so it is cloned like any other.
+  nsCOMPtr<nsISeekableStream> seekable = do_QueryInterface(requestBody);
+  nsCOMPtr<nsIInputStream> requestBodyClone;
+  if (mHasRequestBody && (!mRequestBodyIsStreaming || seekable)) {
+    rv = NS_CloneInputStream(requestBody, getter_AddRefs(requestBodyClone));
+    if (NS_SUCCEEDED(rv)) {
+      requestBody = requestBodyClone;
+    } else if (XRE_IsParentProcess() && seekable) {
+      // The channel can rewind this stream on the main thread, so reading it
+      // here would mean two threads sharing it.  InternalSetUploadStream
+      // refuses a stream that can't be cloned, so this shouldn't happen.
+      // The socket process gets its own deserialized copy, which may not be
+      // cloneable (e.g. a file stream sent as a descriptor), and nothing
+      // else touches it there, so sharing is fine.
+      MOZ_DIAGNOSTIC_ASSERT(false, "Upload stream should be cloneable");
+      return rv;
+    }
+  }
+
+  // Bug 2059211: cap the body stream at the declared Content-Length.  A body
+  // stream whose backing data grew after the size was declared (e.g. a
+  // FileBlobImpl whose file was extended via OPFS) could otherwise push excess
+  // bytes onto a keep-alive connection, enabling HTTP request smuggling.
+  // A stream that ends short fails the read instead, since the server would
+  // otherwise wait forever for the rest of the body.
+  nsCOMPtr<nsIInputStream> cappedRequestBody;
+  if (mHasRequestBody && requestContentLength && !mRequestBodyIsStreaming) {
+    nsCOMPtr<nsIInputStream> bodyToWrap =
+        requestBodyClone ? requestBodyClone.forget()
+                         : nsCOMPtr<nsIInputStream>(requestBody);
+    cappedRequestBody = new SlicedInputStream(
+        bodyToWrap.forget(), 0, requestContentLength, /* aExactLength */ true);
+    requestBody = cappedRequestBody;
   }
 
   requestContentLength += mReqHeaderBuf.Length();
@@ -430,6 +476,12 @@ void nsHttpTransaction::OnPendingQueueInserted(
     mHashKeyOfConnectionEntry.Assign(aConnectionHashKey);
   }
 
+  MaybeStartHttp3BackupTimer();
+}
+
+void nsHttpTransaction::MaybeStartHttp3BackupTimer() {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+
   // Don't create mHttp3BackupTimer if HTTPS RR is used or Happy Eyeballs is
   // enabled. The Happy Eyeballs state machine will handle fallback to h2.
   if ((mConnInfo->IsHttp3() || mConnInfo->IsHttp3ProxyConnection()) &&
@@ -486,10 +538,10 @@ void nsHttpTransaction::SetH2WSConnRefTaken() {
 
 UniquePtr<nsHttpResponseHead> nsHttpTransaction::TakeResponseHeadAndConnInfo(
     nsHttpConnectionInfo** aOut) {
-  MOZ_ASSERT(!mResponseHeadTaken, "TakeResponseHead called 2x");
-
   // Lock TakeResponseHead() against main thread
   MutexAutoLock lock(mLock);
+
+  MOZ_ASSERT(!mResponseHeadTaken, "TakeResponseHead called 2x");
 
   if (aOut) {
     RefPtr<nsHttpConnectionInfo> connInfo = mFinalizedConnInfo;
@@ -509,10 +561,10 @@ UniquePtr<nsHttpResponseHead> nsHttpTransaction::TakeResponseHeadAndConnInfo(
 }
 
 UniquePtr<nsHttpHeaderArray> nsHttpTransaction::TakeResponseTrailers() {
-  MOZ_ASSERT(!mResponseTrailersTaken, "TakeResponseTrailers called 2x");
-
   // Lock TakeResponseTrailers() against main thread
   MutexAutoLock lock(mLock);
+
+  MOZ_ASSERT(!mResponseTrailersTaken, "TakeResponseTrailers called 2x");
 
   mResponseTrailersTaken = true;
   return std::move(mForTakeResponseTrailers);
@@ -541,6 +593,8 @@ void nsHttpTransaction::SetConnection(nsAHttpConnection* conn) {
     mConnection = conn;
     if (mConnection) {
       mIsHttp3Used = mConnection->Version() == HttpVersion::v3_0;
+      RefPtr<HttpConnectionBase> conn = mConnection->HttpConnection();
+      mIsTunnelOverHttp3 = conn && conn->TunnelOverHttp3();
       if (mActivated) {
         mConnection->GetSelfAddr(&mSelfAddr);
         mConnection->GetPeerAddr(&mPeerAddr);
@@ -771,8 +825,9 @@ void nsHttpTransaction::OnTransportStatus(nsITransport* transport,
     }
 
     // when uploading, we include the request headers in the progress
-    // notifications.
-    progressMax = mRequestSize;
+    // notifications. A streaming body has no length, so mRequestSize only
+    // covers the headers and the total has to be reported as unknown.
+    progressMax = mRequestBodyIsStreaming ? -1 : mRequestSize;
   } else {
     progress = 0;
     progressMax = 0;
@@ -824,6 +879,18 @@ nsresult nsHttpTransaction::ReadSegments(nsAHttpSegmentReader* reader,
     return mStatus;
   }
 
+  // A length-less body cannot be framed on HTTP/1.x. Fail here, before any of
+  // it is written, rather than after the whole upload has gone out.
+  if (mRequestBodyIsStreaming && mConnection &&
+      mConnection->Version() < HttpVersion::v2_0) {
+    LOG(
+        ("nsHttpTransaction::ReadSegments %p streaming upload needs HTTP/2 or "
+         "HTTP/3, got version %u\n",
+         this, static_cast<uint32_t>(mConnection->Version())));
+    *countRead = 0;
+    return NS_ERROR_NET_BODY_NOT_REPLAYABLE;
+  }
+
   if (!m0RTTInProgress) {
     MaybeCancelFallbackTimer();
   }
@@ -838,6 +905,11 @@ nsresult nsHttpTransaction::ReadSegments(nsAHttpSegmentReader* reader,
   nsresult rv =
       mRequestStream->ReadSegments(ReadRequestSegment, this, count, countRead);
   mReader = nullptr;
+
+  // Body shorter than its Content-Length; see the SlicedInputStream in Init.
+  if (rv == NS_BASE_STREAM_INCOMPLETE) {
+    rv = NS_ERROR_NET_PARTIAL_TRANSFER;
+  }
 
   if (m0RTTInProgress && (mEarlyDataDisposition == EARLY_NONE) &&
       NS_SUCCEEDED(rv) && (*countRead > 0)) {
@@ -1073,8 +1145,6 @@ nsresult nsHttpTransaction::WriteSegments(nsAHttpSegmentWriter* writer,
 
 bool nsHttpTransaction::ProxyConnectFailed() { return mProxyConnectFailed; }
 
-bool nsHttpTransaction::DataSentToChildProcess() { return false; }
-
 already_AddRefed<nsITransportSecurityInfo> nsHttpTransaction::SecurityInfo() {
   MutexAutoLock lock(mLock);
   return do_AddRef(mSecurityInfo);
@@ -1092,6 +1162,8 @@ int64_t nsHttpTransaction::GetRequestSize() { return mRequestSize; }
 
 bool nsHttpTransaction::IsHttp3Used() { return mIsHttp3Used; }
 
+bool nsHttpTransaction::IsTunnelOverHttp3() { return mIsTunnelOverHttp3; }
+
 bool nsHttpTransaction::Http2Disabled() const {
   return mCaps & NS_HTTP_DISALLOW_SPDY;
 }
@@ -1101,15 +1173,15 @@ bool nsHttpTransaction::Http3Disabled() const {
 }
 
 already_AddRefed<nsHttpConnectionInfo> nsHttpTransaction::GetConnInfo() const {
-  RefPtr<nsHttpConnectionInfo> connInfo = mConnInfo->Clone();
+  RefPtr<nsHttpConnectionInfo> connInfo;
+  {
+    MutexAutoLock lock(mLock);
+    connInfo = mConnInfo;
+  }
   return connInfo.forget();
 }
 
 nsHttpTransaction* nsHttpTransaction::AsHttpTransaction() { return this; }
-
-HttpTransactionParent* nsHttpTransaction::AsHttpTransactionParent() {
-  return nullptr;
-}
 
 nsHttpTransaction::HTTPSSVC_CONNECTION_FAILED_REASON
 nsHttpTransaction::ErrorCodeToFailedReason(nsresult aErrorCode) {
@@ -1227,8 +1299,11 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
   LOG(("nsHttpTransaction::PrepareConnInfoForRetry [this=%p reason=%" PRIx32
        "]",
        this, static_cast<uint32_t>(aReason)));
-  RefPtr<nsHttpConnectionInfo> failedConnInfo = mConnInfo->Clone();
-  mConnInfo = nullptr;
+  RefPtr<nsHttpConnectionInfo> failedConnInfo = mConnInfo;
+  {
+    MutexAutoLock lock(mLock);
+    mConnInfo = nullptr;
+  }
   bool echConfigUsed =
       nsHttpHandler::EchConfigEnabled(failedConnInfo->IsHttp3()) &&
       !failedConnInfo->GetEchConfig().IsEmpty();
@@ -1236,12 +1311,18 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
   if (mFastFallbackTriggered) {
     mFastFallbackTriggered = false;
     MOZ_ASSERT(mBackupConnInfo);
-    mConnInfo.swap(mBackupConnInfo);
+    {
+      MutexAutoLock lock(mLock);
+      mConnInfo.swap(mBackupConnInfo);
+    }
     return;
   }
 
   auto useOrigConnInfoToRetry = [&]() {
-    mOrigConnInfo.swap(mConnInfo);
+    {
+      MutexAutoLock lock(mLock);
+      mOrigConnInfo.swap(mConnInfo);
+    }
     if (mConnInfo->IsHttp3() &&
         ((mCaps & NS_HTTP_DISALLOW_HTTP3) ||
          gHttpHandler->IsHttp3Excluded(mConnInfo->GetRoutedHost().IsEmpty()
@@ -1249,7 +1330,10 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
                                            : mConnInfo->GetRoutedHost()))) {
       RefPtr<nsHttpConnectionInfo> ci;
       mConnInfo->CloneAsDirectRoute(getter_AddRefs(ci));
-      mConnInfo = ci;
+      {
+        MutexAutoLock lock(mLock);
+        mConnInfo = ci;
+      }
     }
   };
 
@@ -1270,8 +1354,11 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
 
   if (aReason == psm::GetXPCOMFromNSSError(SSL_ERROR_ECH_RETRY_WITHOUT_ECH)) {
     LOG((" Got SSL_ERROR_ECH_RETRY_WITHOUT_ECH, use empty echConfig to retry"));
-    failedConnInfo->SetEchConfig(EmptyCString());
-    failedConnInfo.swap(mConnInfo);
+    {
+      MutexAutoLock lock(mLock);
+      mConnInfo =
+          failedConnInfo->Mutate().SetEchConfig(EmptyCString()).Finalize();
+    }
     id = TRANSACTION_ECH_RETRY_WITHOUT_ECH_COUNT;
     return;
   }
@@ -1291,8 +1378,11 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
         NS_SUCCEEDED(socketControl->GetRetryEchConfig(retryEchConfig))) {
       MOZ_ASSERT(!retryEchConfig.IsEmpty());
 
-      failedConnInfo->SetEchConfig(retryEchConfig);
-      failedConnInfo.swap(mConnInfo);
+      {
+        MutexAutoLock lock(mLock);
+        mConnInfo =
+            failedConnInfo->Mutate().SetEchConfig(retryEchConfig).Finalize();
+      }
     }
     id = TRANSACTION_ECH_RETRY_WITH_ECH_COUNT;
     return;
@@ -1345,7 +1435,10 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
 
     RefPtr<nsISVCBRecord> recordsForRetry =
         mRecordsForRetry.PopLastElement().forget();
-    mConnInfo = mOrigConnInfo->CloneAndAdoptHTTPSSVCRecord(recordsForRetry);
+    {
+      MutexAutoLock lock(mLock);
+      mConnInfo = mOrigConnInfo->CloneAndAdoptHTTPSSVCRecord(recordsForRetry);
+    }
   }
 }
 
@@ -1437,10 +1530,11 @@ void nsHttpTransaction::Close(nsresult reason) {
 
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
 
-  if (mTokenBucketCancel) {
-    mTokenBucketCancel->Cancel(reason);
-    mTokenBucketCancel = nullptr;
+  if (nsCOMPtr<nsICancelable> tokenBucketCancel =
+          do_QueryReferent(mTokenBucketCancel)) {
+    tokenBucketCancel->Cancel(reason);
   }
+  mTokenBucketCancel = nullptr;
 
   if (reason == NS_BINDING_RETARGETED) {
     LOG(("  close %p skipped due to ERETARGETED\n", this));
@@ -1451,8 +1545,6 @@ void nsHttpTransaction::Close(nsresult reason) {
     LOG(("  already closed\n"));
     return;
   }
-
-  NotifyTransactionObserver(reason);
 
   // report the reponse is complete if not already reported
   if (!mResponseIsComplete) {
@@ -1515,6 +1607,20 @@ void nsHttpTransaction::Close(nsresult reason) {
     mDontRetryWithDirectRoute = true;
   }
 
+  // A sticky transaction must not leave a connection that carries
+  // connection-based auth state. The HTTPS RR fallback errors only happen on a
+  // fresh connection, so restarting a sticky upgrade for them is safe. Happy
+  // Eyeballs handles HTTPS RR fallback itself without restarting.
+  const bool restartStickyForHTTPSRR =
+      shouldRestartTransactionForHTTPSRR && !connReused &&
+      !(mCaps & NS_HTTP_USE_HAPPY_EYEBALLS) &&
+      StaticPrefs::network_http_upgrade_use_https_rr();
+
+  const bool restartForHttp3ProtocolError =
+      reason == NS_ERROR_NET_HTTP3_PROTOCOL_ERROR && !mReceivedData &&
+      !mConnInfo->IsHttp3ProxyConnection() &&
+      StaticPrefs::network_http_http3_fallback_to_h2_on_protocol_error();
+
   //
   // if the connection was reset or closed before we wrote any part of the
   // request or if we wrote the request but didn't receive any part of the
@@ -1543,15 +1649,16 @@ void nsHttpTransaction::Close(nsresult reason) {
   // connection.  It will break that connection and also confuse the channel's
   // auth provider, beliving the cached credentials are wrong and asking for
   // the password mistakenly again from the user.
-  if ((reason == NS_ERROR_NET_RESET || reason == NS_OK ||
+  if ((reason == NS_ERROR_NET_RESET ||
+       reason == NS_ERROR_NET_UNCLEAN_SHUTDOWN || reason == NS_OK ||
        reason ==
            psm::GetXPCOMFromNSSError(SSL_ERROR_DOWNGRADE_WITH_EARLY_DATA) ||
        reason == NS_ERROR_HTTP2_FALLBACK_TO_HTTP1 ||
        ShouldRestartOnResumptionError(reason) ||
-       shouldRestartTransactionForHTTPSRR) &&
+       shouldRestartTransactionForHTTPSRR || restartForHttp3ProtocolError) &&
       (!(mCaps & NS_HTTP_STICKY_CONNECTION) ||
        (mCaps & NS_HTTP_CONNECTION_RESTARTABLE) ||
-       (mEarlyDataDisposition == EARLY_425))) {
+       (mEarlyDataDisposition == EARLY_425) || restartStickyForHTTPSRR)) {
     if (mForceRestart) {
       SetRestartReason(TRANSACTION_RESTART_FORCED);
       if (NS_SUCCEEDED(Restart())) {
@@ -1593,7 +1700,15 @@ void nsHttpTransaction::Close(nsresult reason) {
             psm::GetXPCOMFromNSSError(SSL_ERROR_DOWNGRADE_WITH_EARLY_DATA) ||
         (!mReceivedData && ((mRequestHead && mRequestHead->IsSafeMethod()) ||
                             !reallySentData || connReused)) ||
-        shouldRestartTransactionForHTTPSRR) {
+        shouldRestartTransactionForHTTPSRR || restartForHttp3ProtocolError) {
+      if (restartForHttp3ProtocolError) {
+        DisableHttp3ForRestart();
+        LOG(
+            ("transaction will be restarted without HTTP/3 after a protocol "
+             "error key=%s",
+             mConnInfo->HashKey().get()));
+      }
+
       if (shouldRestartTransactionForHTTPSRR) {
         MaybeReportFailedSVCDomain(reason, mConnInfo);
         PrepareConnInfoForRetry(reason);
@@ -1652,7 +1767,10 @@ void nsHttpTransaction::Close(nsresult reason) {
       // back to mOrigConnInfo to make sure no crash when mConnInfo being
       // accessed again.
       if (!mConnInfo) {
-        mConnInfo.swap(mOrigConnInfo);
+        {
+          MutexAutoLock lock(mLock);
+          mConnInfo.swap(mOrigConnInfo);
+        }
         MOZ_ASSERT(mConnInfo);
       }
     }
@@ -1947,11 +2065,8 @@ static inline void RemoveAlternateServiceUsedHeader(
 }
 
 void nsHttpTransaction::FinalizeConnInfo() {
-  RefPtr<nsHttpConnectionInfo> cloned = mConnInfo->Clone();
-  {
-    MutexAutoLock lock(mLock);
-    mFinalizedConnInfo.swap(cloned);
-  }
+  MutexAutoLock lock(mLock);
+  mFinalizedConnInfo = mConnInfo;
 }
 
 void nsHttpTransaction::SetRestartReason(TRANSACTION_RESTART_REASON aReason) {
@@ -1962,6 +2077,20 @@ void nsHttpTransaction::SetRestartReason(TRANSACTION_RESTART_REASON aReason) {
 
 nsresult nsHttpTransaction::Restart() {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+
+  // The pipe backing a streaming body cannot be rewound, so replaying it
+  // after anything has been read would re-send from mid-request.
+  if (mRequestBodyIsStreaming) {
+    int64_t position = 0;
+    nsCOMPtr<nsITellableStream> tellable = do_QueryInterface(mRequestStream);
+    if (!tellable || NS_FAILED(tellable->Tell(&position)) || position != 0) {
+      LOG(
+          ("nsHttpTransaction::Restart %p streaming request body already "
+           "started, cannot replay it; failing transaction\n",
+           this));
+      return NS_ERROR_NET_RESET;
+    }
+  }
 
   // limit the number of restart attempts - bug 92224
   if (++mRestartCount >= gHttpHandler->MaxRequestAttempts()) {
@@ -2020,12 +2149,18 @@ nsresult nsHttpTransaction::Restart() {
     if (mConnInfo->IsHttp3ProxyConnection()) {
       RefPtr<nsHttpConnectionInfo> ci =
           mConnInfo->CreateConnectUDPFallbackConnInfo();
-      mConnInfo = ci;
+      {
+        MutexAutoLock lock(mLock);
+        mConnInfo = ci;
+      }
       RemoveAlternateServiceUsedHeader(mRequestHead);
     } else if (!mConnInfo->GetRoutedHost().IsEmpty() || mConnInfo->IsHttp3()) {
       RefPtr<nsHttpConnectionInfo> ci;
       mConnInfo->CloneAsDirectRoute(getter_AddRefs(ci));
-      mConnInfo = ci;
+      {
+        MutexAutoLock lock(mLock);
+        mConnInfo = ci;
+      }
       RemoveAlternateServiceUsedHeader(mRequestHead);
     }
   }
@@ -2276,6 +2411,10 @@ nsresult nsHttpTransaction::ParseLineSegment(char* segment, uint32_t len) {
         (void)mResponseHead->GetHeader(nsHttp::Content_Security_Policy,
                                        cspHeader);
 
+        nsCString connectionAllowlistHeader;
+        (void)mResponseHead->GetHeader(nsHttp::Connection_Allowlist,
+                                       connectionAllowlistHeader);
+
         nsCOMPtr<nsIEarlyHintObserver> earlyHint;
         {
           MutexAutoLock lock(mLock);
@@ -2287,8 +2426,11 @@ nsresult nsHttpTransaction::ParseLineSegment(char* segment, uint32_t len) {
                   "nsIEarlyHintObserver->EarlyHint",
                   [obs{std::move(earlyHint)}, header{std::move(linkHeader)},
                    referrerPolicy{std::move(referrerPolicy)},
-                   cspHeader{std::move(cspHeader)}]() {
-                    obs->EarlyHint(header, referrerPolicy, cspHeader);
+                   cspHeader{std::move(cspHeader)},
+                   connectionAllowlistHeader{
+                       std::move(connectionAllowlistHeader)}]() {
+                    obs->EarlyHint(header, referrerPolicy, cspHeader,
+                                   connectionAllowlistHeader);
                   }),
               NS_DISPATCH_NORMAL);
           MOZ_ASSERT(NS_SUCCEEDED(rv));
@@ -2439,6 +2581,11 @@ bool nsHttpTransaction::HandleWebTransportResponse(uint16_t aStatus) {
   if (!wtSession) {
     return false;
   }
+  if (!wtSession->GetHttp3WebTransportSession() &&
+      !StaticPrefs::network_webtransport_http2_enabled()) {
+    LOG(("HandleWebTransportResponse: WebTransport over HTTP/2 is disabled"));
+    return false;
+  }
 
   nsCOMPtr<WebTransportSessionEventListener> webTransportListener;
   {
@@ -2524,10 +2671,14 @@ nsresult nsHttpTransaction::HandleContentStart() {
     if (mIsForWebTransport) {
       responseChecked = HandleWebTransportResponse(mResponseHead->Status());
       LOG(("HandleWebTransportResponse res=%d", responseChecked));
-      if (responseChecked) {
-        mNoContent = true;
-        mPreserveStream = true;
+      if (!responseChecked) {
+        // There is no WebTransport session to hand the response to, e.g. the
+        // request was sent over HTTP/1.1. Fail it rather than delivering the
+        // response body.
+        return NS_ERROR_FAILURE;
       }
+      mNoContent = true;
+      mPreserveStream = true;
     }
 
     if (!responseChecked) {
@@ -2575,7 +2726,13 @@ nsresult nsHttpTransaction::HandleContentStart() {
           // NS_HTTP_STICKY_CONNECTION is set. In the case that a connection
           // already passed NTLM authentication, restarting the transaction will
           // cause the connection to be closed.
-          if (!mRestartCount && !(mCaps & NS_HTTP_STICKY_CONNECTION)) {
+          // Also skip the restart when the request body is a non-replayable
+          // streaming upload: the retry is only permitted when the body's
+          // source is non-null, so a 421 must be surfaced as-is. See
+          // https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch
+          // step 17.
+          if (!mRestartCount && !(mCaps & NS_HTTP_STICKY_CONNECTION) &&
+              !mRequestBodyIsStreaming) {
             mCaps &= ~NS_HTTP_ALLOW_KEEPALIVE;
             mForceRestart = true;  // force restart has built in loop protection
             return NS_ERROR_NET_RESET;
@@ -2822,9 +2979,20 @@ nsresult nsHttpTransaction::ProcessData(char* buf, uint32_t count,
       NS_ENSURE_SUCCESS(rv, rv);
     }
 
-    if (!mContentDecodingCheck && mResponseHead) {
-      mContentDecoding = mResponseHead->HasHeader(nsHttp::Content_Encoding);
-      mContentDecodingCheck = true;
+    if (!mContentDecodingCheck) {
+      Maybe<bool> contentDecoding;
+      {
+        // The main thread may take mResponseHead once the data is in the pipe.
+        MutexAutoLock lock(mLock);
+        if (mResponseHead) {
+          contentDecoding =
+              Some(mResponseHead->HasHeader(nsHttp::Content_Encoding));
+        }
+      }
+      if (contentDecoding) {
+        mContentDecoding = *contentDecoding;
+        mContentDecodingCheck = true;
+      }
     }
   }
 
@@ -2902,10 +3070,9 @@ void nsHttpTransaction::ReleaseBlockingTransaction() {
 
 void nsHttpTransaction::DisableSpdy() {
   mCaps |= NS_HTTP_DISALLOW_SPDY;
+  MutexAutoLock lock(mLock);
   if (mConnInfo) {
-    // This is our clone of the connection info, not the persistent one that
-    // is owned by the connection manager, so we're safe to change this here
-    mConnInfo->SetNoSpdy(true);
+    mConnInfo = mConnInfo->Mutate().SetNoSpdy(true).Finalize();
   }
 }
 
@@ -2940,6 +3107,27 @@ void nsHttpTransaction::DisableHttp3(bool aAllowRetryHTTPSRR) {
     mConnInfo->CloneAsDirectRoute(getter_AddRefs(connInfo));
     RemoveAlternateServiceUsedHeader(mRequestHead);
     MOZ_ASSERT(!connInfo->IsHttp3());
+    {
+      MutexAutoLock lock(mLock);
+      mConnInfo.swap(connInfo);
+    }
+  }
+}
+
+void nsHttpTransaction::DisableHttp3ForRestart() {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+
+  mCaps |= NS_HTTP_DISALLOW_HTTP3;
+
+  RefPtr<nsHttpConnectionInfo> connInfo;
+  mConnInfo->CloneAsDirectRoute(getter_AddRefs(connInfo));
+  // Use a separate connection entry, so the restarted transaction can't be
+  // dispatched to an HTTP/3 connection or an attempt that may still race one.
+  connInfo =
+      connInfo->Mutate().SetHttp3Policy(Http3Policy::Disabled).Finalize();
+  RemoveAlternateServiceUsedHeader(mRequestHead);
+  {
+    MutexAutoLock lock(mLock);
     mConnInfo.swap(connInfo);
   }
 }
@@ -3033,11 +3221,17 @@ TimingStruct nsHttpTransaction::Timings() {
 
 void nsHttpTransaction::BootstrapTimings(TimingStruct times) {
   mozilla::MutexAutoLock lock(mLock);
-  TimeStamp savedRequestStart = mTimings.requestStart;
-  mTimings = times;
-  if (!savedRequestStart.IsNull() && mTimings.requestStart.IsNull()) {
-    mTimings.requestStart = savedRequestStart;
-  }
+  // Only the connection phase is bootstrapped: it is owned by whoever
+  // established the connection this transaction runs on. The request and
+  // response timings are recorded by the transaction itself and must survive,
+  // because the connection phase can be reported after the request was already
+  // sent (a handshake finishing after 0-RTT data went out, for example).
+  mTimings.domainLookupStart = times.domainLookupStart;
+  mTimings.domainLookupEnd = times.domainLookupEnd;
+  mTimings.connectStart = times.connectStart;
+  mTimings.tcpConnectEnd = times.tcpConnectEnd;
+  mTimings.secureConnectionStart = times.secureConnectionStart;
+  mTimings.connectEnd = times.connectEnd;
 
   // Clamp connectStart to domainLookupEnd: with HE the state machine can start
   // a connection attempt as soon as one address family (A or AAAA) resolves
@@ -3079,17 +3273,18 @@ void nsHttpTransaction::Apply0RTTTimingOverride() {
   mLock.AssertCurrentThreadOwns();
   // Only when this request's early data (0-RTT) was accepted; otherwise
   // connectEnd keeps the full-handshake time set elsewhere.
-  if (mEarlyDataDisposition != EARLY_ACCEPTED || mEarlyDataSentTime.IsNull()) {
+  // Without a connect phase there is nothing to override: a transaction on a
+  // reused connection reports none, and a connectEnd on its own would be
+  // incoherent.
+  if (mEarlyDataDisposition != EARLY_ACCEPTED || mEarlyDataSentTime.IsNull() ||
+      mTimings.connectStart.IsNull()) {
     return;
   }
   // The request went out as early data, so connectEnd must exclude the
   // ServerHello round trip: report it (and requestStart) at the early-data
   // send. See "record connection timing info":
   // https://fetch.spec.whatwg.org/#record-connection-timing-info
-  TimeStamp early = mEarlyDataSentTime;
-  if (!mTimings.connectStart.IsNull() && early < mTimings.connectStart) {
-    early = mTimings.connectStart;
-  }
+  TimeStamp early = std::max(mEarlyDataSentTime, mTimings.connectStart);
   mTimings.connectEnd = early;
   mTimings.requestStart = early;
 }
@@ -3268,8 +3463,16 @@ bool nsHttpTransaction::TryToRunPacedRequest() {
 
   mSubmittedRatePacing = true;
   mSynchronousRatePaceRequest = true;
-  (void)gHttpHandler->SubmitPacedRequest(this,
-                                         getter_AddRefs(mTokenBucketCancel));
+  nsCOMPtr<nsICancelable> cancelable;
+  (void)gHttpHandler->SubmitPacedRequest(this, getter_AddRefs(cancelable));
+  // If the event was dispatched synchronously, OnTokenBucketAdmitted already
+  // ran and cleared mTokenBucketCancel; there is nothing left to cancel. Only
+  // when the event is queued do we keep a weak reference so we can cancel it
+  // later. It is weak because the token bucket keeps the cancelable (and,
+  // through it, this transaction) alive while the event is queued.
+  if (!mPassedRatePacing) {
+    mTokenBucketCancel = do_GetWeakReference(cancelable);
+  }
   mSynchronousRatePaceRequest = false;
   return mPassedRatePacing;
 }
@@ -3289,10 +3492,11 @@ void nsHttpTransaction::OnTokenBucketAdmitted() {
 }
 
 void nsHttpTransaction::CancelPacing(nsresult reason) {
-  if (mTokenBucketCancel) {
-    mTokenBucketCancel->Cancel(reason);
-    mTokenBucketCancel = nullptr;
+  if (nsCOMPtr<nsICancelable> tokenBucketCancel =
+          do_QueryReferent(mTokenBucketCancel)) {
+    tokenBucketCancel->Cancel(reason);
   }
+  mTokenBucketCancel = nullptr;
 }
 
 //-----------------------------------------------------------------------------
@@ -3472,9 +3676,8 @@ void nsHttpTransaction::SetHttpTrailers(nsCString& aTrailers) {
   LOG(("[\n    %s\n]", aTrailers.get()));
 
   // Introduce a local variable to minimize the critical section.
-  UniquePtr<nsHttpHeaderArray> httpTrailers(new nsHttpHeaderArray());
-  // Given it's usually null, use double-check locking for performance.
-  if (mForTakeResponseTrailers) {
+  auto httpTrailers = std::make_unique<nsHttpHeaderArray>();
+  {
     MutexAutoLock lock(mLock);
     if (mForTakeResponseTrailers) {
       // Copy the trailer. |TakeResponseTrailers| gets the original trailer
@@ -3575,47 +3778,6 @@ void nsHttpTransaction::SetFlat407Headers(const nsACString& aHeaders) {
   mFlat407Headers = aHeaders;
 }
 
-void nsHttpTransaction::NotifyTransactionObserver(nsresult reason) {
-  MOZ_ASSERT(OnSocketThread());
-
-  if (!mTransactionObserver) {
-    return;
-  }
-
-  bool versionOk = false;
-  bool authOk = false;
-
-  LOG(("nsHttpTransaction::NotifyTransactionObserver %p reason %" PRIx32
-       " conn %p\n",
-       this, static_cast<uint32_t>(reason), mConnection.get()));
-
-  if (mConnection) {
-    HttpVersion version = mConnection->Version();
-    versionOk = (((reason == NS_BASE_STREAM_CLOSED) || (reason == NS_OK)) &&
-                 ((mConnection->Version() == HttpVersion::v2_0) ||
-                  (mConnection->Version() == HttpVersion::v3_0)));
-
-    nsCOMPtr<nsITLSSocketControl> socketControl;
-    mConnection->GetTLSSocketControl(getter_AddRefs(socketControl));
-    LOG(
-        ("nsHttpTransaction::NotifyTransactionObserver"
-         " version %u socketControl %p\n",
-         static_cast<int32_t>(version), socketControl.get()));
-    if (socketControl) {
-      authOk = !socketControl->GetFailedVerification();
-    }
-  }
-
-  TransactionObserverResult result;
-  result.versionOk() = versionOk;
-  result.authOk() = authOk;
-  result.closeReason() = reason;
-
-  TransactionObserverFunc obs = nullptr;
-  std::swap(obs, mTransactionObserver);
-  obs(std::move(result));
-}
-
 void nsHttpTransaction::UpdateConnectionInfo(nsHttpConnectionInfo* aConnInfo) {
   MOZ_ASSERT(aConnInfo);
 
@@ -3624,8 +3786,11 @@ void nsHttpTransaction::UpdateConnectionInfo(nsHttpConnectionInfo* aConnInfo) {
     return;
   }
 
-  mOrigConnInfo = mConnInfo->Clone();
-  mConnInfo = aConnInfo;
+  {
+    MutexAutoLock lock(mLock);
+    mOrigConnInfo = mConnInfo;
+    mConnInfo = aConnInfo;
+  }
 }
 
 nsresult nsHttpTransaction::OnHTTPSRRAvailable(
@@ -3841,7 +4006,6 @@ void nsHttpTransaction::OnBackupConnectionReady(bool aTriggeredByHTTPSRR) {
 static void CreateBackupConnection(
     nsHttpConnectionInfo* aBackupConnInfo, nsIInterfaceRequestor* aCallbacks,
     uint32_t aCaps, std::function<void(nsresult)>&& aResultCallback) {
-  aBackupConnInfo->SetFallbackConnection(true);
   RefPtr<SpeculativeTransaction> trans = new FallbackTransaction(
       aBackupConnInfo, aCallbacks, aCaps | NS_HTTP_DISALLOW_HTTP3,
       std::move(aResultCallback));
@@ -3867,6 +4031,8 @@ void nsHttpTransaction::OnHttp3BackupTimer() {
     mConnInfo->CloneAsDirectRoute(getter_AddRefs(mBackupConnInfo));
     MOZ_ASSERT(!mBackupConnInfo->IsHttp3());
   }
+  mBackupConnInfo =
+      mBackupConnInfo->Mutate().SetFallbackConnection(true).Finalize();
 
   RefPtr<nsHttpTransaction> self = this;
   auto callback = [self](nsresult aResult) {
@@ -3900,6 +4066,7 @@ void nsHttpTransaction::OnHttp3TunnelFallbackTimer() {
   if (fallbackCI) {
     mCaps |= NS_HTTP_DISALLOW_HTTP3;
     RemoveAlternateServiceUsedHeader(mRequestHead);
+    MutexAutoLock lock(mLock);
     mConnInfo.swap(fallbackCI);
   } else {
     DisableHttp3(false);
@@ -3931,6 +4098,8 @@ void nsHttpTransaction::OnFastFallbackTimer() {
   }
 
   MOZ_ASSERT(!mBackupConnInfo->IsHttp3());
+  mBackupConnInfo =
+      mBackupConnInfo->Mutate().SetFallbackConnection(true).Finalize();
 
   RefPtr<nsHttpTransaction> self = this;
   auto callback = [self](nsresult aResult) {
@@ -4091,6 +4260,21 @@ void nsHttpTransaction::GetHashKeyOfConnectionEntry(nsACString& aResult) {
 
 void nsHttpTransaction::SetIsForWebTransport(bool aIsForWebTransport) {
   mIsForWebTransport = aIsForWebTransport;
+}
+
+void nsHttpTransaction::GetWebTransportAnticipatedStreams(uint16_t* aUni,
+                                                          uint16_t* aBidi) {
+  *aUni = 0;
+  *aBidi = 0;
+  nsCOMPtr<WebTransportSessionEventListener> listener;
+  {
+    MutexAutoLock lock(mLock);
+    listener = mWebTransportSessionEventListener;
+  }
+  if (nsCOMPtr<WebTransportSessionEventListenerInternal> internal =
+          do_QueryInterface(listener)) {
+    internal->GetAnticipatedConcurrentIncomingStreams(aUni, aBidi);
+  }
 }
 
 void nsHttpTransaction::RemoveConnection() {

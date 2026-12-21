@@ -1099,6 +1099,26 @@ sftk_handleCrlObject(SFTKSession *session, SFTKObject *object)
     return CKR_OK;
 }
 
+/* Edwards keys require Ed25519; Montgomery keys require either X25519 OID. */
+static CK_RV
+sftk_verifyECParams(SFTKObject *object, CK_KEY_TYPE key_type)
+{
+    SECOidTag tag;
+
+    switch (key_type) {
+        case CKK_EC_EDWARDS:
+            tag = sftk_quickGetECCCurveOid(object);
+            return tag == SEC_OID_ED25519_PUBLIC_KEY ? CKR_OK : CKR_DOMAIN_PARAMS_INVALID;
+        case CKK_EC_MONTGOMERY:
+            tag = sftk_quickGetECCCurveOid(object);
+            return (tag == SEC_OID_X25519 || tag == SEC_OID_CURVE25519)
+                       ? CKR_OK
+                       : CKR_DOMAIN_PARAMS_INVALID;
+        default:
+            return CKR_OK;
+    }
+}
+
 /*
  * check the consistancy and initialize a Public Key Object
  */
@@ -1176,6 +1196,10 @@ sftk_handlePublicKeyObject(SFTKSession *session, SFTKObject *object,
             }
             if (!sftk_hasAttribute(object, CKA_EC_POINT)) {
                 return CKR_TEMPLATE_INCOMPLETE;
+            }
+            crv = sftk_verifyECParams(object, key_type);
+            if (crv != CKR_OK) {
+                return crv;
             }
             /* for ECDSA and EDDSA. Change if the structure of any of them is modified. */
             derive = (key_type == CKK_EC_EDWARDS) ? CK_FALSE : CK_TRUE;    /* CK_TRUE for ECDH */
@@ -1397,6 +1421,22 @@ sftk_handlePrivateKeyObject(SFTKSession *session, SFTKObject *object, CK_KEY_TYP
             }
             if (!sftk_hasAttribute(object, CKA_VALUE)) {
                 return CKR_TEMPLATE_INCOMPLETE;
+            }
+            crv = sftk_verifyECParams(object, key_type);
+            if (crv != CKR_OK) {
+                return crv;
+            }
+            if (key_type != CKK_EC) {
+                /* it has to be Ed25519 or X25519. */
+                CK_ULONG expectedLen = (key_type == CKK_EC_EDWARDS)
+                                           ? Ed25519_PRIVATE_KEYLEN
+                                           : X25519_PUBLIC_KEYLEN;
+                SFTKAttribute *value = sftk_FindAttribute(object, CKA_VALUE);
+                CK_ULONG valueLen = value ? value->attrib.ulValueLen : 0;
+                sftk_FreeAttribute(value);
+                if (valueLen != expectedLen) {
+                    return CKR_ATTRIBUTE_VALUE_INVALID;
+                }
             }
             /* for ECDSA and EDDSA. Change if the structure of any of them is modified. */
             derive = (key_type == CKK_EC_EDWARDS) ? CK_FALSE : CK_TRUE;  /* CK_TRUE for ECDH */
@@ -2221,9 +2261,14 @@ sftk_GetPubKey(SFTKObject *object, CK_KEY_TYPE key_type,
                                           object, CKA_VALUE);
             break;
         case CKK_EC_EDWARDS:
+            pubKey->keyType = NSSLOWKEYECEdwardsKey;
+            goto ec_continue;
         case CKK_EC_MONTGOMERY:
+            pubKey->keyType = NSSLOWKEYECMontgomeryKey;
+            goto ec_continue;
         case CKK_EC:
             pubKey->keyType = NSSLOWKEYECKey;
+        ec_continue:
             crv = sftk_Attribute2SSecItem(arena,
                                           &pubKey->u.ec.ecParams.DEREncoding,
                                           object, CKA_EC_PARAMS);
@@ -2453,9 +2498,14 @@ sftk_mkPrivKey(SFTKObject *object, CK_KEY_TYPE key_type, CK_RV *crvp)
              * if we don't set it explicitly */
             break;
         case CKK_EC_EDWARDS:
+            privKey->keyType = NSSLOWKEYECEdwardsKey;
+            goto ec_continue;
         case CKK_EC_MONTGOMERY:
+            privKey->keyType = NSSLOWKEYECMontgomeryKey;
+            goto ec_continue;
         case CKK_EC:
             privKey->keyType = NSSLOWKEYECKey;
+        ec_continue:
             crv = sftk_Attribute2SSecItem(arena,
                                           &privKey->u.ec.ecParams.DEREncoding,
                                           object, CKA_EC_PARAMS);
@@ -2519,6 +2569,7 @@ sftk_mkPrivKey(SFTKObject *object, CK_KEY_TYPE key_type, CK_RV *crvp)
         case CKK_NSS_ML_KEM:
         case CKK_ML_KEM:
             privKey->keyType = NSSLOWKEYMLKEMKey;
+
             crv = sftk_GetULongAttribute(object, CKA_PARAMETER_SET,
                                          &paramSet);
             if (crv != CKR_OK) {
@@ -4335,15 +4386,6 @@ NSC_GetSlotInfo(CK_SLOT_ID slotID, CK_SLOT_INFO_PTR pInfo)
         }
     }
 
-    /* If there is no key database, this is for example the case when NSS was
-     * initialized with NSS_NoDbInit(), then there won't be any point in
-     * requesting a PIN. Set the CKF_USER_PIN_INITIALIZED bit so that
-     * PK11_NeedUserInit() doesn't indicate that a PIN is needed.
-     */
-    if (slot->keyDB == NULL) {
-        pInfo->flags |= CKF_USER_PIN_INITIALIZED;
-    }
-
     /* ok we really should read it out of the keydb file. */
     /* pInfo->hardwareVersion.major = NSSLOWKEY_DB_FILE_VERSION; */
     pInfo->hardwareVersion.major = SOFTOKEN_VMAJOR;
@@ -4418,7 +4460,11 @@ NSC_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO_PTR pInfo)
     handle = sftk_getKeyDB(slot);
     pInfo->flags = CKF_RNG | CKF_DUAL_CRYPTO_OPERATIONS;
     if (handle == NULL) {
-        pInfo->flags |= CKF_WRITE_PROTECTED;
+        // handle will be null when there is no key database (for example, when
+        // NSS was initialized with NSS_NoDB_Init). There won't be any point in
+        // requesting a pin, so set CKF_USER_PIN_INITIALIZED so that
+        // PK11_NeedUserInit() doesn't indicate that a PIN is needed.
+        pInfo->flags |= CKF_WRITE_PROTECTED | CKF_USER_PIN_INITIALIZED;
         pInfo->ulMaxPinLen = 0;
         pInfo->ulMinPinLen = 0;
         pInfo->ulTotalPublicMemory = 0;
@@ -4464,6 +4510,9 @@ NSC_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO_PTR pInfo)
                     }
                 }
             }
+        }
+        if (slot->readOnly) {
+            pInfo->flags |= CKF_WRITE_PROTECTED;
         }
         pInfo->ulMaxPinLen = SFTK_MAX_PIN;
         pInfo->ulMinPinLen = (CK_ULONG)slot->minimumPinLen;
@@ -4629,11 +4678,25 @@ NSC_InitToken(CK_SLOT_ID slotID, CK_CHAR_PTR pPin,
              * because we know that we are freeing all the sessions, we can
              * do more efficient processing */
             if (object) {
+                SFTKSessionObject *so = sftk_narrowToSessionObject(object);
+
+                sftkqueue_check_links(object, slot->sessObjHashTable[i]);
                 slot->sessObjHashTable[i] = object->next;
 
                 if (object->next)
                     object->next->prev = NULL;
                 object->next = object->prev = NULL;
+                /* Keep the two queues in agreement: sftk_ClearSession()
+                 * relies on an object being on a session's list only while it
+                 * is still in the slot hash. Leaving it linked would let that
+                 * walk touch this object after we drop the queues' reference
+                 * below. */
+                if (so && so->session) {
+                    PORT_Assert(sftkqueue_is_queued(&so->sessionList, 0,
+                                                    so->session->objects, 0));
+                    sftkqueue_delete(&so->sessionList, 0,
+                                     so->session->objects, 0);
+                }
             }
             if (object)
                 sftk_FreeObject(object);
@@ -4885,16 +4948,16 @@ NSC_OpenSession(CK_SLOT_ID slotID, CK_FLAGS flags,
     if (slot == NULL)
         return CKR_SLOT_ID_INVALID;
 
+    if (slot->readOnly && (flags & CKF_RW_SESSION)) {
+        return CKR_TOKEN_WRITE_PROTECTED;
+    }
+
     /* new session (we only have serial sessions) */
     session = sftk_NewSession(slotID, Notify, pApplication,
                               flags | CKF_SERIAL_SESSION);
     if (session == NULL)
         return CKR_HOST_MEMORY;
 
-    if (slot->readOnly && (flags & CKF_RW_SESSION)) {
-        /* NETSCAPE_SLOT_ID is Read ONLY */
-        session->info.flags &= ~CKF_RW_SESSION;
-    }
     PR_Lock(slot->slotLock);
     ++slot->sessionCount;
     if (session->info.flags & CKF_RW_SESSION) {
@@ -4949,7 +5012,7 @@ NSC_CloseSession(CK_SESSION_HANDLE hSession)
         sftkqueue_delete(session, hSession, slot->head, slot->sessHashSize);
         /* Drop the bucket's reference. We still hold the reference taken
          * by sftk_SessionFromHandle, so refCount cannot reach 0 here. */
-        PORT_Assert(session->refCount > 1);
+        PORT_ReleaseAssert(session->refCount > 1);
         session->refCount--;
     }
     PR_Unlock(lock);

@@ -2,6 +2,5 @@ nodeLinker: hoisted
 managePackageManagerVersions: false
 minimumReleaseAge: 20160
 minimumReleaseAgeExclude:
-  - fast-uri@3.1.6
   - cross-spawn@7.1.2
 ignoreScripts: true

@@ -15,7 +15,7 @@
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/gfx/Logging.h"
-#include "mozilla/layers/GpuFence.h"
+#include "mozilla/layers/CompositeProcessFencesHolderMap.h"
 
 namespace mozilla {
 namespace wr {
@@ -42,8 +42,11 @@ static bool CreateTextureForPlane(uint8_t aPlaneID, gl::GLContext* aGL,
 }
 
 RenderMacIOSurfaceTextureHost::RenderMacIOSurfaceTextureHost(
-    MacIOSurface* aSurface, layers::GpuFence* aGpuFence)
-    : mSurface(aSurface), mGpuFence(aGpuFence), mTextureHandles{0, 0, 0} {
+    MacIOSurface* aSurface,
+    const Maybe<layers::CompositeProcessFencesHolderId>& aFencesHolderId)
+    : mSurface(aSurface),
+      mFencesHolderId(aFencesHolderId),
+      mTextureHandles{0, 0, 0} {
   MOZ_COUNT_CTOR_INHERITED(RenderMacIOSurfaceTextureHost, RenderTextureHost);
 }
 
@@ -52,11 +55,29 @@ RenderMacIOSurfaceTextureHost::~RenderMacIOSurfaceTextureHost() {
   DeleteTextureHandle();
 }
 
+RefPtr<layers::GpuFence> RenderMacIOSurfaceTextureHost::GetGpuFence() {
+  if (mFencesHolderId.isNothing()) {
+    return nullptr;
+  }
+  auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
+  if (!fencesHolderMap) {
+    return nullptr;
+  }
+  RefPtr<layers::Fence> fence =
+      fencesHolderMap->GetWriteFence(mFencesHolderId.ref());
+  if (!fence) {
+    return nullptr;
+  }
+  MOZ_ASSERT(fence->AsGpuFence());
+  return fence->AsGpuFence();
+}
+
 GLuint RenderMacIOSurfaceTextureHost::GetGLHandle(uint8_t aChannelIndex) const {
   MOZ_ASSERT(mSurface);
   MOZ_ASSERT((mSurface->GetPlaneCount() == 0)
                  ? (aChannelIndex == mSurface->GetPlaneCount())
                  : (aChannelIndex < mSurface->GetPlaneCount()));
+  MOZ_RELEASE_ASSERT(aChannelIndex < kMaxPlanes);
   return mTextureHandles[aChannelIndex];
 }
 
@@ -102,17 +123,19 @@ wr::WrExternalImage RenderMacIOSurfaceTextureHost::Lock(uint8_t aChannelIndex,
 
     // The result of GetPlaneCount() is 0 for single plane format, but it will
     // be 2 if the format has 2 planar data.
+    MOZ_RELEASE_ASSERT(mSurface->GetPlaneCount() <= kMaxPlanes);
     CreateTextureForPlane(0, mGL, mSurface, &(mTextureHandles[0]));
     for (size_t i = 1; i < mSurface->GetPlaneCount(); ++i) {
       CreateTextureForPlane(i, mGL, mSurface, &(mTextureHandles[i]));
     }
   }
 
-  if (mGpuFence) {
+  RefPtr<layers::GpuFence> writeFence = GetGpuFence();
+  if (writeFence) {
     // This timeout matches the acquisition timeout for the keyed mutex
     // in the D3D11 texture host.
     AUTO_PROFILER_MARKER("Lock MacIOSurfaceTexture", GRAPHICS);
-    mGpuFence->ServerWait(mGL, TimeDuration::FromMilliseconds(10000));
+    writeFence->ServerWait(mGL, TimeDuration::FromMilliseconds(10000));
   } else {
     PROFILER_MARKER_UNTYPED("No GpuFence", GRAPHICS);
   }
@@ -129,8 +152,8 @@ void RenderMacIOSurfaceTextureHost::DeleteTextureHandle() {
   if (mTextureHandles[0] != 0 && mGL && mGL->MakeCurrent()) {
     // Calling glDeleteTextures on 0 isn't an error. So, just make them a single
     // call.
-    mGL->fDeleteTextures(3, mTextureHandles);
-    for (size_t i = 0; i < 3; ++i) {
+    mGL->fDeleteTextures(kMaxPlanes, mTextureHandles);
+    for (size_t i = 0; i < kMaxPlanes; ++i) {
       mTextureHandles[i] = 0;
     }
   }

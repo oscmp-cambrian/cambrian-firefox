@@ -7,7 +7,7 @@
 == test-async.html test-async-ref.html
 
 # test that zoom works (and really zooms, not just scales)
-fails-if(useDrawSnapshot) == test-zoom.html test-zoom-ref.html
+== test-zoom.html test-zoom-ref.html
 
 == text-zoom.html text-zoom-ref.html
 != text-zoom.html text-zoom-notref.html
@@ -44,7 +44,7 @@ fails-if(geckoview&&device) == filter-2.xhtml filter-2-ref.xhtml
 
 # test that the MozReftestInvalidate event fires
 == invalidation.html about:blank
-fails-if(useDrawSnapshot) == zoom-invalidation.html zoom-invalidation-ref.html # bug 773482
+== zoom-invalidation.html zoom-invalidation-ref.html # bug 773482
 
 # test parsing of asserts() expressions
 asserts(0) load about:blank
@@ -214,6 +214,7 @@ fails == about:blank reftest-opaque-layer-fail.html
 pref(apz.allow_zooming,true) fails-if(useDrawSnapshot) == reftest-resolution.html reftest-resolution-ref.html
 
 == reftest-no-flush.html reftest-no-flush-ref.html
+== reftest-no-flush-subframe.html reftest-no-flush-subframe-ref.html
 
 skip-if(Android) HTTP == exampleorg-1.html exampleorg-1-ref.html
 

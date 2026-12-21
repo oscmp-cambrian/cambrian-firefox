@@ -264,11 +264,10 @@ var tests = [
   },
   function test_highlight_effect(done) {
     function waitForHighlightWithEffect(highlightEl, effect, next, error) {
-      return waitForCondition(
+      return TestUtils.waitForCondition(
         () => highlightEl.getAttribute("active") == effect,
-        next,
         error
-      );
+      ).then(next, reason => ok(false, reason));
     }
     function checkDefaultEffect() {
       is(
@@ -326,11 +325,10 @@ var tests = [
     }
     function checkRandomEffect() {
       function waitForActiveHighlight(highlightEl, next, error) {
-        return waitForCondition(
+        return TestUtils.waitForCondition(
           () => highlightEl.hasAttribute("active"),
-          next,
           error
-        );
+        ).then(next, reason => ok(false, reason));
       }
 
       gContentAPI.hideHighlight();
@@ -531,6 +529,14 @@ var tests = [
       );
 
       let defaults = Services.prefs.getDefaultBranch("distribution.");
+      let originalDistributionID = defaults.getCharPref("id", null);
+      registerCleanupFunction(() => {
+        if (originalDistributionID === null) {
+          defaults.deleteBranch("id");
+        } else {
+          defaults.setCharPref("id", originalDistributionID);
+        }
+      });
       let testDistributionID = "TestDistribution";
       defaults.setCharPref("id", testDistributionID);
       gContentAPI.getConfiguration("appinfo", result2 => {
@@ -564,6 +570,11 @@ var tests = [
 
       // Set profile reset date to 15 days ago.
       ProfileAge().then(profileAccessor => {
+        let originalTimes = { ...profileAccessor._times };
+        registerCleanupFunction(() => {
+          profileAccessor._times = originalTimes;
+          return profileAccessor.writeTimes();
+        });
         profileAccessor.recordProfileReset(
           Date.now() - 15 * 24 * 60 * 60 * 1000
         );
@@ -732,7 +743,7 @@ var tests = [
 
     Services.prefs.setBoolPref(ENABLED_PREF, false);
     await gContentAPI.setNewtabWallpaper("moon");
-    await waitForConditionPromise(
+    await TestUtils.waitForCondition(
       () => Services.prefs.getStringPref(WALLPAPER_PREF, "") == "moon",
       "Wallpaper pref should be set to 'moon'"
     );

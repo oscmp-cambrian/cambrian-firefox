@@ -6,8 +6,8 @@
 
 [DEFAULT]
 subsuite = "webgpu"
-skip-if = [
-  "verify", # `test-verify` jobs don't guarantee a GPU, so skip them.
+run-if = [
+  "!verify", # `test-verify` jobs don't guarantee a GPU.
 ]
 prefs = [
   "dom.webgpu.enabled=true",
@@ -62,6 +62,8 @@ scheme = "http"
 ["test_navigator_gpu_not_replaceable.html"]
 
 ["test_queue_copyExternalImageToTexture.html"]
+
+["test_queue_copyExternalImageToTexture_imagebitmap.html"]
 
 ["test_queue_write.html"]
 

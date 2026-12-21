@@ -4,16 +4,15 @@
 
 use std::sync::Arc;
 
-use crate::common_metric_data::{CommonMetricDataInternal, DynamicLabelType};
+use crate::common_metric_data::{CommonMetricDataInternal, MetricLabel};
 use crate::error_recording::{test_get_num_recorded_errors, ErrorType};
 use crate::metrics::Metric;
 use crate::metrics::MetricType;
-use crate::storage::StorageManager;
 use crate::util::truncate_string_at_boundary_with_error;
 use crate::Glean;
 use crate::{CommonMetricData, TestGetValue};
 
-const MAX_LENGTH_VALUE: usize = 255;
+pub const MAX_LENGTH_VALUE: usize = 255;
 
 /// A string metric.
 ///
@@ -37,9 +36,9 @@ impl MetricType for StringMetric {
         }
     }
 
-    fn with_dynamic_label(&self, label: DynamicLabelType) -> Self {
+    fn with_label(&self, label: MetricLabel) -> Self {
         let mut meta = (*self.meta).clone();
-        meta.inner.dynamic_label = Some(label);
+        meta.inner.label = Some(label);
         Self {
             meta: Arc::new(meta),
         }
@@ -75,11 +74,21 @@ impl StringMetric {
     /// Sets to the specified value synchronously.
     #[doc(hidden)]
     pub fn set_sync<S: Into<String>>(&self, glean: &Glean, value: S) {
+        self.set_sync_with_max_length(glean, value, MAX_LENGTH_VALUE)
+    }
+
+    /// Sets the value synchronously with a custom byte limit for internal metrics.
+    pub(crate) fn set_sync_with_max_length<S: Into<String>>(
+        &self,
+        glean: &Glean,
+        value: S,
+        max_length: usize,
+    ) {
         if !self.should_record(glean) {
             return;
         }
 
-        let s = truncate_string_at_boundary_with_error(glean, &self.meta, value, MAX_LENGTH_VALUE);
+        let s = truncate_string_at_boundary_with_error(glean, &self.meta, value, max_length);
 
         let value = Metric::String(s);
         glean.storage().record(glean, &self.meta, &value)
@@ -96,11 +105,11 @@ impl StringMetric {
             .into()
             .unwrap_or_else(|| &self.meta().inner.send_in_pings[0]);
 
-        match StorageManager.snapshot_metric(
-            glean.storage(),
+        match glean.storage().get_metric(
+            #[cfg(not(feature = "sqlite"))]
+            glean,
+            self.meta(),
             queried_ping_name,
-            &self.meta.identifier(glean),
-            self.meta.inner.lifetime,
         ) {
             Some(Metric::String(s)) => Some(s),
             _ => None,
@@ -121,9 +130,12 @@ impl StringMetric {
     pub fn test_get_num_recorded_errors(&self, error: ErrorType) -> i32 {
         crate::block_on_dispatcher();
 
-        crate::core::with_glean(|glean| {
-            test_get_num_recorded_errors(glean, self.meta(), error).unwrap_or(0)
-        })
+        crate::core::with_glean(|glean| self.test_get_num_recorded_errors_sync(glean, error))
+    }
+
+    /// Gets the number of recorded errors synchronously for the given Glean instance.
+    pub(crate) fn test_get_num_recorded_errors_sync(&self, glean: &Glean, error: ErrorType) -> i32 {
+        test_get_num_recorded_errors(glean, self.meta(), error).unwrap_or(0)
     }
 }
 
@@ -167,7 +179,7 @@ mod test {
             send_in_pings: vec!["store1".into()],
             lifetime: Lifetime::Application,
             disabled: false,
-            dynamic_label: None,
+            label: None,
             in_session: false,
         });
 

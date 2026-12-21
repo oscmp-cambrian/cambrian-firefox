@@ -39,7 +39,7 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
 NS_IMPL_CYCLE_COLLECTION_TRACE_BEGIN_INHERITED(ModuleLoadRequest,
                                                ScriptLoadRequest)
-  NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mReferrerScript)
+  NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mReferrerValue)
   NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mModuleRequestObj)
   NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mPayload)
 NS_IMPL_CYCLE_COLLECTION_TRACE_END
@@ -48,7 +48,8 @@ ModuleLoadRequest::ModuleLoadRequest(
     ModuleType aModuleType, const mozilla::dom::SRIMetadata& aIntegrity,
     nsIURI* aReferrer, LoadContextBase* aContext, Kind aKind,
     ModuleLoaderBase* aLoader, ModuleLoadRequest* aRootModule)
-    : ScriptLoadRequest(ScriptKind::eModule, aIntegrity, aReferrer, aContext),
+    : ScriptLoadRequest(ScriptKind::eModule, aIntegrity, aReferrer, aContext,
+                        nullptr),
       mKind(aKind),
       mModuleType(aModuleType),
       mIsDynamicImport(aKind == Kind::DynamicImport),
@@ -59,7 +60,7 @@ ModuleLoadRequest::ModuleLoadRequest(
 }
 
 ModuleLoadRequest::~ModuleLoadRequest() {
-  MOZ_ASSERT(!mReferrerScript);
+  MOZ_ASSERT(mReferrerValue.isUndefined());
   MOZ_ASSERT(!mModuleRequestObj);
   MOZ_ASSERT(mPayload.isUndefined());
 
@@ -70,10 +71,9 @@ nsIGlobalObject* ModuleLoadRequest::GetGlobalObject() {
   return mLoader->GetGlobalObject();
 }
 
-bool ModuleLoadRequest::IsSourcePhaseRequest(JSContext* aCx) const {
-  Rooted<JSObject*> moduleRequest(aCx, mModuleRequestObj);
+bool ModuleLoadRequest::IsSourcePhaseRequest() const {
   // moduleRequest can be null if ClearImport() has been called.
-  return moduleRequest && JS::ModuleRequestIsSourcePhase(aCx, moduleRequest);
+  return mModuleRequestObj && JS::ModuleRequestIsSourcePhase(mModuleRequestObj);
 }
 
 bool ModuleLoadRequest::IsErrored() const {
@@ -104,17 +104,14 @@ void ModuleLoadRequest::ModuleLoaded() {
 
   mModuleScript = mLoader->GetFetchedModule(ModuleMapKey(URI(), mModuleType));
 
-  if (FetchInfo()->IsForModulePreload() != mLoadContext->IsPreload()) {
-    FetchInfo()->SetForModulePreload(mLoadContext->IsPreload());
-  }
-
   // A module script fetched during preload can be reused by a normal load whose
   // top-level request never matched a preload entry, so the preload-promotion
   // path never clears the module script's preload flag. Clear it here so the
   // shared module script reflects that it is now part of a normal load.
   MOZ_ASSERT(mModuleScript);
   if (!mLoadContext->IsPreload() && mModuleScript->ForPreload()) {
-    mModuleScript->SetForPreload(false);
+    mLoader->MovePreloadedSetToResolvedSet(mModuleScript);
+    MOZ_ASSERT(!mModuleScript->ForPreload());
   }
 }
 
@@ -166,12 +163,12 @@ void ModuleLoadRequest::NotifyModuleWaitFinished() {
   }
 }
 
-void ModuleLoadRequest::SetImport(Handle<JSScript*> aReferrerScript,
+void ModuleLoadRequest::SetImport(Handle<Value> aReferrer,
                                   Handle<JSObject*> aModuleRequestObj,
                                   Handle<Value> aPayload) {
   MOZ_ASSERT(mPayload.isUndefined());
 
-  mReferrerScript = aReferrerScript;
+  mReferrerValue = aReferrer;
   mModuleRequestObj = aModuleRequestObj;
   mPayload = aPayload;
 
@@ -179,7 +176,7 @@ void ModuleLoadRequest::SetImport(Handle<JSScript*> aReferrerScript,
 }
 
 void ModuleLoadRequest::ClearImport() {
-  mReferrerScript = nullptr;
+  mReferrerValue = UndefinedValue();
   mModuleRequestObj = nullptr;
   mPayload = UndefinedValue();
 }

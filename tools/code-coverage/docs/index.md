@@ -38,7 +38,7 @@ areas of code that should be tested, or code that is no longer used
 ## C/C++ Code Coverage on Firefox
 
 There are several ways to get C/C++ coverage information for
-mozilla-central, including creating your own coverage builds. The next
+Firefox, including creating your own coverage builds. The next
 sections describe the available options.
 
 ### Generate Code Coverage report from a try build (or any other CI build)
@@ -108,7 +108,7 @@ browser/config/mozconfigs/linux64/code-coverage,
 browser/config/mozconfigs/win64/code-coverage,
 browser/config/mozconfigs/macosx64/code-coverage.
 
-Make sure you are not running with {ref}`artifact build <Understanding Artifact Builds>`
+Make sure you are not running with {doc}`artifact build </contributing/build/artifact_builds>`
 enabled, as it can prevent coverage artifacts from being created.
 
 You can then create your build as usual. Once the build is complete, you

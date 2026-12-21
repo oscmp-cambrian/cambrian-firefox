@@ -20,6 +20,7 @@
 #include "mozilla/RecursiveMutex.h"
 #include "mozilla/Result.h"
 #include "mozilla/StaticPtr.h"
+#include "mozilla/Tainting.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/dom/AudioSessionBinding.h"
@@ -73,6 +74,9 @@ class CrashReporterInitArgs;
 
 namespace mozilla {
 class PClipboardWriteRequestParent;
+#ifdef MOZ_WIDGET_ANDROID
+class ProcInfoParent;
+#endif
 class PRemoteSpellcheckEngineParent;
 
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
@@ -183,6 +187,14 @@ class ContentParent final : public PContentParent,
   static mozilla::ipc::IPCResult PrincipalValidationIpcFail(
       nsIPrincipal* aPrincipal, mozilla::ipc::IProtocol* aActor,
       const char* aMethod);
+
+  template <typename T>
+  static mozilla::ipc::IPCResult PrincipalValidationIpcFail(
+      const Tainted<T>& aPrincipal, mozilla::ipc::IProtocol* aActor,
+      const char* aMethod) {
+    T principal = MOZ_NO_VALIDATE(aPrincipal, "Only used for error reporting");
+    return PrincipalValidationIpcFail(principal, aActor, aMethod);
+  }
 
   /**
    * Picks a random content parent from |aContentParents| respecting the index
@@ -543,7 +555,8 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvNotifyShutdownSuccess();
 
-  PContentPermissionRequestParent* AllocPContentPermissionRequestParent(
+  already_AddRefed<PContentPermissionRequestParent>
+  AllocPContentPermissionRequestParent(
       const nsTArray<PermissionRequest>& aRequests, nsIPrincipal* aPrincipal,
       nsIPrincipal* aTopLevelPrincipal, const bool& aIsHandlingUserInput,
       const bool& aMaybeUnsafePermissionDelegate, const TabId& aTabId,
@@ -556,9 +569,6 @@ class ContentParent final : public PContentParent,
       const bool& aMaybeUnsafePermissionDelegate, const TabId& tabId,
       const bool& aIgnoreAllowSitePermission) override;
 
-  bool DeallocPContentPermissionRequestParent(
-      PContentPermissionRequestParent* actor);
-
   void ForkNewProcess(bool aBlocking);
 
   mozilla::ipc::IPCResult RecvCreateWindow(
@@ -568,10 +578,10 @@ class ContentParent final : public PContentParent,
       const bool& aForWindowDotPrint, const bool& aTopLevelCreatedByWebContent,
       nsIURI* aURIToLoad, const nsACString& aFeatures,
       const UserActivation::Modifiers& aModifiers,
-      nsIPrincipal* aTriggeringPrincipal, nsIPolicyContainer* aPolicyContainer,
-      nsIReferrerInfo* aReferrerInfo, const OriginAttributes& aOriginAttributes,
-      bool aUserActivation, bool aTextDirectiveUserActivation,
-      CreateWindowResolver&& aResolve);
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aTriggeringPrincipal,
+      nsIPolicyContainer* aPolicyContainer, nsIReferrerInfo* aReferrerInfo,
+      const OriginAttributes& aOriginAttributes, bool aUserActivation,
+      bool aTextDirectiveUserActivation, CreateWindowResolver&& aResolve);
 
   static void BroadcastBlobURLRegistration(
       const nsACString& aURI, BlobImpl* aBlobImpl, nsIPrincipal* aPrincipal,
@@ -582,7 +592,8 @@ class ContentParent final : public PContentParent,
       ContentParent* aIgnoreThisCP = nullptr);
 
   mozilla::ipc::IPCResult RecvStoreAndBroadcastBlobURLRegistration(
-      const nsACString& aURI, const IPCBlob& aBlob, nsIPrincipal* aPrincipal,
+      const nsACString& aURI, const IPCBlob& aBlob,
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal,
       const nsCString& aPartitionKey);
 
   mozilla::ipc::IPCResult RecvUnstoreAndBroadcastBlobURLUnregistration(
@@ -591,10 +602,11 @@ class ContentParent final : public PContentParent,
   virtual int32_t Pid() const override;
 
   // PURLClassifierParent.
-  PURLClassifierParent* AllocPURLClassifierParent(nsIPrincipal* aPrincipal,
-                                                  bool* aSuccess);
+  PURLClassifierParent* AllocPURLClassifierParent(
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>& aPrincipal, bool* aSuccess);
   virtual mozilla::ipc::IPCResult RecvPURLClassifierConstructor(
-      PURLClassifierParent* aActor, nsIPrincipal* aPrincipal,
+      PURLClassifierParent* aActor,
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal,
       bool* aSuccess) override;
 
   // PURLClassifierLocalParent.
@@ -665,6 +677,17 @@ class ContentParent final : public PContentParent,
   bool ValidatePrincipal(
       nsIPrincipal* aPrincipal,
       const EnumSet<ValidatePrincipalOptions>& aOptions = {});
+
+  // Validates a tainted principal received over IPC. Returns a reference to
+  // the untainted principal on success, or Nothing() if validation failed, in
+  // which case aPrincipal can still be passed to PrincipalValidationIpcFail.
+  template <typename T>
+  Maybe<T&> ValidatePrincipal(
+      Tainted<T>& aPrincipal,
+      const EnumSet<ValidatePrincipalOptions>& aOptions = {}) {
+    return aPrincipal.ValidateRef(
+        [&](const T& aValue) { return ValidatePrincipal(aValue, aOptions); });
+  }
 
   nsIDOMProcessParent* ProcessParent() override { return this; }
 
@@ -753,8 +776,9 @@ class ContentParent final : public PContentParent,
    * removed from this list, but will still be in the sContentParents list for
    * the GetAll/GetAllEvenIfDead APIs.
    */
-  static nsClassHashtable<nsGenericHashKey<RemoteType>,
-                          nsTArray<ContentParent*>>* sBrowserContentParents;
+  static mozilla::StaticAutoPtr<
+      nsClassHashtable<nsGenericHashKey<RemoteType>, nsTArray<ContentParent*>>>
+      sBrowserContentParents;
   static mozilla::StaticAutoPtr<LinkedList<ContentParent>> sContentParents;
 
   void AddShutdownBlockers();
@@ -993,7 +1017,7 @@ class ContentParent final : public PContentParent,
       nsTArray<nsCString>&& aTypes,
       const nsIClipboard::ClipboardType& aWhichClipboard,
       const MaybeDiscarded<WindowContext>& aRequestingWindowContext,
-      mozilla::NotNull<nsIPrincipal*> aRequestingPrincipal,
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aRequestingPrincipal,
       GetClipboardDataSnapshotResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvGetClipboardDataSnapshotSync(
@@ -1017,8 +1041,9 @@ class ContentParent final : public PContentParent,
   mozilla::ipc::IPCResult RecvSetURITitle(nsIURI* uri, const nsAString& title);
 
   mozilla::ipc::IPCResult RecvLoadURIExternal(
-      NotNull<nsIURI*> uri, NotNull<nsIPrincipal*> triggeringPrincipal,
-      nsIPrincipal* redirectPrincipal,
+      NotNull<nsIURI*> uri,
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>&& triggeringPrincipal,
+      Tainted<RefPtr<nsIPrincipal>>&& redirectPrincipal,
       const MaybeDiscarded<BrowsingContext>& aContext,
       bool aWasExternallyTriggered, bool aHasValidUserGestureActivation,
       bool aNewWindowTarget);
@@ -1072,6 +1097,13 @@ class ContentParent final : public PContentParent,
       StructuredCloneData* aStack = nullptr);
 
  public:
+  /**
+   * Returns the canonical browsing context for `aContext` if it's managed by
+   * this ContentParent and is current, otherwise null.
+   */
+  CanonicalBrowsingContext* GetBrowsingContextIfCurrent(
+      const MaybeDiscardedWindowContext& aContext);
+
   mozilla::ipc::IPCResult RecvCommitBrowsingContextTransaction(
       const MaybeDiscarded<BrowsingContext>& aContext,
       BrowsingContext::BaseTransaction&& aTransaction, uint64_t aEpoch);
@@ -1079,9 +1111,6 @@ class ContentParent final : public PContentParent,
   mozilla::ipc::IPCResult RecvCommitWindowContextTransaction(
       const MaybeDiscarded<WindowContext>& aContext,
       WindowContext::BaseTransaction&& aTransaction, uint64_t aEpoch);
-
-  mozilla::ipc::IPCResult RecvAddSecurityState(
-      const MaybeDiscarded<WindowContext>& aContext, uint32_t aStateFlags);
 
   mozilla::ipc::IPCResult RecvFirstIdle();
 
@@ -1125,8 +1154,10 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvAcquireHWInferenceProcess();
 
+#  ifdef MOZ_WEBSPEECH
   mozilla::ipc::IPCResult RecvCreateSpeechRecognition(
       Endpoint<hwinference::PSpeechRecognitionParent>&& aEndpoint);
+#  endif
 
   mozilla::ipc::IPCResult RecvReleaseHWInferenceConnection();
 #endif  // !ANDROID
@@ -1203,7 +1234,7 @@ class ContentParent final : public PContentParent,
   mozilla::ipc::IPCResult RecvBHRThreadHang(const HangDetails& aHangDetails);
 
   mozilla::ipc::IPCResult RecvAutomaticStorageAccessPermissionCanBeGranted(
-      nsIPrincipal* aPrincipal,
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal,
       AutomaticStorageAccessPermissionCanBeGrantedResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvStorageAccessPermissionGrantedForOrigin(
@@ -1223,10 +1254,11 @@ class ContentParent final : public PContentParent,
       const nsACString& aTrackingOrigin, uint32_t aCookieBehavior,
       const ContentBlockingNotifier::StorageAccessPermissionGrantedReason&
           aReason,
+      const Maybe<bool>& aHadPriorUserInteraction,
       CompleteAllowAccessForResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvStoreUserInteractionAsPermission(
-      nsIPrincipal* aPrincipal);
+      Tainted<NotNull<RefPtr<nsIPrincipal>>>&& aPrincipal);
 
   mozilla::ipc::IPCResult RecvTestCookiePermissionDecided(
       const MaybeDiscarded<BrowsingContext>& aContext, nsIPrincipal* aPrincipal,
@@ -1291,8 +1323,8 @@ class ContentParent final : public PContentParent,
       const MaybeDiscarded<BrowsingContext>& aContext);
 
   mozilla::ipc::IPCResult RecvNotifyOnHistoryReload(
-      const MaybeDiscarded<BrowsingContext>& aContext, const bool& aForceReload,
-      NotifyOnHistoryReloadResolver&& aResolver);
+      const MaybeDiscarded<BrowsingContext>& aContext,
+      const uint32_t& aReloadFlags, NotifyOnHistoryReloadResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvHistoryCommit(
       const MaybeDiscarded<BrowsingContext>& aContext, const uint64_t& aLoadID,
@@ -1339,9 +1371,9 @@ class ContentParent final : public PContentParent,
   RecvSessionHistoryEntryStoreWindowNameInContiguousEntries(
       const MaybeDiscarded<BrowsingContext>& aContext, const nsAString& aName);
 
-  mozilla::ipc::IPCResult RecvGetLoadingSessionHistoryInfoFromParent(
+  mozilla::ipc::IPCResult RecvAdoptChildSHEntry(
       const MaybeDiscarded<BrowsingContext>& aContext,
-      GetLoadingSessionHistoryInfoFromParentResolver&& aResolver);
+      AdoptChildSHEntryResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvSynchronizeNavigationAPIState(
       const MaybeDiscarded<BrowsingContext>& aContext,
@@ -1351,13 +1383,14 @@ class ContentParent final : public PContentParent,
       const MaybeDiscarded<BrowsingContext>& aContext);
 
   mozilla::ipc::IPCResult RecvSetActiveSessionHistoryEntry(
-      const MaybeDiscarded<BrowsingContext>& aContext,
+      const MaybeDiscarded<WindowContext>& aContext,
       const Maybe<nsPoint>& aPreviousScrollPos, SessionHistoryInfo&& aInfo,
-      uint32_t aLoadType, uint32_t aUpdatedCacheKey, const nsID& aChangeID);
+      uint32_t aLoadType, uint32_t aUpdatedCacheKey, const nsID& aChangeID,
+      const Maybe<NewSessionHistorySharedState>& aNewSharedState);
 
   mozilla::ipc::IPCResult RecvReplaceActiveSessionHistoryEntry(
-      const MaybeDiscarded<BrowsingContext>& aContext,
-      SessionHistoryInfo&& aInfo);
+      const MaybeDiscarded<WindowContext>& aContext, SessionHistoryInfo&& aInfo,
+      const Maybe<NewSessionHistorySharedState>& aNewSharedState);
 
   mozilla::ipc::IPCResult RecvRemoveDynEntriesFromActiveSessionHistoryEntry(
       const MaybeDiscarded<BrowsingContext>& aContext);
@@ -1390,9 +1423,9 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvGeckoTraceExport(ByteBuf&& aBuf);
 
-  mozilla::ipc::IPCResult RecvSetContainerFeaturePolicy(
+  mozilla::ipc::IPCResult RecvSetContainerPermissionsPolicy(
       const MaybeDiscardedBrowsingContext& aContainerContext,
-      MaybeFeaturePolicyInfo&& aContainerFeaturePolicyInfo);
+      MaybePermissionsPolicyInfo&& aContainerPermissionsPolicyInfo);
 
   mozilla::ipc::IPCResult RecvUpdateAncestorOriginsList(
       const MaybeDiscardedBrowsingContext& aContext);
@@ -1471,11 +1504,9 @@ class ContentParent final : public PContentParent,
  private:
   // Return an existing ContentParent if possible. Otherwise, `nullptr`.
   static UniqueContentParentKeepAlive GetUsedBrowserProcess(
-      const RemoteType& aRemoteType, nsTArray<ContentParent*>& aContentParents,
-      uint32_t aMaxContentParents, bool aPreferUsed, ProcessPriority aPriority,
-      uint64_t aBrowserId);
+      const RemoteType& aRemoteType, bool aPreferUsed, uint64_t aBrowserId);
 
-  void AddToPool(nsTArray<ContentParent*>&);
+  void AddToPool();
   void RemoveFromPool(nsTArray<ContentParent*>&);
   void AssertNotInPool();
 
@@ -1496,7 +1527,7 @@ class ContentParent final : public PContentParent,
   // release these objects in ShutDownProcess.  See the comment there for more
   // details.
 
-  GeckoChildProcessHost* mSubprocess;
+  RefPtr<GeckoChildProcessHost> mSubprocess;
   const TimeStamp mLaunchTS;  // used to calculate time to start content process
   TimeStamp mLaunchYieldTS;   // used to calculate async launch main thread time
 
@@ -1590,6 +1621,10 @@ class ContentParent final : public PContentParent,
   // Dup of child's X socket, used to scope its resources to this
   // object instead of the child process's lifetime.
   UniqueFileHandle mChildXSocketFdDup;
+#endif
+
+#ifdef MOZ_WIDGET_ANDROID
+  RefPtr<ProcInfoParent> mProcInfoParent;
 #endif
 
   RefPtr<PProcessHangMonitorParent> mHangMonitorActor;

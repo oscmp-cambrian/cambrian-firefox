@@ -23,6 +23,7 @@ class nsIParser;
 class nsTextNode;
 
 namespace mozilla::dom {
+class Element;
 class NodeInfo;
 class ProcessingInstruction;
 }  // namespace mozilla::dom
@@ -38,11 +39,6 @@ class nsXMLContentSink : public nsContentSink,
                          public nsITransformObserver,
                          public nsIExpatSink {
  public:
-  struct StackNode {
-    nsCOMPtr<nsIContent> mContent;
-    uint32_t mNumFlushed;
-  };
-
   nsXMLContentSink();
 
   nsresult Init(mozilla::dom::Document* aDoc, nsIURI* aURL,
@@ -134,20 +130,8 @@ class nsXMLContentSink : public nsContentSink,
   nsresult AddContentAsLeaf(nsIContent* aContent);
 
   nsIContent* GetCurrentContent();
-  StackNode* GetCurrentStackNode();
-  nsresult PushContent(nsIContent* aContent);
+  void PushContent(nsIContent* aContent);
   void PopContent();
-  bool HaveNotifiedForCurrentContent() const;
-
-  nsresult FlushTags() override;
-
-  void UpdateChildCounts() override;
-
-  void DidAddContent() {
-    if (!mXSLTProcessor && IsTimeToNotify()) {
-      FlushTags();
-    }
-  }
 
   // nsContentSink override
   MOZ_CAN_RUN_SCRIPT_BOUNDARY virtual nsresult ProcessStyleLinkFromHeader(
@@ -156,25 +140,18 @@ class nsXMLContentSink : public nsContentSink,
       const nsAString& aMedia, const nsAString& aReferrerPolicy,
       const nsAString& aFetchPriority) override;
 
-  // Try to handle an XSLT style link.  If NS_OK is returned and aWasXSLT is not
-  // null, *aWasXSLT will be set to whether we processed this link as XSLT.
-  //
-  // aProcessingInstruction can be null if this information comes from a Link
-  // header; otherwise it will be the xml-styleshset XML PI that the loading
-  // information comes from.
+  // Try to handle an XSLT style link from an xml-stylesheet XML PI.
   virtual nsresult MaybeProcessXSLTLink(
       mozilla::dom::ProcessingInstruction* aProcessingInstruction,
       const nsAString& aHref, bool aAlternate, const nsAString& aTitle,
       const nsAString& aType, const nsAString& aMedia,
-      const nsAString& aReferrerPolicy, bool* aWasXSLT = nullptr);
+      const nsAString& aReferrerPolicy);
 
   nsresult LoadXSLStyleSheet(nsIURI* aUrl);
 
   bool CanStillPrettyPrint();
 
   nsresult MaybePrettyPrint();
-
-  bool IsMonolithicContainer(mozilla::dom::NodeInfo* aNodeInfo);
 
   nsresult HandleStartElement(const char16_t* aName, const char16_t** aAtts,
                               uint32_t aAttsCount, uint32_t aLineNumber,
@@ -189,8 +166,11 @@ class nsXMLContentSink : public nsContentSink,
 
   XMLContentSinkState mState = eXMLContentSinkState_InProlog;
 
-  int32_t mNotifyLevel = 0;
   RefPtr<nsTextNode> mLastTextNode;
+
+  // True while FlushText runs. A DOM notification in FlushText can run script
+  // that stops the parser, and then DidBuildModel calls FlushText again.
+  bool mFlushingText = false;
 
   bool mPrettyPrintXML : 1 = true;
   bool mPrettyPrintHasSpecialRoot : 1 = false;
@@ -203,9 +183,10 @@ class nsXMLContentSink : public nsContentSink,
   // XSLT is disabled
   bool mXSLTIsDisabled : 1 = false;
 
-  nsTArray<StackNode> mContentStack;
+  nsTArray<nsCOMPtr<nsIContent>> mContentStack;
 
   nsCOMPtr<nsIDocumentTransformer> mXSLTProcessor;
+  RefPtr<mozilla::dom::Document> mXSLTResultDocument;
 
   // Holds the children in the prolog until the root element is added, after
   // which they're inserted in the document. However, if we're doing an XSLT

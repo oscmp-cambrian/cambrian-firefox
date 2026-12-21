@@ -20,8 +20,6 @@ export default {
     "^resource://newtab/(.*)$": "<rootDir>/$1",
     "^resource:///modules/asrouter/(.*)$":
       "<rootDir>/../../components/asrouter/modules/$1",
-    "^resource:///modules/topsites/(.*)$":
-      "<rootDir>/../../components/topsites/$1",
     "^resource:///modules/(.*)$": "<rootDir>/../../modules/$1",
     "^moz-src:///(.*)$": "<rootDir>/../../../$1",
   },
@@ -35,6 +33,8 @@ export default {
     "content-src/**/*.js",
     "!content-src/**/*.test.*",
   ],
-  coverageReporters: ["lcov", "text-summary"],
-  coverageDirectory: "logs/jest-coverage",
+  // projectRoot makes lcov paths relative to the repository root, which the
+  // code coverage bot and Searchfox need.
+  coverageReporters: [["lcov", { projectRoot: "../../.." }], "text-summary"],
+  coverageDirectory: "logs/coverage",
 };

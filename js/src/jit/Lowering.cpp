@@ -107,16 +107,22 @@ void LIRGenerator::visitTableSwitch(MTableSwitch* tableswitch) {
     return;
   }
 
-  // If we don't know the type.
-  if (opd->type() == MIRType::Value) {
-    add(newLTableSwitchV(useBox(opd)), tableswitch);
+  // Case indices are numeric, so types known to be non-numeric will always go
+  // to the default case.
+  if (opd->type() != MIRType::Value && opd->type() != MIRType::Int32 &&
+      opd->type() != MIRType::Double) {
+    add(new (alloc()) LGoto(tableswitch->getDefault()));
     return;
   }
 
-  // Case indices are numeric, so other types will always go to the default
-  // case.
-  if (opd->type() != MIRType::Int32 && opd->type() != MIRType::Double) {
-    add(new (alloc()) LGoto(tableswitch->getDefault()));
+  // Switch table dispatch to the case blocks uses an indirect jump.
+  for (size_t i = 0; i < tableswitch->numCases(); i++) {
+    tableswitch->getCase(i)->lir()->setIsIndirectJumpTarget();
+  }
+
+  // If we don't know the type.
+  if (opd->type() == MIRType::Value) {
+    add(newLTableSwitchV(useBox(opd)), tableswitch);
     return;
   }
 
@@ -1191,7 +1197,7 @@ void LIRGenerator::visitTest(MTest* test) {
 
 #if defined(ENABLE_JIT_SIMD) &&                            \
     (defined(JS_CODEGEN_X86) || defined(JS_CODEGEN_X64) || \
-     defined(JS_CODEGEN_ARM64))
+     defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_LOONG64))
   // Check if the operand for this test is an any_true/all_true SIMD operation.
   // If it is, we want to emit an LWasmReduceAndBranchSimd128 node to avoid
   // generating an intermediate boolean result.
@@ -1656,6 +1662,9 @@ void LIRGenerator::lowerBitOp(JSOp op, MBinaryInstruction* ins) {
     MOZ_ASSERT(lhs->type() == MIRType::Int32);
     MOZ_ASSERT(rhs->type() == MIRType::Int32);
     ReorderCommutative(&lhs, &rhs, ins);
+    if (lowerForALUWithShiftedOperand(op, ins, lhs, rhs)) {
+      return;
+    }
     lowerForALU(new (alloc()) LBitOpI(op), ins, lhs, rhs);
     return;
   }
@@ -2317,6 +2326,9 @@ void LIRGenerator::visitAdd(MAdd* ins) {
   if (ins->type() == MIRType::Int32) {
     MOZ_ASSERT(lhs->type() == MIRType::Int32);
     ReorderCommutative(&lhs, &rhs, ins);
+    if (lowerForALUWithShiftedOperand(JSOp::Add, ins, lhs, rhs)) {
+      return;
+    }
     LAddI* lir = new (alloc()) LAddI;
 
     if (ins->fallible()) {
@@ -2380,6 +2392,9 @@ void LIRGenerator::visitSub(MSub* ins) {
       return;
     }
 
+    if (lowerForALUWithShiftedOperand(JSOp::Sub, ins, lhs, rhs)) {
+      return;
+    }
     LSubI* lir = new (alloc()) LSubI;
     if (ins->fallible()) {
       assignSnapshot(lir, ins->bailoutKind());
@@ -2807,7 +2822,7 @@ void LIRGenerator::visitBigIntPtrDiv(MBigIntPtrDiv* ins) {
   if (ins->rhs()->isConstant()) {
     intptr_t rhs = ins->rhs()->toConstant()->toIntPtr();
     if (std::has_single_bit(mozilla::Abs(rhs))) {
-      int32_t shift = mozilla::FloorLog2(mozilla::Abs(rhs));
+      int32_t shift = std::countr_zero(mozilla::Abs(rhs));
       auto* lir = new (alloc())
           LBigIntPtrDivPowTwo(useRegister(ins->lhs()), shift, rhs < 0);
       if (shift == 0 && rhs < 0) {
@@ -2828,7 +2843,7 @@ void LIRGenerator::visitBigIntPtrMod(MBigIntPtrMod* ins) {
   if (ins->rhs()->isConstant()) {
     intptr_t rhs = ins->rhs()->toConstant()->toIntPtr();
     if (std::has_single_bit(mozilla::Abs(rhs))) {
-      int32_t shift = mozilla::FloorLog2(mozilla::Abs(rhs));
+      int32_t shift = std::countr_zero(mozilla::Abs(rhs));
       auto* lir = new (alloc())
           LBigIntPtrModPowTwo(useRegister(ins->lhs()), temp(), shift);
       define(lir, ins);
@@ -4381,12 +4396,7 @@ void LIRGenerator::visitStoreDynamicSlot(MStoreDynamicSlot* ins) {
 void LIRGenerator::visitPostWriteBarrier(MPostWriteBarrier* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
 
-  // We need a barrier if the value might be allocated in the nursery. If the
-  // value is a constant, it must be tenured because MIR can't contain nursery
-  // pointers.
-  MConstant* constValue = ins->value()->maybeConstantValue();
-  if (constValue) {
-    MOZ_ASSERT(JS::GCPolicy<Value>::isTenured(constValue->toJSValue()));
+  if (!ValueNeedsPostBarrier(ins->value())) {
     return;
   }
 
@@ -4428,10 +4438,7 @@ void LIRGenerator::visitPostWriteBarrier(MPostWriteBarrier* ins) {
       break;
     }
     default:
-      // Currently, only objects, strings, and bigints can be in the nursery.
-      // Other instruction types cannot hold nursery pointers.
-      MOZ_ASSERT(!NeedsPostBarrier(ins->value()->type()));
-      break;
+      MOZ_CRASH("Unexpected value type");
   }
 }
 
@@ -4439,12 +4446,7 @@ void LIRGenerator::visitPostWriteElementBarrier(MPostWriteElementBarrier* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
   MOZ_ASSERT(ins->index()->type() == MIRType::Int32);
 
-  // We need a barrier if the value might be allocated in the nursery. If the
-  // value is a constant, it must be tenured because MIR can't contain nursery
-  // pointers.
-  MConstant* constValue = ins->value()->maybeConstantValue();
-  if (constValue) {
-    MOZ_ASSERT(JS::GCPolicy<Value>::isTenured(constValue->toJSValue()));
+  if (!ValueNeedsPostBarrier(ins->value())) {
     return;
   }
 
@@ -4490,10 +4492,7 @@ void LIRGenerator::visitPostWriteElementBarrier(MPostWriteElementBarrier* ins) {
       break;
     }
     default:
-      // Currently, only objects, strings, and bigints can be in the nursery.
-      // Other instruction types cannot hold nursery pointers.
-      MOZ_ASSERT(!NeedsPostBarrier(ins->value()->type()));
-      break;
+      MOZ_CRASH("Unexpected value type");
   }
 }
 
@@ -6484,6 +6483,10 @@ void LIRGenerator::visitIteratorEnd(MIteratorEnd* ins) {
 }
 
 void LIRGenerator::visitCloseIterCache(MCloseIterCache* ins) {
+  // Emit an overrecursed check: this is necessary because the cache can
+  // attach a scripted getter stub that calls this script recursively.
+  gen->setNeedsOverrecursedCheck();
+
   LCloseIterCache* lir =
       new (alloc()) LCloseIterCache(useRegister(ins->iter()), temp());
   add(lir, ins);
@@ -7765,6 +7768,9 @@ void LIRGenerator::visitGeneratorResume(MGeneratorResume* ins) {
       tempFixed(CallTempReg3), tempFixed(CallTempReg4));
   defineReturn(lir, ins);
   assignSafepoint(lir, ins);
+
+  // The JIT call and the VM call share the safepoint.
+  lirGraph_.addExtraSafepointUses(1);
 }
 
 void LIRGenerator::visitCanSkipAwait(MCanSkipAwait* ins) {
@@ -8435,6 +8441,25 @@ void LIRGenerator::visitDateFromTime(MDateFromTime* ins) {
   defineReturn(lir, ins);
 }
 
+void LIRGenerator::visitUnpackTime(MUnpackTime* ins) {
+  // Allocate an additional register on 32-bit targets to hold half of a 64-bit
+  // value.
+#ifdef JS_NUNBOX32
+  auto* lir = new (alloc()) LUnpackTime(useBox(ins->packedVal()), temp());
+#else
+  auto* lir = new (alloc())
+      LUnpackTime(useBoxAtStart(ins->packedVal()), LDefinition::BogusTemp());
+#endif
+  define(lir, ins);
+}
+
+void LIRGenerator::visitEpochMilliseconds(MEpochMilliseconds* ins) {
+  auto* lir = new (alloc())
+      LEpochMilliseconds(useRegisterAtStart(ins->seconds()),
+                         useRegisterAtStart(ins->nanoseconds()), temp());
+  define(lir, ins);
+}
+
 void LIRGenerator::visitPostIntPtrConversion(MPostIntPtrConversion* ins) {
   // This operation is a no-op.
   redefine(ins, ins->input());
@@ -8875,9 +8900,16 @@ void LIRGenerator::visitWasmLoadField(MWasmLoadField* ins) {
                                        ins->maybeTrap()),
            ins);
   }
-  if (ins->keepAlive() != ins->base()) {
-    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  if (ins->wasmObject() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->wasmObject())), ins);
   }
+}
+
+void LIRGenerator::visitWasmLoadInternalField(MWasmLoadInternalField* ins) {
+  LAllocation object = useRegisterAtStart(ins->object());
+  define(new (alloc()) LWasmLoadSlot(object, ins->offset(), ins->type(),
+                                     MWideningOp::None, ins->maybeTrap()),
+         ins);
 }
 
 void LIRGenerator::visitWasmLoadElement(MWasmLoadElement* ins) {
@@ -8908,17 +8940,22 @@ void LIRGenerator::visitWasmStoreField(MWasmStoreField* ins) {
   LAllocation base = useRegister(ins->base());
   if (value->type() == MIRType::Int64) {
     MOZ_RELEASE_ASSERT(narrowingOp == MNarrowingOp::None);
-    add(new (alloc()) LWasmStoreSlotI64(useInt64Register(value), base, offs,
-                                        ins->maybeTrap()),
+    LInt64Allocation valueAlloc = canStoreConstantWithoutRegister(value)
+                                      ? useInt64RegisterOrConstant(value)
+                                      : useInt64Register(value);
+    add(new (alloc())
+            LWasmStoreSlotI64(valueAlloc, base, offs, ins->maybeTrap()),
         ins);
   } else {
-    add(new (alloc())
-            LWasmStoreSlot(useRegister(value), base, offs, value->type(),
-                           narrowingOp, ins->maybeTrap()),
+    LAllocation valueAlloc = canStoreConstantWithoutRegister(value)
+                                 ? useRegisterOrConstant(value)
+                                 : useRegister(value);
+    add(new (alloc()) LWasmStoreSlot(valueAlloc, base, offs, value->type(),
+                                     narrowingOp, ins->maybeTrap()),
         ins);
   }
-  if (ins->keepAlive() != ins->base()) {
-    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  if (ins->wasmObject() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->wasmObject())), ins);
   }
 }
 
@@ -8932,8 +8969,8 @@ void LIRGenerator::visitWasmStoreFieldRef(MWasmStoreFieldRef* ins) {
   add(new (alloc()) LWasmStoreRef(instance, base, value, temp(), offset,
                                   ins->maybeTrap(), ins->preBarrierKind()),
       ins);
-  if (ins->keepAlive() != ins->base()) {
-    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  if (ins->wasmObject() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->wasmObject())), ins);
   }
 }
 

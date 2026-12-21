@@ -51,10 +51,9 @@ inline void EmitBaselineLeaveStubFrame(MacroAssembler& masm) {
       ICStubReg);
 
   masm.movePtr(FramePointer, StackPointer);
-  masm.Pop(FramePointer);
 
   // Load the return address.
-  masm.Pop(ICTailCallReg);
+  masm.PopRegs(FramePointer, ICTailCallReg);
 
   // Discard the frame descriptor.
   {
@@ -79,7 +78,7 @@ inline void EmitStubGuardFailure(MacroAssembler& masm) {
 
   // Return address is already loaded, just jump to the next stubcode.
   MOZ_ASSERT(ICTailCallReg == ra);
-  masm.jump(Address(ICStubReg, ICStub::offsetOfStubCode()));
+  masm.tailJump(Address(ICStubReg, ICStub::offsetOfStubCode()));
 }
 
 }  // namespace jit

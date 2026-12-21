@@ -501,6 +501,13 @@ export var UITour = {
       }
 
       case "showFirefoxAccountsForAIWindow": {
+        if (AppConstants.IS_ESR) {
+          lazy.log.warn(
+            "showFirefoxAccountsForAIWindow: Smart Window is not available on ESR"
+          );
+          break;
+        }
+
         // if user "Blocked" Smart Window feature from AI Control or global AI Control default
         // override Smart Window feature to "available"
         if (lazy.AIWindow.isBlocked) {
@@ -510,7 +517,11 @@ export var UITour = {
           );
         }
 
-        lazy.AIWindow.launchWindow(browser, false, "bedrock").then(success => {
+        lazy.AIWindow.launchWindow(
+          browser,
+          false,
+          data.entrypoint ? `bedrock-${data.entrypoint}` : "bedrock"
+        ).then(success => {
           if (!success) {
             lazy.log.warn(
               "showFirefoxAccountsForAIWindow: Failed to launch Smart Window"
@@ -1700,6 +1711,10 @@ export var UITour = {
           ),
           speechRecognition: Services.prefs.getStringPref(
             "browser.ai.control.speechRecognition",
+            "default"
+          ),
+          generatedWidgets: Services.prefs.getStringPref(
+            "browser.ai.control.generatedWidgets",
             "default"
           ),
         });

@@ -390,6 +390,11 @@ class HostCompileFlags(BaseCompileFlags):
                 context.config.substs.get("WARNINGS_HOST_CXXFLAGS"),
                 ("HOST_CXXFLAGS",),
             ),
+            (
+                "NSPR",
+                context.config.substs.get("NSPR_CFLAGS"),
+                ("HOST_CFLAGS", "HOST_CXXFLAGS"),
+            ),
         )
         BaseCompileFlags.__init__(self, context)
 
@@ -429,26 +434,19 @@ class AsmFlags(BaseCompileFlags):
         BaseCompileFlags.__init__(self, context)
 
     def _debug_flags(self):
-        debug_flags = []
-        if self._context.config.substs.get(
+        if not self._context.config.substs.get(
             "MOZ_DEBUG"
-        ) or self._context.config.substs.get("MOZ_DEBUG_SYMBOLS"):
-            if self._context.get("USE_NASM"):
-                if self._context.config.substs.get("OS_ARCH") == "WINNT":
-                    debug_flags += ["-F", "cv8"]
-                elif self._context.config.substs.get("OS_ARCH") != "Darwin":
-                    debug_flags += ["-F", "dwarf"]
-            elif self._context.config.substs.get("CC_TYPE") == "clang-cl":
-                if self._context.config.substs.get("TARGET_CPU") == "aarch64":
-                    # armasm64 accepts a paucity of options compared to ml/ml64.
-                    pass
-                else:
-                    # Unintuitively, -Zi for ml/ml64 is equivalent to -Z7 for cl.exe.
-                    # -Zi for cl.exe has a different purpose, so this is only used here.
-                    debug_flags += ["-Zi"]
-            else:
-                debug_flags += self._context.config.substs.get("MOZ_DEBUG_FLAGS", [])
-        return debug_flags
+        ) and not self._context.config.substs.get("MOZ_DEBUG_SYMBOLS"):
+            return []
+
+        if self._context.get("USE_NASM"):
+            if self._context.config.substs.get("OS_ARCH") == "Darwin":
+                return []
+            if self._context.config.substs.get("OS_ARCH") == "WINNT":
+                return ["-F", "cv8"]
+            return ["-F", "dwarf"]
+
+        return self._context.config.substs.get("MOZ_DEBUG_ASFLAGS", [])
 
 
 class LinkFlags(BaseCompileFlags):
@@ -456,6 +454,7 @@ class LinkFlags(BaseCompileFlags):
         self._context = context
 
         self.flag_variables = (
+            ("LTO", context.config.substs.get("MOZ_LTO_LDFLAGS"), ("LDFLAGS",)),
             ("OS", self._os_ldflags(), ("LDFLAGS",)),
             (
                 "MOZ_HARDENING_LDFLAGS",
@@ -487,8 +486,37 @@ class LinkFlags(BaseCompileFlags):
                 ),
                 ("LDFLAGS",),
             ),
+            ("PGO", self._pgo_ldflags(), ("LDFLAGS",)),
+            (
+                "WIN32_EXE_DEFAULT",
+                context.config.substs.get("WIN32_EXE_DEFAULT_LDFLAGS"),
+                ("PROGRAM_LDFLAGS",),
+            ),
+            (
+                # For Mac executables, set the @rpath to be @executable_path by
+                # default so that shared libraries built with an @rpath install
+                # name in the same directory as the executable can be resolved.
+                # Executables not in the same directory should override the
+                # @rpath with a relative path such as @executable_path/../
+                # depending on their install location.
+                "MACOS_RPATH",
+                (
+                    ["-Wl,-rpath,@executable_path"]
+                    if context.config.substs.get("OS_ARCH") == "Darwin"
+                    else []
+                ),
+                ("PROGRAM_LDFLAGS",),
+            ),
         )
         BaseCompileFlags.__init__(self, context)
+
+    def _pgo_ldflags(self):
+        substs = self._context.config.substs
+        if substs.get("MOZ_PROFILE_GENERATE"):
+            return substs.get("PROFILE_GEN_LDFLAGS") or []
+        if substs.get("MOZ_PROFILE_USE"):
+            return substs.get("PROFILE_USE_LDFLAGS") or []
+        return []
 
     def _os_ldflags(self):
         flags = self._context.config.substs.get("OS_LDFLAGS", [])[:]
@@ -564,6 +592,11 @@ class CompileFlags(TargetCompileFlags):
         self._context = context
 
         self.flag_variables = (
+            (
+                "LTO",
+                context.config.substs.get("MOZ_LTO_CFLAGS"),
+                ("CXXFLAGS", "CFLAGS", "CMFLAGS", "CMMFLAGS"),
+            ),
             ("STL", context.config.substs.get("STL_FLAGS"), ("CXXFLAGS",)),
             (
                 "STL_HARDENING",
@@ -625,6 +658,16 @@ class CompileFlags(TargetCompileFlags):
                 ("CXXFLAGS",),
             ),
             (
+                "OS_COMPILE_CMFLAGS",
+                context.config.substs.get("OS_COMPILE_CMFLAGS"),
+                ("CMFLAGS",),
+            ),
+            (
+                "OS_COMPILE_CMMFLAGS",
+                context.config.substs.get("OS_COMPILE_CMMFLAGS"),
+                ("CMMFLAGS",),
+            ),
+            (
                 "OS_CPPFLAGS",
                 context.config.substs.get("OS_CPPFLAGS"),
                 ("CXXFLAGS", "CFLAGS", "CXX_LDFLAGS", "C_LDFLAGS"),
@@ -645,8 +688,8 @@ class CompileFlags(TargetCompileFlags):
                 ("CFLAGS", "CXXFLAGS", "CXX_LDFLAGS", "C_LDFLAGS"),
             ),
             (
-                "CLANG_PLUGIN",
-                context.config.substs.get("CLANG_PLUGIN_FLAGS"),
+                "COMPILER_PLUGIN",
+                context.config.substs.get("COMPILER_PLUGIN_FLAGS"),
                 ("CFLAGS", "CXXFLAGS", "CXX_LDFLAGS", "C_LDFLAGS"),
             ),
             (
@@ -676,6 +719,8 @@ class CompileFlags(TargetCompileFlags):
             ),
             ("MOZBUILD_CFLAGS", None, ("CFLAGS",)),
             ("MOZBUILD_CXXFLAGS", None, ("CXXFLAGS",)),
+            ("MOZBUILD_CMFLAGS", None, ("CMFLAGS",)),
+            ("MOZBUILD_CMMFLAGS", None, ("CMMFLAGS",)),
             (
                 "COVERAGE",
                 context.config.substs.get("COVERAGE_CFLAGS"),
@@ -708,9 +753,24 @@ class CompileFlags(TargetCompileFlags):
                 + ["-ffp-contract=off"],
                 ("CXXFLAGS", "CFLAGS"),
             ),
+            ("PGO_DEFINES", self._pgo_defines(), ("CXXFLAGS", "CFLAGS")),
+            ("PGO", self._pgo_flags(), ("PGO_CFLAGS",)),
         )
 
         TargetCompileFlags.__init__(self, context)
+
+    def _pgo_defines(self):
+        if self._context.config.substs.get("MOZ_PROFILE_GENERATE"):
+            return ["-DNS_FREE_PERMANENT_DATA=1"]
+        return []
+
+    def _pgo_flags(self):
+        substs = self._context.config.substs
+        if substs.get("MOZ_PROFILE_GENERATE"):
+            return substs.get("PROFILE_GEN_CFLAGS") or []
+        if substs.get("MOZ_PROFILE_USE"):
+            return substs.get("PROFILE_USE_CFLAGS") or []
+        return []
 
 
 class WasmFlags(TargetCompileFlags):
@@ -733,8 +793,8 @@ class WasmFlags(TargetCompileFlags):
             ),
             ("DEBUG", self._debug_flags(), ("WASM_CFLAGS", "WASM_CXXFLAGS")),
             (
-                "CLANG_PLUGIN",
-                context.config.substs.get("CLANG_PLUGIN_FLAGS"),
+                "COMPILER_PLUGIN",
+                context.config.substs.get("COMPILER_PLUGIN_FLAGS"),
                 ("WASM_CFLAGS", "WASM_CXXFLAGS"),
             ),
             ("OPTIMIZE", self._optimize_flags(), ("WASM_CFLAGS", "WASM_CXXFLAGS")),
@@ -765,6 +825,7 @@ class WasmFlags(TargetCompileFlags):
                 ("WASM_CFLAGS", "WASM_CXXFLAGS"),
             ),
             ("STL", context.config.substs.get("STL_FLAGS"), ("WASM_CXXFLAGS",)),
+            ("LINK", self._link_flags(), ("WASM_LDFLAGS",)),
         )
 
         TargetCompileFlags.__init__(self, context)
@@ -774,6 +835,17 @@ class WasmFlags(TargetCompileFlags):
         if substs.get("MOZ_DEBUG") or substs.get("MOZ_DEBUG_SYMBOLS"):
             return ["-g"]
         return []
+
+    def _link_flags(self):
+        optimize = self._context.config.substs.get("MOZ_OPTIMIZE")
+        return [
+            "-Wl,--export-all",
+            "-Wl,--stack-first",
+            f"-Wl,-z,stack-size={262144 if optimize else 1048576}",
+            "-Wl,--no-entry",
+            "-Wl,--import-memory",
+            "-Wl,--import-table",
+        ]
 
     def _optimize_flags(self):
         if not self._context.config.substs.get("MOZ_OPTIMIZE"):
@@ -953,23 +1025,6 @@ class SourcePath(Path):
         objdir (aka pseudo-rework), this is needed.
         """
         return ObjDirPath(self.context, "!%s" % self).full_path
-
-
-class RenamedSourcePath(SourcePath):
-    """Like SourcePath, but with a different base name when installed.
-
-    The constructor takes a tuple of (source, target_basename). In moz.build
-    files the same effect is achieved by appending a (source, target_basename)
-    tuple to a ``*_FILES`` variable; this class is kept for direct internal
-    construction (e.g. from jar manifests).
-    """
-
-    def __new__(cls, context, value):
-        assert isinstance(value, tuple)
-        source, target_basename = value
-        self = super().__new__(cls, context, source)
-        self._target_basename = target_basename
-        return self
 
 
 class ObjDirPath(Path):
@@ -1225,6 +1280,19 @@ GeneratedFilesList = StrictOrderingOnAppendListWithFlagsFactory({
     "flags": list,
 })
 
+LicensesList = StrictOrderingOnAppendListWithFlagsFactory({
+    "title": str,
+    "text": str,
+    "notice": str,
+    "spdx": str,
+    "url": str,
+    "paths": list,
+    "subcomponent": bool,
+    "acknowledgement": str,
+})
+
+LicensedUnderList = StrictOrderingOnAppendListWithFlagsFactory({"paths": list})
+
 
 class Files(SubContext):
     """Metadata attached to files.
@@ -1445,7 +1513,11 @@ VARIABLES = {
     "SOURCES": (
         ContextDerivedTypedListWithItems(
             Path,
-            StrictOrderingOnAppendListWithFlagsFactory({"no_pgo": bool, "flags": List}),
+            StrictOrderingOnAppendListWithFlagsFactory({
+                "no_pgo": bool,
+                "flags": List,
+                "object_deps": List,
+            }),
         ),
         list,
         """Source code files.
@@ -1496,6 +1568,45 @@ VARIABLES = {
         HostRustLibrary template instead.
         """,
     ),
+    "RUST_LIBRARY_CARGO_PROFILE_SUFFIX": (
+        str,
+        str,
+        """Suffix of the Cargo profile this library is built with.
+
+        Cargo builds the library with the ``dev-`` or ``release-`` profile
+        carrying this suffix, and writes its artifacts to a directory of the
+        same name. Leave it unset to use Cargo's own ``dev`` and ``release``
+        profiles. Cargo's own ``dev`` profile writes to ``debug`` instead.
+
+        This variable should not be used directly; you should be using the
+        RustLibrary template instead.
+        """,
+    ),
+    "RUST_LIBRARY_CARGO_CRATE_TYPE": (
+        str,
+        str,
+        """The single crate type Cargo builds for this library.
+
+        Set this when the crate declares more crate types in its Cargo.toml
+        than the build needs, for instance because it is also built outside
+        the tree. Only ``staticlib`` is accepted.
+
+        This variable should not be used directly; you should be using the
+        RustLibrary template instead.
+        """,
+    ),
+    "RUST_LIBRARY_NO_LTO": (
+        bool,
+        bool,
+        """Whether to build this library without link time optimization.
+
+        Set this when a build that enables link time optimization for Rust
+        libraries must not apply it to this one.
+
+        This variable should not be used directly; you should be using the
+        RustLibrary template instead.
+        """,
+    ),
     "RUST_PROGRAM_FEATURES": (
         List,
         list,
@@ -1535,6 +1646,17 @@ VARIABLES = {
         that can be concatenated all together and built as a single source
         file. This can help make the build faster and reduce the debug info
         size.
+        """,
+    ),
+    "SOURCE_HEADERS": (
+        ContextDerivedTypedList(Path, StrictOrderingOnAppendList),
+        list,
+        """Header files.
+
+        This variable contains a list of header files that can be used by
+        various steps of the build, including for static analysis.
+
+        Any header added to EXPORTS is also added to SOURCE_HEADERS implicitly.
         """,
     ),
     "GENERATED_FILES": (
@@ -1921,6 +2043,124 @@ VARIABLES = {
         libraries that link into this library via FINAL_LIBRARY.
         """,
     ),
+    "LICENSES": (
+        LicensesList,
+        list,
+        """Third-party license notices that must be reproduced in the product.
+
+        Each entry declares one license notice, identified by a short id that is
+        also its ``about:license`` anchor. Declare it in the directory that owns
+        the code, or in ``toolkit/content/licenses/moz.build`` for a shared
+        license text such as MPL-2.0 or MIT::
+
+           LICENSES += ["harfbuzz"]
+           LICENSES["harfbuzz"].title = "HarfBuzz License"
+           LICENSES["harfbuzz"].text = "LICENSE-NOTICE.txt"
+
+        The recognized fields are:
+
+        ``title``
+           Heading shown in ``about:license``. Required.
+
+        ``text``
+           Path, relative to the declaring ``moz.build``, of a file holding the
+           verbatim notice text.
+
+           Leave it unset for a vendored library whose ``moz.yaml`` names the
+           shipped license file in ``origin.license-file``: the notice is read
+           from there, so the two cannot come to name different files. One of
+           the two is required.
+
+        ``notice``
+           Optional prose rendered above the path list, for facts that cannot be
+           derived, such as a list of copyright holders and date ranges.
+
+        ``spdx``
+           Optional SPDX license expression, used by the generated SBOM. The
+           ``license-declarations`` linter validates it against the SPDX
+           license list.
+
+           Leave it unset for a vendored library whose ``moz.yaml`` already
+           declares ``origin.license``: that field is where the SBOM reads the
+           component's license from, so repeating it here is a second copy to
+           keep in sync. The ``license-declarations`` linter reports the
+           duplicate.
+
+        ``subcomponent``
+           Set to ``True`` when the notice covers code whose license differs
+           from the license of the vendored library it sits inside -- the
+           MySpell files under ``extensions/spellcheck/hunspell``, say, whose
+           ``moz.yaml`` declares the MPL. Such a declaration keeps its own
+           ``spdx`` field, and this field is what tells the
+           ``license-declarations`` linter the two are not duplicates.
+
+        ``url``
+           Optional canonical URL for the license.
+
+        ``acknowledgement``
+           Optional one-line credit, as HTML, listed under "Acknowledgements"
+           in ``about:license``. Some licenses ask for such a sentence in the
+           product's documentation, such as the FreeType License, and some
+           authors merely request one.
+
+        ``paths``
+           Optional extra paths this notice covers, listed under its heading in
+           ``about:license`` alongside whatever ``LICENSED_UNDER`` attributes to
+           the same id. Entries may be globs, and a directory means the whole
+           subtree.
+
+           **These are relative to the top source directory**, not to the
+           declaring ``moz.build``, which is the opposite of
+           ``LICENSED_UNDER["x"].paths``. The two differ because this field
+           exists for the shared notices in ``toolkit/content/licenses/``,
+           declared far from every directory they cover::
+
+              # in toolkit/content/licenses/moz.build
+              LICENSES["apache"].paths = ["third_party/perfetto"]
+
+           So prefer ``LICENSED_UNDER``, declared next to the code, and reach
+           for this field only when the code has no built ``moz.build`` anywhere
+           near it.
+        """,
+    ),
+    "LICENSED_UNDER": (
+        LicensedUnderList,
+        list,
+        """Ids of the licenses that cover the code in this directory.
+
+        Each id must be declared by a ``LICENSES`` entry somewhere in the tree.
+        The generated ``about:license`` page lists this directory under every
+        license named here::
+
+           LICENSED_UNDER += ["MIT"]
+
+        The one recognized attribute is:
+
+        ``paths``
+           Optional list of the individual files or subdirectories the license
+           covers, narrowing the attribution from the whole directory. Leaving
+           it unset attributes the declaring directory itself, which is the
+           common case; setting it attributes only the entries listed, and
+           nothing else in the directory::
+
+              LICENSED_UNDER += ["MIT"]
+              LICENSED_UNDER["MIT"].paths = ["vendor/lodash.js", "vendor/react*"]
+
+           **Entries are relative to this** ``moz.build`` (unlike
+           ``LICENSES["x"].paths``, which is topsrcdir-relative), may be globs,
+           and a directory covers its whole subtree. They do not have to be
+           part of the build, which is how code the build system never
+           traverses, such as a crate under ``third_party/rust``, is attributed
+           from its nearest built ancestor::
+
+              # in a moz.build whose subtree has no moz.build of its own
+              LICENSED_UNDER["unicode"].paths = ["src/unicode"]
+
+           Whatever is listed here is joined onto the declaring directory and
+           shown, topsrcdir-relative, under the license's heading in
+           ``about:license``.
+        """,
+    ),
     "LIBRARY_NAME": (
         str,
         str,
@@ -2237,30 +2477,6 @@ VARIABLES = {
         see {ref}`jar-manifests`.
         """,
     ),
-    "LOCALE_PP_DEFINES": (
-        dict,
-        dict,
-        """Per-locale preprocessor defines applied when localized jar.mn
-        files are processed.
-
-        Each top-level key is the name of a define. Each value is a lookup
-        table that maps an ab_cd code or an fnmatch pattern to the value
-        the define should take for that locale.
-
-        Example:
-            LOCALE_PP_DEFINES = {
-                "ANDROID_MARKETPLACE_AB_CD": {
-                    "es*": "es-ES",
-                    "es-MX": "es-MX",
-                    "fr": "fr",
-                },
-            }
-
-        Exact ab_cd keys win over patterns. A locale that matches neither
-        leaves the define unset, so #ifdef branches in the jar.mn fall
-        through to their #else.
-        """,
-    ),
     # IDL Generation.
     "XPIDL_SOURCES": (
         ContextDerivedTypedList(SourcePath, StrictOrderingOnAppendList),
@@ -2456,10 +2672,11 @@ VARIABLES = {
     "XPI_NAME": (
         str,
         str,
-        """The name of an extension XPI to generate.
+        """The name of the staging area an extension is installed into.
 
-        When this variable is present, the results of this directory will end up
-        being packaged into an extension instead of the main dist/bin results.
+        When this variable is present, the results of this directory are
+        installed under that name instead of into the main dist/bin results.
+        XPI_PKGNAME asks for an archive of what was staged.
         """,
     ),
     "XPI_PKGNAME": (
@@ -2468,6 +2685,9 @@ VARIABLES = {
         """The name of the package associated to an extension XPI to generate.
 
         Override the name of the package generated for an XPI extension.
+
+        XPI_NAME must be set as well, because the archive packages the staging
+        area that XPI_NAME creates.
         """,
     ),
     "XPI_TESTDIR": (
@@ -2498,16 +2718,6 @@ VARIABLES = {
         neither are present, the result is dist/bin. If XPI_NAME is present, the
         result is dist/xpi-stage/$(XPI_NAME). If DIST_SUBDIR is present, then
         the $(DIST_SUBDIR) directory of the otherwise default value is used.
-        """,
-    ),
-    "USE_EXTENSION_MANIFEST": (
-        bool,
-        bool,
-        """Controls the name of the manifest for JAR files.
-
-        By default, the name of the manifest is ${JAR_MANIFEST}.manifest.
-        Setting this variable to `True` changes the name of the manifest to
-        chrome.manifest.
         """,
     ),
     "GYP_DIRS": (
@@ -2775,6 +2985,16 @@ VARIABLES = {
            at link time (sectcreate inputs, response files, version
            scripts) so backends can declare them as prerequisites of the
            link target.
+        """,
+    ),
+    "IS_COMPILER_PLUGIN": (
+        bool,
+        bool,
+        """Whether the host shared library of this directory is a compiler
+           plugin.
+
+           Compiles with flags in the ``COMPILER_PLUGIN`` category of
+           ``COMPILE_FLAGS`` or ``WASM_FLAGS`` are ordered after the library.
         """,
     ),
     "EXTRA_DSO_LDOPTS": (

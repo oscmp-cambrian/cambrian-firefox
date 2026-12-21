@@ -547,14 +547,18 @@
             secondary = {
               type: secondaryAction.type,
               label: secondaryAction.label,
+              tooltip: secondaryAction.tooltip,
             };
             // Route each secondary action back to its provider through the
             // parent actor, identifying a menu action by its index (a single
-            // action omits it).
+            // action omits it). Pass the row index, since the row under the
+            // pointer may not be selected.
+            const rowIndex = this._currentIndex;
             const activateAction = actionIndex => () =>
               lazy.AutoCompleteParent.getCurrentActor()?.selectAutoCompleteEntry(
                 true,
-                actionIndex
+                actionIndex,
+                rowIndex
               );
             if (secondaryAction.actions) {
               secondary.actions = secondaryAction.actions.map(
@@ -696,6 +700,14 @@
       return true;
     }
 
+    maybeLeaveSecondaryAction() {
+      if (!this._secondaryActionFocused) {
+        return false;
+      }
+      this._setSecondaryActionFocused(false);
+      return true;
+    }
+
     disconnectedCallback() {
       if (this.listEvents) {
         this.richlistbox.removeEventListener("mousedown", this.listEvents);
@@ -750,6 +762,7 @@
         this.input.controller.stopSearch();
 
         this.mPopupOpen = false;
+        this.mousedOverIndex = -1;
         this._setSecondaryActionFocused(false);
 
         // Reset the maxRows property to the cached "normal" value (if there's

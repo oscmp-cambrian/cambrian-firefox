@@ -115,12 +115,31 @@ sealed interface TabGroupAction : TabsTrayAction {
     data class SelectedTabsAddedToGroup(val groupId: String) : TabGroupAction, TabsStorageAction
 
     /**
+     * Fired when the user performs an action to add a single item to a new Tab Group, such as from the menu.
+     *
+     * @property tabId The ID of the tab.
+     */
+    data class TabAddedToNewTabGroup(val tabId: String) : TabGroupAction, TabsStorageAction
+
+    /**
      * Fired when the user performs an action to add a single item to an existing Tab Group, such as a drag and drop.
      *
      * @property tabId The ID of the tab.
      * @property groupId The ID of the group the tab is being added into.
+     * @property groupTitle The title of the group, used to display a SnackBar.
      */
-    data class TabAddedToGroup(val tabId: String, val groupId: String) : TabGroupAction, TabsStorageAction
+    data class TabAddedToExistingTabGroup(val tabId: String, val groupId: String, val groupTitle: String) :
+        TabGroupAction, TabsStorageAction
+
+    /**
+     * Fired when the user performs an action to move a tab from one group to another.
+     *
+     * @property tabId The ID of the tab.
+     * @property groupId The ID of the group the tab is being added into.
+     * @property groupTitle The title of the group, used to display a SnackBar.
+     */
+    data class TabMovedToExistingTabGroup(val tabId: String, val groupId: String, val groupTitle: String) :
+        TabGroupAction, TabsStorageAction
 
     /**
      * Invoked when the user clicks to edit a tab group.
@@ -177,4 +196,13 @@ sealed interface TabGroupAction : TabsTrayAction {
 
     /** Invoked when a new group's animation is played. */
     data object NewGroupAnimationFinished : TabGroupAction
+
+    /** Invoked when the user dismisses the Collections to Tab Groups migration card. */
+    data object CollectionsMigrationCardDismissed : TabGroupAction
+
+    /** Invoked when back navigation is requested. */
+    data object NavigateBackInvoked : TabGroupAction
+
+    /** Pushes enriched [TabsTrayItem.TabGroup] objects from a subscription to the store */
+    data class TabGroupsUpdated(val tabGroups: List<TabsTrayItem.TabGroup>) : TabGroupAction
 }

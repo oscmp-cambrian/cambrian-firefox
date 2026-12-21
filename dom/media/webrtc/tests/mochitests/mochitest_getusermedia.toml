@@ -6,6 +6,7 @@ support-files = [
   "head.js",
   "dataChannel.js",
   "mediaStreamPlayback.js",
+  "srcObjectCorsTaint.js",
   "network.js",
   "nonTrickleIce.js",
   "pc.js",
@@ -19,6 +20,7 @@ support-files = [
   "sdpUtils.js",
   "addTurnsSelfsignedCert.js",
   "parser_rtp.js",
+  "cors_mode_stall.sjs",
   "peerconnection_audio_forced_sample_rate.js",
   "iceTestUtils.js",
   "simulcast.js",
@@ -79,10 +81,6 @@ tags = "os_integration"
 run-if = [
   "os != 'android'", # no screenshare on android
 ]
-skip-if = [
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && debug", # Bug 1781629
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && opt", # Bug 1781629
-]
 tags = "os_integration"
 
 ["test_getUserMedia_basicTabshare.html"]
@@ -142,13 +140,22 @@ run-if = [
 run-if = [
   "os != 'android'", # no screenshare or windowshare on android
 ]
-skip-if = [
-  "os == 'win' && os_version == '11.26100' && arch == 'x86_64' && debug", # Bug 1787039
-  "os == 'win' && os_version == '11.26200' && arch == 'x86_64' && debug", # Bug 1787039
+
+["test_getUserMedia_sourceGrantedGlean.html"]
+
+["test_getUserMedia_sourceGrantedGlean_displayCapture.html"]
+run-if = [
+  "os != 'android'", # no screenshare, windowshare, or tabshare on android
 ]
 
 ["test_getUserMedia_spinEventLoop.html"]
 
+["test_getUserMedia_srcObjectCorsTaint.html"]
+
+["test_getUserMedia_srcObjectCorsTaintDirectSelection.html"]
+
 ["test_getUserMedia_trackCloneCleanup.html"]
 
 ["test_getUserMedia_trackEnded.html"]
+
+["test_getUserMedia_videoOrientation.html"]

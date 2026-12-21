@@ -10,6 +10,7 @@
 
 #include "mozilla/dom/Element.h"  // for Element
 #include "mozilla/dom/Promise.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/Selection.h"
 #include "mozilla/dom/StaticRange.h"
 #include "mozilla/intl/Locale.h"         // for mozilla::intl::Locale
@@ -30,19 +31,19 @@
 #include "mozilla/dom/Document.h"     // for Document
 #include "nsIEditor.h"                // for nsIEditor
 #include "nsILoadContext.h"
-#include "nsISupports.h"       // for nsISupports
-#include "nsISupportsUtils.h"  // for NS_ADDREF
-#include "nsIURI.h"            // for nsIURI
-#include "nsThreadUtils.h"     // for GetMainThreadSerialEventTarget
-#include "nsVariant.h"         // for nsIWritableVariant, etc
-#include "nsLiteralString.h"   // for NS_LITERAL_STRING, etc
-#include "nsRange.h"
+#include "nsISupports.h"            // for nsISupports
+#include "nsISupportsUtils.h"       // for NS_ADDREF
+#include "nsIURI.h"                 // for nsIURI
+#include "nsThreadUtils.h"          // for GetMainThreadSerialEventTarget
+#include "nsVariant.h"              // for nsIWritableVariant, etc
+#include "nsLiteralString.h"        // for NS_LITERAL_STRING, etc
 #include "nsReadableUtils.h"        // for ToNewUnicode, EmptyString, etc
 #include "nsServiceManagerUtils.h"  // for do_GetService
 #include "nsString.h"               // for nsAutoString, nsString, etc
 #include "nsStringFwd.h"            // for nsAFlatString
 #include "nsStyleUtil.h"            // for nsStyleUtil
 #include "nsXULAppAPI.h"            // for XRE_GetProcessType
+#include "nsCharSeparatedTokenizer.h"
 
 namespace mozilla {
 
@@ -141,12 +142,12 @@ class DictionaryFetcher final : public nsIContentPrefCallback2 {
     return NS_OK;
   }
 
-  NS_IMETHOD HandleCompletion(uint16_t reason) override {
+  NS_IMETHOD HandleCompletion(uint16_t /*reason*/) override {
     mSpellCheck->DictionaryFetched(this);
     return NS_OK;
   }
 
-  NS_IMETHOD HandleError(nsresult error) override { return NS_OK; }
+  NS_IMETHOD HandleError(nsresult /*error*/) override { return NS_OK; }
 
   nsCOMPtr<nsIEditorSpellCheckCallback> mCallback;
   uint32_t mGroup;
@@ -392,7 +393,7 @@ EditorSpellCheck::InitSpellChecker(nsIEditor* aEditor,
     }
 
     if (selection->RangeCount()) {
-      RefPtr<const nsRange> range = selection->GetRangeAt(0);
+      RefPtr<const dom::Range> range = selection->GetRangeAt(0);
       NS_ENSURE_STATE(range);
 
       if (!range->Collapsed()) {
@@ -493,7 +494,7 @@ EditorSpellCheck::Suggest(const nsAString& aSuggestedWord, uint32_t aCount,
           [promise](const CopyableTArray<nsString>& aSuggestions) {
             promise->MaybeResolve(aSuggestions);
           },
-          [promise](nsresult aError) {
+          [promise](nsresult /*aError*/) {
             promise->MaybeReject(NS_ERROR_FAILURE);
           });
 
@@ -667,7 +668,7 @@ EditorSpellCheck::SetCurrentDictionaries(
       ->Then(
           GetMainThreadSerialEventTarget(), __func__,
           [promise]() { promise->MaybeResolveWithUndefined(); },
-          [promise](nsresult aError) {
+          [promise](nsresult /*aError*/) {
             promise->MaybeReject(NS_ERROR_FAILURE);
           });
 

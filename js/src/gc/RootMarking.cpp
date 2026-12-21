@@ -17,7 +17,6 @@
 #include "js/ValueArray.h"
 #include "vm/BigIntType.h"
 #include "vm/Compartment.h"
-#include "vm/HelperThreadState.h"
 #include "vm/JSContext.h"
 
 using namespace js;
@@ -232,11 +231,34 @@ void js::gc::GCRuntime::traceRuntimeForMajorGC(JSTracer* trc,
     // Trace incoming cross compartment edges from uncollected compartments,
     // skipping gray edges which are traced later.
     gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::MARK_CCWS);
-    Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-        trc, Compartment::NonGrayEdges);
+    traceIncomingCrossCompartmentEdgesForZoneGC(trc, NonGrayEdges);
   }
 
   traceRuntimeCommon(trc, MarkRuntime);
+}
+
+void js::gc::GCRuntime::traceIncomingCrossCompartmentEdgesForZoneGC(
+    JSTracer* trc, gc::EdgeSelector whichEdges) {
+  MOZ_ASSERT(JS::RuntimeHeapIsMajorCollecting());
+
+  for (ZonesIter zone(trc->runtime(), SkipAtoms); !zone.done(); zone.next()) {
+    if (zone->isCollectingFromAnyThread()) {
+      continue;
+    }
+
+    for (CompartmentsInZoneIter c(zone); !c.done(); c.next()) {
+      c->traceWrapperTargetsInCollectedZones(trc, whichEdges);
+    }
+
+    if (atomsZone()->isGCMarking()) {
+      zone->traceIncomingSymbolEdgesForZoneGC(trc, whichEdges);
+    }
+  }
+
+  // Currently we trace all debugger edges as black.
+  if (whichEdges != gc::GrayEdges) {
+    DebugAPI::traceCrossCompartmentEdges(trc);
+  }
 }
 
 void js::gc::GCRuntime::traceRuntimeForMinorGC(JSTracer* trc,
@@ -334,14 +356,20 @@ void js::gc::GCRuntime::traceRuntimeCommon(JSTracer* trc,
     // Trace the self-hosting stencil. The contents of this are always tenured.
     rt->traceSelfHostingStencil(trc);
 
+    // Trace JitCode kept alive by BaselineFrames with pending returns into
+    // BaselineScripts recompiled by BaselineDebugModeOSR.
+    jit::JitRuntime::TraceDebugModeOSRReturnSites(trc);
+
     for (ZonesIter zone(this, ZoneSelector::SkipAtoms); !zone.done();
          zone.next()) {
       zone->traceRootsInMajorGC(trc);
     }
   }
 
-  // Trace helper thread roots.
-  HelperThreadState().trace(trc);
+  // Trace off-thread compilation roots.
+  if (jit::JitRuntime* jitRuntime = rt->jitRuntime()) {
+    jitRuntime->traceOffThreadCompilations(trc);
+  }
 
   // Trace Debugger.Frames that have live hooks, since dropping them would be
   // observable. In effect, they are rooted by the stack frames.
@@ -413,14 +441,14 @@ class AssertNoRootsTracer final : public JS::CallbackTracer {
 void js::gc::GCRuntime::finishRoots() {
   AutoNoteSingleThreadedRegion anstr;
 
+  rt->finishSelfHosting();
+
   rt->finishAtoms();
   restoreSharedAtomsZone();
 
   rootsHash.ref().clear();
 
   finishPersistentRoots();
-
-  rt->finishSelfHosting();
 
   for (ZonesIter zone(rt, WithAtoms); !zone.done(); zone.next()) {
     zone->finishRoots();

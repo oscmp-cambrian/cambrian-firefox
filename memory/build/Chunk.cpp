@@ -393,6 +393,7 @@ void pages_decommit(void* aAddr, size_t aSize) {
   return true;
 }
 
+#ifndef XP_WIN
 // Purge and release the pages in the chunk of length `length` at `addr` to
 // the OS.
 // Pages are guaranteed to be full of zeroes when the
@@ -400,6 +401,7 @@ void pages_decommit(void* aAddr, size_t aSize) {
 static void pages_purge(void* addr, size_t length) {
   pages_decommit(addr, length);
 }
+#endif
 
 // pages_trim, pages_mmap_aligned_slow and pages_mmap_aligned were
 // cherry-picked from upstream jemalloc 3.4.1 to fix Mozilla bug 956501.
@@ -558,13 +560,14 @@ void* base_chunk_alloc(size_t aSize, size_t aAlignment) {
 // Allocates `size` bytes of system memory aligned for `alignment` for
 // arena allocations.
 void* arena_chunk_alloc(chunk_allocator_t* aChunkAllocator, size_t aSize,
-                        size_t aAlignment) {
+                        size_t aAlignment, size_t aCommitSize) {
   MOZ_ASSERT(aSize != 0);
   MOZ_ASSERT((aSize & kChunkSizeMask) == 0);
   MOZ_ASSERT(aAlignment != 0);
   MOZ_ASSERT((aAlignment & kChunkSizeMask) == 0);
+  MOZ_ASSERT(aCommitSize <= aSize);
 
-  void* ret = aChunkAllocator->map(aSize, aAlignment);
+  void* ret = aChunkAllocator->map(aSize, aAlignment, aCommitSize);
   if (ret) {
     if (!gChunkRTree.Set(ret, ret)) {
       aChunkAllocator->unmap(ret, aSize);
@@ -576,14 +579,25 @@ void* arena_chunk_alloc(chunk_allocator_t* aChunkAllocator, size_t aSize,
   return ret;
 }
 
-static void* system_pages_map(size_t aSize, size_t aAlignment) {
+static void* system_pages_map(size_t aSize, size_t aAlignment,
+                              size_t aCommitSize) {
   void* ret = nullptr;
 
 #ifndef XP_WIN
-  ret = gCache.Recycle(aSize, aAlignment);
+  ret = gCache.Recycle(aSize, aAlignment, aCommitSize);
   if (!ret) {
 #endif
-    ret = pages_mmap_aligned(aSize, aAlignment, ReserveAndCommit);
+    if (aCommitSize == aSize) {
+      ret = pages_mmap_aligned(aSize, aAlignment, ReserveAndCommit);
+    } else {
+      // Reserve the whole range inaccessible, then commit only the usable
+      // portion so the remainder stays an inaccessible guard throughout.
+      ret = pages_mmap_aligned(aSize, aAlignment, ReserveOnly);
+      if (ret && !pages_commit(ret, aCommitSize)) {
+        pages_unmap(ret, aSize);
+        ret = nullptr;
+      }
+    }
 #ifndef XP_WIN
   }
 #endif
@@ -702,70 +716,77 @@ void ChunkCache::Record(void* aChunk, size_t aSize, ChunkType aType) {
   mRecycledSize += aSize;
 }
 
-void* ChunkCache::Recycle(size_t aSize, size_t aAlignment) {
+void* ChunkCache::Recycle(size_t aSize, size_t aAlignment, size_t aCommitSize) {
+  MOZ_ASSERT(aCommitSize <= aSize);
   size_t alloc_size = aSize + aAlignment - kChunkSize;
   // Beware size_t wrap-around.
   if (alloc_size < aSize) {
     return nullptr;
   }
 
-  mMutex.Lock();
-  extent_node_t* node = gChunksBySize.SearchOrNext(alloc_size);
-  if (!node) {
-    mMutex.Unlock();
-    return nullptr;
-  }
-  size_t leadsize = ALIGNMENT_CEILING((uintptr_t)node->mAddr, aAlignment) -
-                    (uintptr_t)node->mAddr;
-  MOZ_ASSERT(node->mSize >= leadsize + aSize);
-  size_t trailsize = node->mSize - leadsize - aSize;
-  void* ret = (void*)((uintptr_t)node->mAddr + leadsize);
+  // new_node is used when splitting node creates a second node, it is
+  // allocated here before taking mMutex to avoid a deadlock.
+  UniqueBaseNode new_node(new (fallible) extent_node_t());
 
-  // All recycled chunks are zeroed (because they're purged) before being
-  // recycled.
-  MOZ_ASSERT(node->mChunkType == ZEROED_CHUNK);
+  // unused_node is used to defer deallocation of the node that described the
+  // recycled range until after mMutex is released.  It can overlap with
+  // new_node so needs to be a separate variable.
+  UniqueBaseNode unused_node;
 
-  // Remove node from the tree.
-  gChunksBySize.Remove(node);
-  gChunksByAddress.Remove(node);
-  if (leadsize != 0) {
-    // Insert the leading space as a smaller chunk.
-    node->mSize = leadsize;
-    gChunksBySize.Insert(node);
-    gChunksByAddress.Insert(node);
-    node = nullptr;
-  }
-  if (trailsize != 0) {
-    // Insert the trailing space as a smaller chunk.
+  void* ret;
+  {
+    MutexAutoLock lock(mMutex);
+    extent_node_t* node = gChunksBySize.SearchOrNext(alloc_size);
     if (!node) {
-      // An additional node is required, but BaseAlloc::alloc() may cause a
-      // new base chunk to be allocated.  Drop mMutex in order to avoid
-      // deadlock, and if node allocation fails, deallocate the result
-      // before returning an error.
-      mMutex.Unlock();
-      node = new (fallible) extent_node_t();
-      if (!node) {
-        base_chunk_dealloc(ret, aSize, ZEROED_CHUNK);
-        return nullptr;
-      }
-      mMutex.Lock();
+      return nullptr;
     }
-    node->mAddr = (void*)((uintptr_t)(ret) + aSize);
-    node->mSize = trailsize;
-    node->mChunkType = ZEROED_CHUNK;
-    gChunksBySize.Insert(node);
-    gChunksByAddress.Insert(node);
-    node = nullptr;
+    size_t lead_size = ALIGNMENT_CEILING((uintptr_t)node->mAddr, aAlignment) -
+                       (uintptr_t)node->mAddr;
+    MOZ_ASSERT(node->mSize >= lead_size + aSize);
+    size_t trail_size = node->mSize - lead_size - aSize;
+    if (lead_size != 0 && trail_size != 0 && !new_node) {
+      // Splitting on both sides requires a second node but
+      // BaseAlloc::alloc() failed to allocate one (although unlikely).
+      // Abort here and maybe the caller can map fresh pages.
+      return nullptr;
+    }
+    ret = (void*)((uintptr_t)node->mAddr + lead_size);
+
+    // All recycled chunks are zeroed (because they're purged) before being
+    // recycled.
+    MOZ_ASSERT(node->mChunkType == ZEROED_CHUNK);
+
+    // Remove node from the tree.
+    gChunksBySize.Remove(node);
+    gChunksByAddress.Remove(node);
+    if (lead_size != 0) {
+      // Insert the leading space as a smaller chunk.
+      node->mSize = lead_size;
+      gChunksBySize.Insert(node);
+      gChunksByAddress.Insert(node);
+      node = nullptr;
+    }
+    if (trail_size != 0) {
+      // Insert the trailing space as a smaller chunk.
+      if (!node) {
+        node = new_node.release();
+      }
+      node->mAddr = (void*)((uintptr_t)(ret) + aSize);
+      node->mSize = trail_size;
+      node->mChunkType = ZEROED_CHUNK;
+      gChunksBySize.Insert(node);
+      gChunksByAddress.Insert(node);
+      node = nullptr;
+    }
+
+    mRecycledSize -= aSize;
+
+    // node will be freed when unused_node goes out of scope, which is after
+    // the lock is released.
+    unused_node.reset(node);
   }
 
-  mRecycledSize -= aSize;
-
-  mMutex.Unlock();
-
-  if (node) {
-    delete node;
-  }
-  if (!pages_commit(ret, aSize)) {
+  if (!pages_commit(ret, aCommitSize)) {
     return nullptr;
   }
 

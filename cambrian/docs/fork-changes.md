@@ -8,10 +8,16 @@ Firefox 157.0, tag `FIREFOX_157_0_RELEASE`, upstream commit
 
 The first working host-override build is tagged
 `cambrian-157.0-host-overrides-1`, at commit
-`a18103a7e7d32b84f97d3afc36fe618e3e5245e6`. The implementation lives on
-`feature/host-overrides`; at that milestone, `master` contains the portable
-packaging baseline only. This document describes that implementation, including
-its deliberate prototype limitations.
+`a18103a7e7d32b84f97d3afc36fe618e3e5245e6`. The fork's master at `de55ad293f07fbe29cdbb789b2a3f5460c28ef97`
+includes host overrides and the Node tooling refresh. The next stable base is
+`FIREFOX_162_0_1_RELEASE` (`ce6adfe35a9021167733ceda961c17a59df8928b`).
+The original milestone evidence below applies only to 157.
+
+Before changing releases, quit the browser, retain the previous archive and
+its checksum, and copy the isolated profile to a separate private location.
+Try the new binary with a fresh XDG_STATE_HOME first. To roll back, use the
+old archive with its untouched profile backup. Never open a newer profile
+with an older binary or bypass Firefox's downgrade protection.
 
 ## What the user gets
 
@@ -55,8 +61,7 @@ browser indicator must agree about whether an entry is active.
 `netwerk/dns/nsHostResolver.cpp`, in `nsHostResolver::ResolveHost`, supplies a
 fresh, uncached synthetic address record before cache lookup or native/TRR DNS
 dispatch. Other record types for the mapped host are suppressed. The record
-uses the existing DNS callback and IPC machinery, so both parent-process and
-socket-process networking receive the same address.
+uses the existing DNS callback machinery in the parent process.
 
 HTTP already passes resolved records into socket transport. In
 `netwerk/base/nsSocketTransport2.cpp`, the existing `mExternalDNSResolution`
@@ -104,9 +109,8 @@ cache flush. Do not replace this with a preference lookup only at handshake
 completion: an older socket must not gain insecure authorization from a later
 preference edit.
 
-The peer address and snapshot travel through `VerifySSLServerCertChild/Parent`
-and `netwerk/ipc/PSocketProcessBackground.ipdl` to parent-side verification.
-Both process configurations therefore enforce the same gate. The implementation
+Firefox 162 removed the socket process and its verification actors. The peer
+address and snapshot pass directly to the verification job. The implementation
 uses the existing certificate-error handling location, but creates no
 `nsICertOverrideService` entries and has no global TLS-disable switch.
 

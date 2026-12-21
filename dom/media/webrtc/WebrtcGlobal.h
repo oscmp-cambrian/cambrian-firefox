@@ -27,13 +27,13 @@ namespace dom {
 template <typename Collection, typename Function>
 static auto ForAllPublicRTCStatsCollectionMembers(Collection& aStats,
                                                   Function aFunction) {
-  static_assert(std::is_same_v<typename std::remove_const<Collection>::type,
-                               RTCStatsCollection>,
-                "aStats must be a const or non-const RTCStatsCollection");
+  static_assert(
+      std::is_same_v<std::remove_const_t<Collection>, RTCStatsCollection>,
+      "aStats must be a const or non-const RTCStatsCollection");
   return aFunction(
       aStats.mInboundRtpStreamStats, aStats.mOutboundRtpStreamStats,
       aStats.mRemoteInboundRtpStreamStats, aStats.mRemoteOutboundRtpStreamStats,
-      aStats.mMediaSourceStats, aStats.mVideoSourceStats,
+      aStats.mAudioSourceStats, aStats.mVideoSourceStats,
       aStats.mPeerConnectionStats, aStats.mRtpContributingSourceStats,
       aStats.mIceCandidatePairStats, aStats.mIceCandidateStats,
       aStats.mTrickledIceCandidateStats, aStats.mDataChannelStats,
@@ -47,9 +47,9 @@ static auto ForAllPublicRTCStatsCollectionMembers(Collection& aStats,
 template <typename Collection, typename Function>
 static auto ForAllRTCStatsCollectionMembers(Collection& aStats,
                                             Function aFunction) {
-  static_assert(std::is_same_v<typename std::remove_const<Collection>::type,
-                               RTCStatsCollection>,
-                "aStats must be a const or non-const RTCStatsCollection");
+  static_assert(
+      std::is_same_v<std::remove_const_t<Collection>, RTCStatsCollection>,
+      "aStats must be a const or non-const RTCStatsCollection");
   return ForAllPublicRTCStatsCollectionMembers(aStats, [&](auto&... aMember) {
     return aFunction(aMember..., aStats.mRawLocalCandidates,
                      aStats.mRawRemoteCandidates, aStats.mVideoFrameHistories,
@@ -90,8 +90,9 @@ DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::dom::RTCIceServerInternal, mUrls,
 
 DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::dom::RTCConfigurationInternal,
                                   mBundlePolicy, mCertificatesProvided,
-                                  mIceServers, mIceTransportPolicy,
-                                  mPeerIdentityProvided, mSdpSemantics);
+                                  mIceCandidatePoolSize, mIceServers,
+                                  mIceTransportPolicy, mPeerIdentityProvided,
+                                  mSdpSemantics);
 
 DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::dom::RTCSdpParsingErrorInternal,
                                   mLineNumber, mError);
@@ -173,9 +174,8 @@ DEFINE_IPC_SERIALIZER_WITH_SUPER_CLASS_AND_FIELDS(
     mozilla::dom::RTCSentRtpStreamStats, mRemoteId, mFramesEncoded,
     mKeyFramesEncoded, mQpSum, mNackCount, mFirCount, mPliCount,
     mHeaderBytesSent, mRtxSsrc, mRetransmittedPacketsSent,
-    mRetransmittedBytesSent, mTotalEncodedBytesTarget, mFrameWidth,
-    mFrameHeight, mFramesPerSecond, mFramesSent, mHugeFramesSent,
-    mTotalEncodeTime);
+    mRetransmittedBytesSent, mTargetBitrate, mFrameWidth, mFrameHeight,
+    mFramesPerSecond, mFramesSent, mHugeFramesSent, mTotalEncodeTime);
 
 DEFINE_IPC_SERIALIZER_WITH_SUPER_CLASS_AND_FIELDS(
     mozilla::dom::RTCRemoteInboundRtpStreamStats,
@@ -188,6 +188,10 @@ DEFINE_IPC_SERIALIZER_WITH_SUPER_CLASS_AND_FIELDS(
 
 DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::dom::RTCMediaSourceStats, mId,
                                   mTimestamp, mType, mTrackIdentifier, mKind);
+
+DEFINE_IPC_SERIALIZER_WITH_SUPER_CLASS_AND_FIELDS(
+    mozilla::dom::RTCAudioSourceStats, mozilla::dom::RTCMediaSourceStats,
+    mAudioLevel, mTotalAudioEnergy, mTotalSamplesDuration);
 
 DEFINE_IPC_SERIALIZER_WITH_SUPER_CLASS_AND_FIELDS(
     mozilla::dom::RTCVideoSourceStats, mozilla::dom::RTCMediaSourceStats,

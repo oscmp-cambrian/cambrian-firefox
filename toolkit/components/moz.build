@@ -64,6 +64,7 @@ DIRS += [
     "passwordmgr",
     "pdfjs",
     "places",
+    "printing",
     "processtools",
     "processsingleton",
     "promiseworker",
@@ -92,14 +93,12 @@ DIRS += [
     "url-classifier",
     "urlformatter",
     "viewsource",
+    "widgets",
     "windowcreator",
     "windowwatcher",
     "workerloader",
     "xulstore",
 ]
-
-if CONFIG["NS_PRINTING"]:
-    DIRS += ["printing"]
 
 if CONFIG["MOZ_BUILD_APP"] != "mobile/android":
     DIRS += [
@@ -107,8 +106,6 @@ if CONFIG["MOZ_BUILD_APP"] != "mobile/android":
         "aboutpdf",
         "narrate",
         "pictureinpicture",
-        "uniffi-js",
-        "uniffi-bindgen-gecko-js/components",
     ]
 
     # `output_category="uniffi-target"` dependencies for `mach uniffi generate`.
@@ -120,7 +117,14 @@ if CONFIG["MOZ_BUILD_APP"] != "mobile/android":
 if CONFIG["BUILD_CTYPES"]:
     DIRS += ["ctypes"]
 
-DIRS += ["autocomplete", "printingui", "satchel", "captivedetect"]
+DIRS += [
+    "autocomplete",
+    "printingui",
+    "satchel",
+    "captivedetect",
+    "uniffi-js",
+    "uniffi-bindgen-gecko-js/components",
+]
 
 if CONFIG["OS_TARGET"] != "Android":
     DIRS += ["terminator"]

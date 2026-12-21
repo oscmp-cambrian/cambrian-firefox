@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/memory/memory.h"
@@ -42,6 +43,7 @@
 #include "api/media_types.h"
 #include "api/payload_type.h"
 #include "api/peer_connection_interface.h"
+#include "api/peer_connection_tracer_interface.h"
 #include "api/rtc_error.h"
 #include "api/rtp_header_extension_id.h"
 #include "api/rtp_parameters.h"
@@ -66,7 +68,6 @@
 #include "p2p/base/ice_transport_internal.h"
 #include "p2p/base/p2p_constants.h"
 #include "p2p/base/p2p_transport_channel.h"
-#include "p2p/base/port_allocator.h"
 #include "p2p/base/transport_description.h"
 #include "p2p/base/transport_description_factory.h"
 #include "p2p/base/transport_info.h"
@@ -198,11 +199,6 @@ const char kDefaultStreamId[] = "default";
 const char kDefaultAudioSenderId[] = "defaulta0";
 const char kDefaultVideoSenderId[] = "defaultv0";
 
-void NoteAddIceCandidateResult(int result) {
-  RTC_HISTOGRAM_ENUMERATION("WebRTC.PeerConnection.AddIceCandidate", result,
-                            kAddIceCandidateMax);
-}
-
 flat_map<std::string, const ContentGroup*> GetBundleGroupsByMid(
     const SessionDescription* desc) {
   std::vector<const ContentGroup*> bundle_groups =
@@ -216,42 +212,29 @@ flat_map<std::string, const ContentGroup*> GetBundleGroupsByMid(
   return bundle_groups_by_mid;
 }
 
-// Helper function to look up DTLS transports for all transceivers in a single
-// blocking call to the network thread.
+// Helper function to look up DTLS transports for all transceivers. Uses the
+// transport states that are cached on the signaling thread, so no blocking
+// call to the network thread is needed.
 flat_map<std::string, DtlsTransportAndName> GetDtlsTransports(
     const TransceiverList& transceivers,
-    Thread* network_thread,
-    JsepTransportController* transport_controller) {
+    const JsepTransportController* absl_nonnull transport_controller) {
+  RTC_DCHECK_DISALLOW_THREAD_BLOCKING_CALLS();
   const auto& transceiver_list = transceivers.ListRef();
-  std::vector<std::string> mids_to_lookup;
-  mids_to_lookup.reserve(transceiver_list.size());
+  std::vector<std::pair<std::string, DtlsTransportAndName>> entries;
+  entries.reserve(transceiver_list.size());
   for (const auto& transceiver : transceiver_list) {
-    if (const auto mid = transceiver->internal()->mid()) {
-      mids_to_lookup.push_back(*mid);
+    const std::optional<std::string> mid = transceiver->internal()->mid();
+    if (!mid) {
+      continue;
     }
+    std::optional<JsepTransportController::TransportState> state =
+        transport_controller->GetTransportState(*mid);
+    entries.emplace_back(
+        *mid, state ? DtlsTransportAndName{std::move(state->dtls_transport),
+                                           std::move(state->transport_name)}
+                    : DtlsTransportAndName{});
   }
-  if (mids_to_lookup.empty()) {
-    return flat_map<std::string, DtlsTransportAndName>();
-  }
-  return network_thread->BlockingCall([&] {
-    RTC_DCHECK_RUN_ON(network_thread);
-    std::vector<std::pair<std::string, DtlsTransportAndName>> entries;
-    entries.reserve(mids_to_lookup.size());
-    for (const auto& mid : mids_to_lookup) {
-      // Here we essentially look up the same transport twice because
-      // the `transport_controller` doesn't have a public method that allows us
-      // to look up the JsepTransport object. This could be improved.
-      auto transport = transport_controller->LookupDtlsTransportByMid_n(mid);
-      auto internal_transport = transport_controller->GetDtlsTransport(mid);
-      entries.emplace_back(
-          mid, DtlsTransportAndName{
-                   transport, internal_transport
-                                  ? std::optional<std::string>(
-                                        internal_transport->transport_name())
-                                  : std::nullopt});
-    }
-    return flat_map<std::string, DtlsTransportAndName>(std::move(entries));
-  });
+  return flat_map<std::string, DtlsTransportAndName>(std::move(entries));
 }
 
 // Returns true if `new_desc` requests an ICE restart (i.e., new ufrag/pwd).
@@ -766,7 +749,7 @@ RTCError ValidateCryptex(
     const ContentInfo* first_media_content = nullptr;
     for (const std::string& name : bundle->content_names()) {
       const ContentInfo* content = description->GetContentByName(name);
-      if (content && content->media_description()->type() != MediaType::DATA) {
+      if (content && IsRtpProtocol(content->media_description()->protocol())) {
         first_media_content = content;
         break;
       }
@@ -1343,6 +1326,9 @@ class SdpOfferAnswerHandler::RemoteDescriptionOperation {
       error_.set_message(error_message);
     }
 
+    if (handler_) {
+      handler_->TraceSetRemoteDescriptionComplete(error_);
+    }
     observer_->OnSetRemoteDescriptionComplete(error_);
     observer_ = nullptr;  // Only fire the notification once.
   }
@@ -1586,10 +1572,15 @@ class SdpOfferAnswerHandler::ImplicitCreateSessionDescriptionObserver
   void OnFailure(RTCError error) override {
     RTC_DCHECK(!was_called_);
     was_called_ = true;
-    set_local_description_observer_->OnSetLocalDescriptionComplete(RTCError(
-        error.type(), std::string("SetLocalDescription failed to create "
-                                  "session description - ") +
-                          error.message()));
+    error = RTCError(error.type(),
+                     "SetLocalDescription failed to create "
+                     "session description - ")
+            << error.message();
+    if (sdp_handler_) {
+      sdp_handler_->TraceSetLocalDescriptionComplete(error);
+    }
+    set_local_description_observer_->OnSetLocalDescriptionComplete(
+        std::move(error));
     operation_complete_callback_();
   }
 
@@ -1604,14 +1595,18 @@ class SdpOfferAnswerHandler::ImplicitCreateSessionDescriptionObserver
 // Wraps a CreateSessionDescriptionObserver and an OperationsChain operation
 // complete callback. When the observer is invoked, the wrapped observer is
 // invoked followed by invoking the completion callback.
-class CreateSessionDescriptionObserverOperationWrapper
+class SdpOfferAnswerHandler::CreateSessionDescriptionObserverOperationWrapper
     : public CreateSessionDescriptionObserver {
  public:
   CreateSessionDescriptionObserverOperationWrapper(
       scoped_refptr<CreateSessionDescriptionObserver> observer,
-      std::function<void()> operation_complete_callback)
+      absl::AnyInvocable<void() &&> operation_complete_callback,
+      WeakPtr<SdpOfferAnswerHandler> sdp_handler,
+      SdpType type)
       : observer_(std::move(observer)),
-        operation_complete_callback_(std::move(operation_complete_callback)) {
+        operation_complete_callback_(std::move(operation_complete_callback)),
+        sdp_handler_(std::move(sdp_handler)),
+        type_(type) {
     RTC_DCHECK(observer_);
   }
   ~CreateSessionDescriptionObserverOperationWrapper() override {
@@ -1625,11 +1620,17 @@ class CreateSessionDescriptionObserverOperationWrapper
     RTC_DCHECK(!was_called_);
     was_called_ = true;
 #endif  // RTC_DCHECK_IS_ON
-    // Completing the operation before invoking the observer allows the observer
-    // to execute SetLocalDescription() without delay.
-    operation_complete_callback_();
+    // Trace before completing the operation, which may destroy the
+    // PeerConnection that owns the tracer.
+    if (sdp_handler_) {
+      sdp_handler_->TraceCreateSessionDescriptionComplete(type_, desc,
+                                                          RTCError::OK());
+    }
+    scoped_refptr<CreateSessionDescriptionObserver> observer = observer_;
+    auto operation_complete_callback = std::move(operation_complete_callback_);
+    observer->OnOperationComplete(std::move(operation_complete_callback));
     desc->RelinquishThreadOwnership();
-    observer_->OnSuccess(desc);
+    observer->OnSuccess(desc);
   }
 
   void OnFailure(RTCError error) override {
@@ -1637,8 +1638,14 @@ class CreateSessionDescriptionObserverOperationWrapper
     RTC_DCHECK(!was_called_);
     was_called_ = true;
 #endif  // RTC_DCHECK_IS_ON
-    operation_complete_callback_();
-    observer_->OnFailure(std::move(error));
+    if (sdp_handler_) {
+      sdp_handler_->TraceCreateSessionDescriptionComplete(type_, nullptr,
+                                                          error);
+    }
+    scoped_refptr<CreateSessionDescriptionObserver> observer = observer_;
+    auto operation_complete_callback = std::move(operation_complete_callback_);
+    observer->OnOperationComplete(std::move(operation_complete_callback));
+    observer->OnFailure(std::move(error));
   }
 
  private:
@@ -1646,7 +1653,9 @@ class CreateSessionDescriptionObserverOperationWrapper
   bool was_called_ = false;
 #endif  // RTC_DCHECK_IS_ON
   scoped_refptr<CreateSessionDescriptionObserver> observer_;
-  std::function<void()> operation_complete_callback_;
+  absl::AnyInvocable<void() &&> operation_complete_callback_;
+  const WeakPtr<SdpOfferAnswerHandler> sdp_handler_;
+  const SdpType type_;
 };
 
 // Wraps a session description observer so a Clone of the last created
@@ -1926,12 +1935,6 @@ const DataChannelController* SdpOfferAnswerHandler::data_channel_controller()
     const {
   return pc_->data_channel_controller();
 }
-PortAllocator* SdpOfferAnswerHandler::port_allocator() {
-  return pc_->port_allocator();
-}
-const PortAllocator* SdpOfferAnswerHandler::port_allocator() const {
-  return pc_->port_allocator();
-}
 RtpTransmissionManager* SdpOfferAnswerHandler::rtp_manager() {
   return pc_->rtp_manager();
 }
@@ -1950,7 +1953,19 @@ void SdpOfferAnswerHandler::PrepareForShutdown() {
 void SdpOfferAnswerHandler::UpdateCachedIceCredentials(
     std::vector<IceParameters> credentials) {
   RTC_DCHECK_RUN_ON(signaling_thread());
+  ++cached_pooled_ice_credentials_generation_;
   cached_pooled_ice_credentials_ = std::move(credentials);
+}
+
+void SdpOfferAnswerHandler::OnPooledIceCredentials(
+    uint32_t generation,
+    std::vector<IceParameters> credentials) {
+  RTC_DCHECK_RUN_ON(signaling_thread());
+  // If the cache was set or cleared since the MaybeStartGathering() call, these
+  // credentials are older than what it holds.
+  if (generation == cached_pooled_ice_credentials_generation_) {
+    cached_pooled_ice_credentials_ = std::move(credentials);
+  }
 }
 
 void SdpOfferAnswerHandler::Close() {
@@ -1979,6 +1994,9 @@ void SdpOfferAnswerHandler::CreateOffer(
     const PeerConnectionInterface::RTCOfferAnswerOptions& options) {
   RTC_LOG_THREAD_BLOCK_COUNT();
   RTC_DCHECK_RUN_ON(signaling_thread());
+  if (auto* tracer = pc_->tracer()) {
+    tracer->OnCreateOffer(options);
+  }
   // Chain this operation. If asynchronous operations are pending on the chain,
   // this operation will be queued to be invoked, otherwise the contents of the
   // lambda will execute immediately.
@@ -1999,7 +2017,28 @@ void SdpOfferAnswerHandler::CreateOffer(
         auto observer_wrapper =
             make_ref_counted<CreateSessionDescriptionObserverOperationWrapper>(
                 std::move(observer_refptr),
-                std::move(operations_chain_callback));
+                std::move(operations_chain_callback), this_weak_ptr,
+                SdpType::kOffer);
+        if (this_weak_ptr->pc_->IsClosed()) {
+          const absl::string_view error =
+              "CreateOffer called when PeerConnection is closed.";
+          RTC_LOG(LS_ERROR) << error;
+          observer_wrapper->OnFailure(
+              RTCError(RTCErrorType::INVALID_STATE, error));
+          return;
+        }
+        const auto signaling_state = this_weak_ptr->signaling_state();
+        if (options.restrict_offer_to_stable_or_have_local_offer &&
+            signaling_state != PeerConnectionInterface::kStable &&
+            signaling_state != PeerConnectionInterface::kHaveLocalOffer) {
+          const absl::string_view error =
+              "PeerConnection cannot create an offer in a state other than "
+              "stable or have-local-offer.";
+          RTC_LOG(LS_ERROR) << error;
+          observer_wrapper->OnFailure(
+              RTCError(RTCErrorType::INVALID_STATE, error));
+          return;
+        }
         this_weak_ptr->DoCreateOffer(options, observer_wrapper);
       });
 }
@@ -2011,6 +2050,9 @@ void SdpOfferAnswerHandler::SetLocalDescription(
   RTC_DCHECK_RUN_ON(signaling_thread());
   RTC_DCHECK(desc);
   RTC_DCHECK(observer);
+  if (auto* tracer = pc_->tracer()) {
+    tracer->OnSetLocalDescription(desc.get());
+  }
   // Chain this operation. If asynchronous operations are pending on the chain,
   // this operation will be queued to be invoked, otherwise the contents of the
   // lambda will execute immediately.
@@ -2048,6 +2090,9 @@ void SdpOfferAnswerHandler::SetLocalDescription(
   RTC_DCHECK_RUN_ON(signaling_thread());
   RTC_DCHECK(desc);
   RTC_DCHECK(observer);
+  if (auto* tracer = pc_->tracer()) {
+    tracer->OnSetLocalDescription(desc.get());
+  }
   // Chain this operation. If asynchronous operations are pending on the chain,
   // this operation will be queued to be invoked, otherwise the contents of the
   // lambda will execute immediately.
@@ -2060,14 +2105,11 @@ void SdpOfferAnswerHandler::SetLocalDescription(
           observer->OnSetLocalDescriptionComplete(RTCError(
               RTCErrorType::INTERNAL_ERROR,
               "SetLocalDescription failed because the session was shut down"));
-          operations_chain_callback();
+          observer->OnOperationComplete(std::move(operations_chain_callback));
           return;
         }
         this_weak_ptr->DoSetLocalDescription(std::move(desc), observer);
-        // DoSetLocalDescription() is implemented as a synchronous operation.
-        // The `observer` will already have been informed that it completed, and
-        // we can mark this operation as complete without any loose ends.
-        operations_chain_callback();
+        observer->OnOperationComplete(std::move(operations_chain_callback));
       });
 }
 
@@ -2086,6 +2128,9 @@ void SdpOfferAnswerHandler::SetLocalDescription(
   RTC_LOG_THREAD_BLOCK_COUNT();
   RTC_DCHECK_RUN_ON(signaling_thread());
   RTC_DCHECK(observer);
+  if (auto* tracer = pc_->tracer()) {
+    tracer->OnSetLocalDescription(nullptr);
+  }
   // The `create_sdp_observer` handles performing DoSetLocalDescription() with
   // the resulting description as well as completing the operation.
   auto create_sdp_observer =
@@ -2233,8 +2278,7 @@ RTCError SdpOfferAnswerHandler::ApplyLocalDescription(
       std::vector<scoped_refptr<RtpTransceiverInterface>> remove_list;
       std::vector<scoped_refptr<MediaStreamInterface>> removed_streams;
       flat_map<std::string, DtlsTransportAndName> dtls_transports_by_mid =
-          GetDtlsTransports(*transceivers(), context_->network_thread(),
-                            transport_controller_s());
+          GetDtlsTransports(*transceivers(), transport_controller_s());
 
       for (const auto& transceiver_ext : transceivers()->List()) {
         auto transceiver = transceiver_ext->internal();
@@ -2307,8 +2351,7 @@ RTCError SdpOfferAnswerHandler::ApplyLocalDescription(
     }
     // Plan B transport synchronization.
     flat_map<std::string, DtlsTransportAndName> dtls_transports_by_mid =
-        GetDtlsTransports(*transceivers(), context_->network_thread(),
-                          transport_controller_s());
+        GetDtlsTransports(*transceivers(), transport_controller_s());
     for (const auto& transceiver_ext : transceivers()->List()) {
       auto transceiver = transceiver_ext->internal();
       if (transceiver->mid()) {
@@ -2433,15 +2476,23 @@ void SdpOfferAnswerHandler::UpdateSenderSsrcsFromLocalDescription() {
       // stream". Need to call this so the sender won't attempt to configure
       // a no longer existing stream and run into DCHECKs in the lower
       // layers.
-      worker_tasks.AddWithFinalizer(sender->SetSsrcTask(0));
+      worker_tasks.AddWithFinalizer(sender->SetSsrcTask(0, /*layer_count=*/0));
     } else {
       const std::vector<StreamParams>& streams =
           transceiver->channel_local_streams();
       sender->set_stream_ids(streams[0].stream_ids());
       std::vector<RtpEncodingParameters> encodings =
           sender->init_send_encodings();
+      // The local description is authoritative for the number of send layers.
+      // This is the same view that the media channel has, since the channel
+      // derives its encodings from these same `StreamParams` (see
+      // `CreateRtpParametersWithEncodings()`). Computing it here means the
+      // sender does not have to discover a mismatch on the worker thread,
+      // where the context needed to act on it is gone.
+      std::vector<uint32_t> primary_ssrcs;
+      streams[0].GetPrimarySsrcs(&primary_ssrcs);
       worker_tasks.AddWithFinalizer(
-          sender->SetSsrcTask(streams[0].first_ssrc()));
+          sender->SetSsrcTask(streams[0].first_ssrc(), primary_ssrcs.size()));
       if (!encodings.empty()) {
         transceivers()
             ->StableState(transceiver_ext)
@@ -2469,6 +2520,9 @@ void SdpOfferAnswerHandler::SetRemoteDescription(
   RTC_DCHECK_RUN_ON(signaling_thread());
   RTC_DCHECK(desc);
   RTC_DCHECK(observer);
+  if (auto* tracer = pc_->tracer()) {
+    tracer->OnSetRemoteDescription(desc.get());
+  }
   // Chain this operation. If asynchronous operations are pending on the chain,
   // this operation will be queued to be invoked, otherwise the contents of the
   // lambda will execute immediately.
@@ -2614,8 +2668,7 @@ void SdpOfferAnswerHandler::ApplyRemoteDescription(
 
     // Plan B transport synchronization.
     flat_map<std::string, DtlsTransportAndName> dtls_transports_by_mid =
-        GetDtlsTransports(*transceivers(), context_->network_thread(),
-                          transport_controller_s());
+        GetDtlsTransports(*transceivers(), transport_controller_s());
     for (const auto& transceiver_ext : transceivers()->List()) {
       auto transceiver = transceiver_ext->internal();
       if (transceiver->mid()) {
@@ -2640,6 +2693,12 @@ void SdpOfferAnswerHandler::ApplyRemoteDescription(
   // Consider the operation complete at this point.
   operation->SignalCompletion();
 
+  // The observer may have closed the PeerConnection. If so, the transport
+  // controller and the port allocator are gone and there is nothing left to do.
+  if (pc_->IsClosed()) {
+    return;
+  }
+
   SetRemoteDescriptionPostProcess(operation->type() == SdpType::kAnswer);
 }
 
@@ -2655,10 +2714,10 @@ void SdpOfferAnswerHandler::ApplyRemoteDescriptionUpdateTransceiverState(
   std::vector<scoped_refptr<RtpTransceiverInterface>> remove_list;
   std::vector<scoped_refptr<MediaStreamInterface>> added_streams;
   std::vector<scoped_refptr<MediaStreamInterface>> removed_streams;
+  ScopedOperationsBatcher network_tasks(context_->network_thread());
   ScopedOperationsBatcher worker_tasks(context_->worker_thread());
   flat_map<std::string, DtlsTransportAndName> dtls_transports_by_mid =
-      GetDtlsTransports(*transceivers(), context_->network_thread(),
-                        transport_controller_s());
+      GetDtlsTransports(*transceivers(), transport_controller_s());
 
   for (const auto& transceiver_ext : transceivers()->List()) {
     const auto transceiver = transceiver_ext->internal();
@@ -2734,7 +2793,8 @@ void SdpOfferAnswerHandler::ApplyRemoteDescriptionUpdateTransceiverState(
       // direction.
       transceiver->set_current_direction(local_direction);
       // 2.2.8.1.11.[3-6]: Set the transport internal slots.
-      if (transceiver->mid()) {
+      // A stopped transceiver has no channel and therefore no transport.
+      if (transceiver->mid() && !transceiver->stopped()) {
         auto it = dtls_transports_by_mid.find(*transceiver->mid());
         RTC_DCHECK(it != dtls_transports_by_mid.end());
         transceiver->SetTransport(it->second.transport,
@@ -2758,11 +2818,14 @@ void SdpOfferAnswerHandler::ApplyRemoteDescriptionUpdateTransceiverState(
           !media_desc->sframe_enabled() && !transceiver->stopped()) {
         RTC_LOG(LS_INFO) << "Stopping transceiver for MID=" << content->mid()
                          << " since the remote answer does not include Sframe.";
-        transceiver->ClearChannel();
+        network_tasks.Add(transceiver->GetClearChannelNetworkTask());
+        worker_tasks.Add(transceiver->GetDeleteChannelWorkerTask(
+            /*stop_senders=*/false));
         worker_tasks.Add(transceiver->GetStopTransceiverProcedure());
       }
     }
-    if (!content->rejected && RtpTransceiverDirectionHasRecv(local_direction)) {
+    if (!content->rejected && !transceiver->stopped() &&
+        RtpTransceiverDirectionHasRecv(local_direction)) {
       if (!media_desc->streams().empty() &&
           media_desc->streams()[0].has_ssrcs()) {
         uint32_t ssrc = media_desc->streams()[0].first_ssrc();
@@ -2775,7 +2838,16 @@ void SdpOfferAnswerHandler::ApplyRemoteDescriptionUpdateTransceiverState(
     }
   }
 
-  worker_tasks.Run();
+  RTCError error = network_tasks.Run();
+  RTC_DCHECK(error.ok());
+  error = worker_tasks.Run();
+  RTC_DCHECK(error.ok());
+
+  if (auto* tracer = pc_->tracer()) {
+    for (const auto& transceiver : now_receiving_transceivers) {
+      tracer->OnTrack(*transceiver);
+    }
+  }
 
   // Once all processing has finished, fire off callbacks.
   pc_->RunWithObserver([&](auto observer) {
@@ -2886,6 +2958,52 @@ void SdpOfferAnswerHandler::ReportInitialSdpMunging(bool had_local_description,
   }
 }
 
+void SdpOfferAnswerHandler::TraceCreateSessionDescriptionComplete(
+    SdpType type,
+    const SessionDescriptionInterface* desc,
+    const RTCError& error) {
+  auto* tracer = pc_->tracer();
+  if (!tracer)
+    return;
+  if (error.ok()) {
+    if (type == SdpType::kOffer) {
+      tracer->OnCreateOfferSuccess(desc);
+    } else {
+      tracer->OnCreateAnswerSuccess(desc);
+    }
+  } else {
+    if (type == SdpType::kOffer) {
+      tracer->OnCreateOfferFailure(error);
+    } else {
+      tracer->OnCreateAnswerFailure(error);
+    }
+  }
+}
+
+void SdpOfferAnswerHandler::TraceSetLocalDescriptionComplete(
+    const RTCError& error) {
+  auto* tracer = pc_->tracer();
+  if (!tracer)
+    return;
+  if (error.ok()) {
+    tracer->OnSetLocalDescriptionSuccess(local_description());
+  } else {
+    tracer->OnSetLocalDescriptionFailure(error);
+  }
+}
+
+void SdpOfferAnswerHandler::TraceSetRemoteDescriptionComplete(
+    const RTCError& error) {
+  auto* tracer = pc_->tracer();
+  if (!tracer)
+    return;
+  if (error.ok()) {
+    tracer->OnSetRemoteDescriptionSuccess();
+  } else {
+    tracer->OnSetRemoteDescriptionFailure(error);
+  }
+}
+
 void SdpOfferAnswerHandler::DoSetLocalDescription(
     std::unique_ptr<SessionDescriptionInterface> desc,
     scoped_refptr<SetLocalDescriptionObserverInterface> observer) {
@@ -2900,19 +3018,23 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
   if (session_error() != SessionError::kNone) {
     std::string error_message = GetSessionErrorMsg();
     RTC_LOG(LS_ERROR) << "SetLocalDescription: " << error_message;
-    observer->OnSetLocalDescriptionComplete(
-        RTCError(RTCErrorType::INTERNAL_ERROR, std::move(error_message)));
+    RTCError error(RTCErrorType::INTERNAL_ERROR, std::move(error_message));
+    TraceSetLocalDescriptionComplete(error);
+    observer->OnSetLocalDescriptionComplete(std::move(error));
     return;
   }
 
   // For SLD we support only explicit rollback.
   if (desc->GetType() == SdpType::kRollback) {
     if (IsUnifiedPlan()) {
-      observer->OnSetLocalDescriptionComplete(Rollback(desc->GetType()));
+      RTCError error = Rollback(desc->GetType());
+      TraceSetLocalDescriptionComplete(error);
+      observer->OnSetLocalDescriptionComplete(std::move(error));
     } else {
-      observer->OnSetLocalDescriptionComplete(
-          RTCError(RTCErrorType::UNSUPPORTED_OPERATION,
-                   "Rollback not supported in Plan B"));
+      RTCError error(RTCErrorType::UNSUPPORTED_OPERATION,
+                     "Rollback not supported in Plan B");
+      TraceSetLocalDescriptionComplete(error);
+      observer->OnSetLocalDescriptionComplete(std::move(error));
     }
     return;
   }
@@ -2925,8 +3047,9 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
     std::string error_message =
         GetSetDescriptionErrorMessage(CS_LOCAL, desc->GetType(), error);
     RTC_LOG(LS_ERROR) << error_message;
-    observer->OnSetLocalDescriptionComplete(
-        RTCError(error.type(), std::move(error_message)));
+    error = RTCError(error.type(), std::move(error_message));
+    TraceSetLocalDescriptionComplete(error);
+    observer->OnSetLocalDescriptionComplete(std::move(error));
     return;
   }
 
@@ -2960,9 +3083,10 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
                               static_cast<int>(outcome),
                               static_cast<int>(SdpMungingOutcome::kMaxValue));
     if (reject_with_error) {
-      observer->OnSetLocalDescriptionComplete(
-          RTCError(RTCErrorType::INVALID_MODIFICATION,
-                   "SDP is modified in a non-acceptable way"));
+      error = RTCError::InvalidModification(
+          "SDP is modified in a non-acceptable way");
+      TraceSetLocalDescriptionComplete(error);
+      observer->OnSetLocalDescriptionComplete(std::move(error));
       last_sdp_munging_type_ = sdp_munging_type;
       ReportInitialSdpMunging(had_local_description, desc->GetType());
       RTC_HISTOGRAM_ENUMERATION_SPARSE(
@@ -3022,8 +3146,9 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
     std::string error_message =
         GetSetDescriptionErrorMessage(CS_LOCAL, type, error);
     RTC_LOG(LS_ERROR) << error_message;
-    observer->OnSetLocalDescriptionComplete(
-        RTCError(RTCErrorType::INTERNAL_ERROR, std::move(error_message)));
+    error = RTCError(RTCErrorType::INTERNAL_ERROR, std::move(error_message));
+    TraceSetLocalDescriptionComplete(error);
+    observer->OnSetLocalDescriptionComplete(std::move(error));
     return;
   }
   RTC_DCHECK(local_description());
@@ -3043,13 +3168,9 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
         codecs_mangled_to_raw);
   }
 
-  if (local_description()->GetType() == SdpType::kAnswer) {
+  const bool is_answer = local_description()->GetType() == SdpType::kAnswer;
+  if (is_answer) {
     RemoveStoppedTransceivers();
-
-    // TODO(deadbeef): We already had to hop to the network thread for
-    // MaybeStartGathering...
-    context_->network_thread()->BlockingCall(
-        [this] { port_allocator()->DiscardCandidatePool(); });
   }
 
   // Clear last created offer/answer and update SDP munging type.
@@ -3061,7 +3182,13 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
   ReportInitialSdpMunging(had_local_description,
                           local_description()->GetType());
 
+  TraceSetLocalDescriptionComplete(RTCError::OK());
   observer->OnSetLocalDescriptionComplete(RTCError::OK());
+  // The observer may have closed the PeerConnection. If so, the transport
+  // controller is gone and there is nothing left to do.
+  if (pc_->IsClosed()) {
+    return;
+  }
   pc_->NoteUsageEvent(UsageEvent::SET_LOCAL_DESCRIPTION_SUCCEEDED);
 
   // Check if negotiation is needed. We must do this after informing the
@@ -3083,8 +3210,22 @@ void SdpOfferAnswerHandler::DoSetLocalDescription(
   // MaybeStartGathering needs to be called after informing the observer so
   // that we don't signal any candidates before signaling that
   // SetLocalDescription completed.
-  cached_pooled_ice_credentials_ =
-      transport_controller_s()->MaybeStartGathering();
+  // For an answer, the candidate pool is discarded as well. This must happen
+  // after gathering has started, otherwise the new transports can't take
+  // sessions from the pool (see webrtc:572439023).
+  if (is_answer) {
+    UpdateCachedIceCredentials({});
+  }
+  transport_controller_s()->MaybeStartGathering(
+      /*discard_candidate_pool=*/is_answer,
+      [this_weak_ptr = weak_ptr_factory_.GetWeakPtr(),
+       generation = cached_pooled_ice_credentials_generation_](
+          std::vector<IceParameters> credentials) {
+        if (this_weak_ptr) {
+          this_weak_ptr->OnPooledIceCredentials(generation,
+                                                std::move(credentials));
+        }
+      });
 }
 
 void SdpOfferAnswerHandler::DoCreateOffer(
@@ -3096,15 +3237,6 @@ void SdpOfferAnswerHandler::DoCreateOffer(
 
   if (!observer) {
     RTC_LOG(LS_ERROR) << "CreateOffer - observer is NULL.";
-    return;
-  }
-
-  if (pc_->IsClosed()) {
-    std::string error = "CreateOffer called when PeerConnection is closed.";
-    RTC_LOG(LS_ERROR) << error;
-    pc_->message_handler()->PostCreateSessionDescriptionFailure(
-        observer.get(),
-        RTCError(RTCErrorType::INVALID_STATE, std::move(error)));
     return;
   }
 
@@ -3164,6 +3296,9 @@ void SdpOfferAnswerHandler::CreateAnswer(
     const PeerConnectionInterface::RTCOfferAnswerOptions& options) {
   TRACE_EVENT0("webrtc", "SdpOfferAnswerHandler::CreateAnswer");
   RTC_DCHECK_RUN_ON(signaling_thread());
+  if (auto* tracer = pc_->tracer()) {
+    tracer->OnCreateAnswer(options);
+  }
   // Chain this operation. If asynchronous operations are pending on the chain,
   // this operation will be queued to be invoked, otherwise the contents of the
   // lambda will execute immediately.
@@ -3184,7 +3319,27 @@ void SdpOfferAnswerHandler::CreateAnswer(
         auto observer_wrapper =
             make_ref_counted<CreateSessionDescriptionObserverOperationWrapper>(
                 std::move(observer_refptr),
-                std::move(operations_chain_callback));
+                std::move(operations_chain_callback), this_weak_ptr,
+                SdpType::kAnswer);
+        if (this_weak_ptr->pc_->IsClosed()) {
+          const absl::string_view error =
+              "CreateAnswer called when PeerConnection is closed.";
+          RTC_LOG(LS_ERROR) << error;
+          observer_wrapper->OnFailure(
+              RTCError(RTCErrorType::INVALID_STATE, error));
+          return;
+        }
+        const auto signaling_state = this_weak_ptr->signaling_state();
+        if (signaling_state != PeerConnectionInterface::kHaveRemoteOffer &&
+            signaling_state != PeerConnectionInterface::kHaveLocalPrAnswer) {
+          const absl::string_view error =
+              "PeerConnection cannot create an answer in a state other than "
+              "have-remote-offer or have-local-pranswer.";
+          RTC_LOG(LS_ERROR) << error;
+          observer_wrapper->OnFailure(
+              RTCError(RTCErrorType::INVALID_STATE, error));
+          return;
+        }
         this_weak_ptr->DoCreateAnswer(options, observer_wrapper);
       });
 }
@@ -3208,18 +3363,6 @@ void SdpOfferAnswerHandler::DoCreateAnswer(
     pc_->message_handler()->PostCreateSessionDescriptionFailure(
         observer.get(),
         RTCError(RTCErrorType::INTERNAL_ERROR, std::move(error_message)));
-    return;
-  }
-
-  if (!(signaling_state_ == PeerConnectionInterface::kHaveRemoteOffer ||
-        signaling_state_ == PeerConnectionInterface::kHaveLocalPrAnswer)) {
-    std::string error =
-        "PeerConnection cannot create an answer in a state other than "
-        "have-remote-offer or have-local-pranswer.";
-    RTC_LOG(LS_ERROR) << error;
-    pc_->message_handler()->PostCreateSessionDescriptionFailure(
-        observer.get(),
-        RTCError(RTCErrorType::INVALID_STATE, std::move(error)));
     return;
   }
 
@@ -3293,10 +3436,11 @@ void SdpOfferAnswerHandler::SetRemoteDescriptionPostProcess(bool was_answer) {
   RTC_DCHECK(remote_description());
 
   if (was_answer) {
-    // TODO(deadbeef): We already had to hop to the network thread for
-    // MaybeStartGathering...
-    context_->network_thread()->BlockingCall(
-        [this] { port_allocator()->DiscardCandidatePool(); });
+    transport_controller_s()->DiscardCandidatePool();
+    // Also drops replies of earlier MaybeStartGathering() calls that are still
+    // in flight. Their credentials are from the pool that is being discarded
+    // and can include the ones that are in use.
+    UpdateCachedIceCredentials({});
   }
 
   pc_->NoteUsageEvent(UsageEvent::SET_REMOTE_DESCRIPTION_SUCCEEDED);
@@ -3363,7 +3507,6 @@ void SdpOfferAnswerHandler::SetAssociatedRemoteStreams(
 bool SdpOfferAnswerHandler::AddIceCandidate(const IceCandidate* ice_candidate) {
   RTC_LOG_THREAD_BLOCK_COUNT();
   const AddIceCandidateResult result = AddIceCandidateInternal(ice_candidate);
-  NoteAddIceCandidateResult(result);
   // If the return value is kAddIceCandidateFailNotReady, the candidate has
   // been added, although not 'ready', but that's a success.
   return result == kAddIceCandidateSuccess ||
@@ -3418,7 +3561,8 @@ AddIceCandidateResult SdpOfferAnswerHandler::AddIceCandidateInternal(
 
 void SdpOfferAnswerHandler::AddIceCandidate(
     std::unique_ptr<IceCandidate> candidate,
-    std::function<void(RTCError)> callback) {
+    absl::AnyInvocable<void(RTCError, absl::AnyInvocable<void() &&>) &&>
+        callback) {
   TRACE_EVENT0("webrtc", "SdpOfferAnswerHandler::AddIceCandidate");
   RTC_DCHECK_RUN_ON(signaling_thread());
   // Chain this operation. If asynchronous operations are pending on the
@@ -3427,37 +3571,34 @@ void SdpOfferAnswerHandler::AddIceCandidate(
   operations_chain_->ChainOperation(
       [this_weak_ptr = weak_ptr_factory_.GetWeakPtr(),
        candidate = std::move(candidate), callback = std::move(callback)](
-          std::function<void()> operations_chain_callback) {
+          std::function<void()> operations_chain_callback) mutable {
         auto result =
             this_weak_ptr
                 ? this_weak_ptr->AddIceCandidateInternal(candidate.get())
                 : kAddIceCandidateFailClosed;
-        NoteAddIceCandidateResult(result);
-        operations_chain_callback();
+        RTCError error = RTCError::OK();
         switch (result) {
           case AddIceCandidateResult::kAddIceCandidateSuccess:
           case AddIceCandidateResult::kAddIceCandidateFailNotReady:
-            // Success!
-            callback(RTCError::OK());
             break;
           case AddIceCandidateResult::kAddIceCandidateFailClosed:
             // Note that the spec says to just abort without resolving the
             // promise in this case, but this layer must return an RTCError.
-            callback(RTCError(
+            error = RTCError(
                 RTCErrorType::INVALID_STATE,
-                "AddIceCandidate failed because the session was shut down"));
+                "AddIceCandidate failed because the session was shut down");
             break;
           case AddIceCandidateResult::kAddIceCandidateFailNoRemoteDescription:
             // Spec: "If remoteDescription is null return a promise rejected
             // with a newly created InvalidStateError."
-            callback(RTCError(RTCErrorType::INVALID_STATE,
-                              "The remote description was null"));
+            error = RTCError(RTCErrorType::INVALID_STATE,
+                             "The remote description was null");
             break;
           case AddIceCandidateResult::kAddIceCandidateFailNullCandidate:
             // TODO(https://crbug.com/935898): Handle end-of-candidates instead
             // of treating null candidate as an error.
-            callback(RTCError(RTCErrorType::UNSUPPORTED_OPERATION,
-                              "Error processing ICE candidate"));
+            error = RTCError(RTCErrorType::UNSUPPORTED_OPERATION,
+                             "Error processing ICE candidate");
             break;
           case AddIceCandidateResult::kAddIceCandidateFailNotValid:
           case AddIceCandidateResult::kAddIceCandidateFailInAddition:
@@ -3465,12 +3606,17 @@ void SdpOfferAnswerHandler::AddIceCandidate(
             // Spec: "If candidate could not be successfully added [...] Reject
             // p with a newly created OperationError and abort these steps."
             // UNSUPPORTED_OPERATION maps to OperationError.
-            callback(RTCError(RTCErrorType::UNSUPPORTED_OPERATION,
-                              "Error processing ICE candidate"));
+            error = RTCError(RTCErrorType::UNSUPPORTED_OPERATION,
+                             "Error processing ICE candidate");
             break;
           default:
             RTC_DCHECK_NOTREACHED();
+            error = RTCError(RTCErrorType::INTERNAL_ERROR,
+                             "Unexpected AddIceCandidate result");
+            break;
         }
+        std::move(callback)(std::move(error),
+                            std::move(operations_chain_callback));
       });
 }
 
@@ -3483,9 +3629,8 @@ bool SdpOfferAnswerHandler::RemoveIceCandidate(const IceCandidate* candidate) {
   }
 
   bool removed = mutable_remote_description()->RemoveCandidate(candidate);
-  // Remove the candidates from the transport controller.
-  // This involves a hop to the network thread - should we rather do this
-  // asynchronously?
+  // Remove the candidate from the transport controller. This doesn't block;
+  // the candidate is removed on the network thread.
   transport_controller_s()->RemoveRemoteCandidate(candidate);
   return removed;
 }
@@ -3566,6 +3711,9 @@ void SdpOfferAnswerHandler::ChangeSignalingState(
                    << " New state: "
                    << PeerConnectionInterface::AsString(signaling_state);
   signaling_state_ = signaling_state;
+  if (auto* tracer = pc_->tracer()) {
+    tracer->OnSignalingStateChanged(signaling_state);
+  }
   pc_->RunWithObserver([&](auto observer) {
     RTC_DCHECK_RUN_ON(signaling_thread());
     observer->OnSignalingChange(signaling_state_);
@@ -3796,6 +3944,12 @@ RTCError SdpOfferAnswerHandler::Rollback(SdpType desc_type) {
   std::vector<scoped_refptr<MediaStreamInterface>> all_added_streams;
   std::vector<scoped_refptr<MediaStreamInterface>> all_removed_streams;
   std::vector<scoped_refptr<RtpReceiverInterface>> removed_receivers;
+  // Senders whose pre-offer encodings are restored after the channel teardown
+  // tasks below have run.
+  std::vector<std::pair<scoped_refptr<RtpSenderInternal>,
+                        std::vector<RtpEncodingParameters>>>
+      senders_to_restore;
+
   // Keep to-be-removed transceivers alive until after tasks for them have been
   // run.
   std::vector<RtpTransceiverProxyRefPtr> transceivers_to_remove;
@@ -3858,6 +4012,13 @@ RTCError SdpOfferAnswerHandler::Rollback(SdpType desc_type) {
 
     RTC_DCHECK(transceiver->internal()->mid().has_value());
     network_tasks.Add(transceiver->internal()->GetClearChannelNetworkTask());
+    auto sender_internal = transceiver->internal()->sender_internal();
+    // The channel the sender was configured against is about to go away.
+    // Detach the sender from its send stream first, so that it returns to the
+    // un-negotiated state instead of holding on to an ssrc that no longer
+    // exists.
+    worker_tasks.AddWithFinalizer(
+        sender_internal->SetSsrcTask(0, /*layer_count=*/0));
     worker_tasks.Add(transceiver->internal()->GetDeleteChannelWorkerTask(
         /*stop_senders=*/false));
 
@@ -3874,11 +4035,13 @@ RTCError SdpOfferAnswerHandler::Rollback(SdpType desc_type) {
         transceivers_to_remove.push_back(transceiver);
       }
     }
-    auto sender_internal = transceiver->internal()->sender_internal();
     if (stable_state.init_send_encodings()) {
-      sender_internal->set_init_send_encodings(
-          stable_state.init_send_encodings().value());
+      // Restore the encodings once the tasks above have run, since detaching
+      // the sender from its send stream clears them.
+      senders_to_restore.emplace_back(std::move(sender_internal),
+                                      *stable_state.init_send_encodings());
     }
+
     transceiver->internal()->SetTransport(nullptr, std::nullopt);
     if (stable_state.has_m_section()) {
       transceiver->internal()->set_mid(stable_state.mid());
@@ -3886,18 +4049,34 @@ RTCError SdpOfferAnswerHandler::Rollback(SdpType desc_type) {
     }
   }
 
-  RTCError e = network_tasks.Run();
+  // Roll back the transports in the same batch, after the tasks above have
+  // detached the channels from their transports. Rolling back destroys the
+  // transports that are no longer used, which can include transports that
+  // those channels are attached to. GetDeleteChannelWorkerTask() has already
+  // made the channels unreachable from their transceivers, so the rollback
+  // can't attach them to a transport again.
+  network_tasks.AddWithFinalizer(transport_controller_s()->MakeRollbackTask());
+
+  RTCError rollback_error = network_tasks.Run();
+  RTCError e = worker_tasks.Run();
   RTC_DCHECK(e.ok());  // only void tasks queued.
-  e = worker_tasks.Run();
-  RTC_DCHECK(e.ok());  // only void tasks queued.
-  e = transport_controller_s()->RollbackTransports();
-  if (!e.ok()) {
-    return e;
+
+  for (const auto& [sender, encodings] : senders_to_restore) {
+    sender->set_init_send_encodings(encodings);
+  }
+  if (!rollback_error.ok()) {
+    return rollback_error;
   }
   transceivers()->DiscardStableStates();
   pending_local_description_.reset();
   pending_remote_description_.reset();
   ChangeSignalingState(PeerConnectionInterface::kStable);
+
+  if (auto* tracer = pc_->tracer()) {
+    for (const auto& transceiver : now_receiving_transceivers) {
+      tracer->OnTrack(*transceiver);
+    }
+  }
 
   // Once all processing has finished, fire off callbacks.
   pc_->RunWithObserver([&](auto observer) {
@@ -4624,7 +4803,10 @@ SdpOfferAnswerHandler::AssociateTransceiver(
     // mapping between transceivers and m= section indices established when
     // creating the offer.
     if (!transceiver) {
-      transceiver = transceivers()->FindByMLineIndex(mline_index);
+      // Only consider transceivers that are not yet associated. The channel of
+      // an associated transceiver stays bound to the MID it was created for
+      // (and to the transport of that MID), so the MID must not change.
+      transceiver = transceivers()->FindUnassociatedByMLineIndex(mline_index);
     }
     if (!transceiver) {
       // This may happen normally when media sections are rejected.
@@ -4737,7 +4919,8 @@ void SdpOfferAnswerHandler::UpdateTransceiverChannel(
   TRACE_EVENT0("webrtc", "SdpOfferAnswerHandler::UpdateTransceiverChannel");
   RTC_DCHECK(IsUnifiedPlan());
   RTC_DCHECK(transceiver);
-  if (content.rejected) {
+  // A stopped transceiver must not have a channel.
+  if (content.rejected || transceiver->internal()->stopped()) {
     if (transceiver->internal()->HasChannel()) {
       network_teardown_tasks.Add(
           transceiver->internal()->GetClearChannelNetworkTask());
@@ -4857,7 +5040,7 @@ SdpOfferAnswerHandler::FindAvailableTransceiverToReceive(
   // the same type that were added to the PeerConnection by addTrack and are not
   // associated with any m= section and are not stopped, find the first such
   // RtpTransceiver.
-  for (auto transceiver : transceivers()->List()) {
+  for (const auto& transceiver : transceivers()->List()) {
     if (transceiver->media_type() == media_type &&
         transceiver->internal()->created_by_addtrack() && !transceiver->mid() &&
         !transceiver->stopped()) {
@@ -4901,12 +5084,14 @@ void SdpOfferAnswerHandler::GetOptionsForOffer(
     RTC_ALLOW_PLAN_B_DEPRECATION_END();
   }
 
-  // Apply ICE restart flag and renomination flag.
+  // Apply ICE restart flag and renomination and dtls-in-stun ICE options.
   bool ice_restart = offer_answer_options.ice_restart || HasNewIceCredentials();
   for (auto& options : session_options->media_description_options) {
     options.transport_options.ice_restart = ice_restart;
     options.transport_options.enable_ice_renomination =
         pc_->configuration()->enable_ice_renomination;
+    options.transport_options.dtls_handshake_in_stun =
+        pc_->CanAttemptDtlsStunPiggybacking();
   }
 
   session_options->rtcp_cname = rtcp_cname_;
@@ -5196,10 +5381,12 @@ void SdpOfferAnswerHandler::GetOptionsForAnswer(
     RTC_ALLOW_PLAN_B_DEPRECATION_END();
   }
 
-  // Apply ICE renomination flag.
+  // Apply renomination and dtls-in-stun ICE options.
   for (auto& options : session_options->media_description_options) {
     options.transport_options.enable_ice_renomination =
         pc_->configuration()->enable_ice_renomination;
+    options.transport_options.dtls_handshake_in_stun =
+        pc_->CanAttemptDtlsStunPiggybacking();
   }
 
   session_options->rtcp_cname = rtcp_cname_;
@@ -5827,7 +6014,11 @@ void SdpOfferAnswerHandler::RemoveStoppedTransceivers() {
   }
   // Traverse a copy of the transceiver list.
   auto transceiver_list = transceivers()->List();
-  for (auto transceiver : transceiver_list) {
+  // Batched channel teardown for removed transceivers. The tasks run at the
+  // end of this function while `transceiver_list` still holds references.
+  ScopedOperationsBatcher network_teardown_tasks(context_->network_thread());
+  ScopedOperationsBatcher worker_tasks(context_->worker_thread());
+  for (const auto& transceiver : transceiver_list) {
     // 3.2.10.1.1: If transceiver is stopped, associated with an m= section
     //             and the associated m= section is rejected in
     //             connection.[[CurrentLocalDescription]] or
@@ -5852,8 +6043,19 @@ void SdpOfferAnswerHandler::RemoveStoppedTransceivers() {
       RTC_LOG(LS_INFO)
           << "Dropping stopped transceiver that was never associated";
     }
+    // Make sure the channel is cleared before the transceiver is removed.
+    if (transceiver->internal()->HasChannel()) {
+      network_teardown_tasks.Add(
+          transceiver->internal()->GetClearChannelNetworkTask());
+      worker_tasks.Add(transceiver->internal()->GetDeleteChannelWorkerTask(
+          /*stop_senders=*/false));
+    }
     transceivers()->Remove(transceiver);
   }
+  RTCError error = network_teardown_tasks.Run();
+  RTC_DCHECK(error.ok());
+  error = worker_tasks.Run();
+  RTC_DCHECK(error.ok());
 }
 
 void SdpOfferAnswerHandler::RemoveUnusedChannels(

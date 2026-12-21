@@ -1,8 +1,8 @@
 [DEFAULT]
 subsuite = "media"
 tags = "media-engine-compatible"
-skip-if = [
-  "!wmfme",
+run-if = [
+  "wmfme",
 ]
 
 support-files = [
@@ -12,6 +12,17 @@ support-files = [
   "bipbop-clearkey-video-av1.mp4^headers^",
   "opus-sample-cenc.mp4",
   "opus-sample-cenc.mp4^headers^",
+  "seig-key-rotation-cbcs.mp4",
+  "seig-key-rotation-cbcs.mp4^headers^",
+  "seig-key-rotation-cenc.mp4",
+  "seig-key-rotation-cenc.mp4^headers^",
+  "seig_key_rotation.js",
+  "flac-sample-cenc.mp4",
+  "flac-sample-cenc.mp4^headers^",
+  "!/dom/media/mediasource/test/flac/IS.mp4",
+  "!/dom/media/mediasource/test/flac/00001.m4s",
+  "!/dom/media/mediasource/test/flac/00002.m4s",
+  "!/dom/media/mediasource/test/flac/00003.m4s",
 ]
 
 ["test_eme_mfcdm_generate_request.html"]
@@ -20,11 +31,18 @@ support-files = [
 
 ["test_eme_mfcdm_getstatusforpolicy.html"]
 
+["test_eme_mfcdm_unavailable_without_hw_decoding.html"]
+
 ["test_eme_mfcdm_update_error.html"]
+
+["test_eme_setmediakeys_engine_startup.html"]
+scheme = "https"
 
 ["test_eme_wideinve_l1_installation.html"]
 
 ["test_eme_wmfclearkey_playback.html"]
+
+["test_eme_wmfclearkey_seig_key_rotation.html"]
 
 ["test_mediacapabilities_drm_hardware_encryption.html"]
 scheme = "https"

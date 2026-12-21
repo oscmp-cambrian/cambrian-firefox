@@ -23,10 +23,6 @@
 
 [DEFAULT]
 subsuite = "media"
-skip-if = [
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && asan", # Bug 1476870: common fatal error (shutdown hang) on asan/debug
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && debug", # Bug 1476870: common fatal error (shutdown hang) on asan/debug
-]
 support-files = [
   "16bit_wave_extrametadata.wav",
   "16bit_wave_extrametadata.wav^headers^",
@@ -576,6 +572,11 @@ support-files = [
   "seek_support.js",
   "seekLies.sjs",
   "seek_with_sound.ogg^headers^",
+  "seig-key-rotation-cbcs.mp4",
+  "seig-key-rotation-cbcs.mp4^headers^",
+  "seig-key-rotation-cenc.mp4",
+  "seig-key-rotation-cenc.mp4^headers^",
+  "seig_key_rotation.js",
   "short-cenc.mp4",
   "sine.webm",
   "sine.webm^headers^",
@@ -705,7 +706,6 @@ scheme = "https"
 ["test_eme_canvas_blocked.html"]
 scheme = "https"
 skip-if = [
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64'", # Bug 1929444
   "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # bug 1707737
 ]
 
@@ -714,6 +714,14 @@ scheme = "https"
 
 ["test_eme_initDataTypes.html"]
 scheme = "https"
+
+["test_eme_mediadrm_provisioning_failure.html"]
+run-if = ["os == 'android'"]
+scheme = "https"
+support-files = [
+  "eme_mediadrm_provisioning.sjs",
+  "file_eme_mediadrm_provisioning_failure.html",
+]
 
 ["test_eme_missing_pssh.html"]
 scheme = "https"
@@ -726,7 +734,6 @@ scheme = "https"
 
 ["test_eme_playback.html"]
 skip-if = [
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64'", # Bug 1929444
   "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # bug 1707737
 ]
 
@@ -734,18 +741,16 @@ skip-if = [
 scheme = "https"
 skip-if = [
   "os == 'android'", # bug 1149374
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64'", # Bug 1929444
   "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Bug 1929444
 ]
 
 ["test_eme_pssh_in_moof.html"]
 scheme = "https"
-skip-if = [
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64' && debug", # Bug 1929444
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64' && opt && socketprocess_e10s", # Bug 1929444
-]
 
 ["test_eme_sample_groups_playback.html"]
+scheme = "https"
+
+["test_eme_seig_key_rotation.html"]
 scheme = "https"
 
 ["test_eme_special_key_system.html"]
@@ -759,7 +764,6 @@ scheme = "https"
 tags = "mtg capturestream"
 scheme = "https"
 skip-if = [
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64'", # Bug 1929444
   "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # bug 1707737
 ]
 
@@ -767,7 +771,6 @@ skip-if = [
 tags = "mtg capturestream"
 scheme = "https"
 skip-if = [
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64'", # Bug 1929444
   "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # bug 1707737
 ]
 
@@ -775,7 +778,6 @@ skip-if = [
 scheme = "https"
 skip-if = [
   "os == 'android'", # bug 1149374
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64'", # Bug 1929444
   "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # bug 1707737
   "xorigin",
 ]
@@ -783,7 +785,6 @@ skip-if = [
 ["test_eme_waitingforkey.html"]
 scheme = "https"
 skip-if = [
-  "os == 'mac' && os_version == '14.70' && arch == 'x86_64'", # Bug 1929444
   "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # bug 1707737
   "xorigin",
 ]

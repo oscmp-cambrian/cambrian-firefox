@@ -15,6 +15,8 @@ LICENSE_HEADER = """/* This Source Code Form is subject to the terms of the Mozi
 """
 
 JS_HEADER = """{license}
+/// <reference path="./{element_name}.tagmap.d.ts" />
+
 import {{ html }} from "../vendor/lit.all.mjs";
 import {{ MozLitElement }} from "../lit-utils.mjs";
 
@@ -24,7 +26,7 @@ import {{ MozLitElement }} from "../lit-utils.mjs";
  * @tagname {element_name}
  * @property {{string}} variant - Property description goes here
  */
-export default class {class_name} extends MozLitElement {{
+export class {class_name} extends MozLitElement {{
   static properties = {{
     variant: {{ type: String }},
   }};
@@ -42,6 +44,16 @@ export default class {class_name} extends MozLitElement {{
   }}
 }}
 customElements.define("{element_name}", {class_name});
+"""
+
+TAGMAP_HEADER = """{license}
+import type {{ {class_name} }} from "./{element_name}.mjs";
+
+declare global {{
+  interface HTMLElementTagNameMap {{
+    "{element_name}": {class_name};
+  }}
+}}
 """
 
 STORY_HEADER = """{license}
@@ -74,6 +86,11 @@ def run_mach(command_context, cmd, **kwargs):
     return command_context._mach_context.commands.dispatch(
         cmd, command_context._mach_context, **kwargs
     )
+
+
+def ensure_npm_dependencies(command_context, prefix):
+    if run_mach(command_context, "npm", args=["ls", f"--prefix={prefix}"]):
+        run_mach(command_context, "npm", args=["ci", f"--prefix={prefix}"])
 
 
 def run_npm(command_context, args):
@@ -160,6 +177,15 @@ def addwidget(command_context, names):
             class_name = "".join(p.capitalize() for p in name.split("-"))
             f.write(
                 JS_HEADER.format(
+                    license=LICENSE_HEADER,
+                    element_name=name,
+                    class_name=class_name,
+                )
+            )
+
+        with open(f"{component_dir}/{name}.tagmap.d.ts", "w", newline="\n") as f:
+            f.write(
+                TAGMAP_HEADER.format(
                     license=LICENSE_HEADER,
                     element_name=name,
                     class_name=class_name,
@@ -321,16 +347,7 @@ def buildtokens(command_context, import_figma, remote, fetch_figma, match, impor
     do_remote = remote or fetch_figma
     if (match or import_all or remote) and not do_import:
         raise UserError("--match, --all, and --remote require --import-figma.")
-    if run_mach(
-        command_context,
-        "npm",
-        args=["ls", "--prefix=toolkit/themes/shared/design-system"],
-    ):
-        run_mach(
-            command_context,
-            "npm",
-            args=["ci", "--prefix=toolkit/themes/shared/design-system"],
-        )
+    ensure_npm_dependencies(command_context, "toolkit/themes/shared/design-system")
     if do_import:
         fetch_args = [
             "run",
@@ -363,5 +380,28 @@ def buildtokens(command_context, import_figma, remote, fetch_figma, match, impor
     run_mach(
         command_context,
         "npm",
+        args=[
+            "run",
+            "build-web",
+            "--prefix=toolkit/themes/shared/design-system",
+            "--",
+            "--override=nova",
+        ],
+    )
+    run_mach(
+        command_context,
+        "npm",
+        args=["run", "format-web", "--prefix=toolkit/themes/shared/design-system"],
+    )
+    run_mach(
+        command_context,
+        "npm",
         args=["run", "build", "--prefix=toolkit/themes/shared/design-system"],
+    )
+    stylelint_plugin = "tools/lint/stylelint/stylelint-plugin-mozilla"
+    ensure_npm_dependencies(command_context, stylelint_plugin)
+    run_mach(
+        command_context,
+        "npm",
+        args=["run", "update-docs", f"--prefix={stylelint_plugin}"],
     )

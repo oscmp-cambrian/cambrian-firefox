@@ -12,14 +12,15 @@ Run from a full source checkout, or use the bundled `tests/` directory:
 ```sh
 python3 cambrian/tests/host_overrides_browser.py \
   --firefox /path/to/native/app/firefox \
-  --socket-process on --report /tmp/host-overrides-socket.json
-python3 cambrian/tests/host_overrides_browser.py \
-  --firefox /path/to/native/app/firefox \
-  --socket-process off --report /tmp/host-overrides-parent.json
+  --socket-process parent --report /tmp/host-overrides-parent.json
 ```
 
+Firefox 162 removed the separate socket process. Use the default parent path.
+The legacy on/off options require the old API and are only for 157 comparisons.
+A missing API must never count as a successful legacy mode check.
+
 From an extracted bundle, use `python3 tests/host_overrides_browser.py
---firefox ./app/firefox --socket-process on --report /tmp/overrides.json`.
+--firefox ./app/firefox --socket-process parent --report /tmp/overrides.json`.
 Use the native executable, since the portable launcher intentionally rejects
 profile arguments. The default mapping is `dev-test.invalid=127.0.0.2`; the
 harness edits it during the test. Exit 0 and `passed:true` mean every assertion
@@ -85,7 +86,7 @@ Required checks are performed by the agent/CI: the DNS test covers matching,
 updates/removal, malformed config, address-family rejection, and suppression of
 non-address records. GTests cover immutable socket snapshots, session namespaces,
 private origin attributes, and peer/snapshot/current authorization mismatches.
-Existing TLS regressions and both real-browser matrices are required because
+Existing TLS regressions and the real-browser matrix are required because
 this change affects certificate exceptions and resumed sessions. Record command
 exit status, test summaries, source revision and JSON/log evidence. An optional
 human/owner GUI check can confirm label layout and interactive navigation; it is
@@ -98,5 +99,5 @@ root, then `node cambrian/tests/test_node_tooling.cjs`. The test walks a
 synthetic directory through every installed modern glob in that lockfile. It
 checks discovery and exclusion after a dependency update. Pass a tooling
 directory as an argument to check its independent install, for example
-`node cambrian/tests/test_node_tooling.cjs browser/components/storybook` after
+`node cambrian/tests/test_node_tooling.cjs browser/components/aboutwelcome` after
 running `npm ci` there.

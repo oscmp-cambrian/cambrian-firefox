@@ -356,6 +356,8 @@ void js::FillImmutableFlagsFromCompileOptionsForTopLevel(
 
   flags.setFlag(ImmutableFlags::TreatAsRunOnce, options.isRunOnce);
   flags.setFlag(ImmutableFlags::NoScriptRval, options.noScriptRval);
+  flags.setFlag(ImmutableFlags::AllowRedeclaringExistingLexicalBinding,
+                options.allowRedeclaringExistingLexicalBinding);
 }
 
 void js::FillImmutableFlagsFromCompileOptionsForFunction(
@@ -378,11 +380,15 @@ bool js::CheckCompileOptionsMatch(const ReadOnlyCompileOptions& options,
   bool forceStrict = !!(flags & uint32_t(ImmutableFlags::ForceStrict));
   bool hasNonSyntacticScope =
       !!(flags & uint32_t(ImmutableFlags::HasNonSyntacticScope));
+  bool allowRedeclaringExistingLexicalBinding = !!(
+      flags & uint32_t(ImmutableFlags::AllowRedeclaringExistingLexicalBinding));
   bool noScriptRval = !!(flags & uint32_t(ImmutableFlags::NoScriptRval));
   bool treatAsRunOnce = !!(flags & uint32_t(ImmutableFlags::TreatAsRunOnce));
 
   return options.selfHostingMode == selfHosted &&
          options.noScriptRval == noScriptRval &&
+         options.allowRedeclaringExistingLexicalBinding ==
+             allowRedeclaringExistingLexicalBinding &&
          options.isRunOnce == treatAsRunOnce &&
          options.forceStrictMode() == forceStrict &&
          options.nonSyntacticScope == hasNonSyntacticScope;
@@ -2390,7 +2396,7 @@ void JSScript::relazify(JSRuntime* rt) {
   // interpreter trampoline which supports lazy scripts.
   MOZ_ASSERT_IF(jit::HasJitBackend(), isUsingInterpreterTrampoline(rt));
 
-  realm()->removeFromCompileQueue(this);
+  realm()->jitRealm().removeFromCompileQueue(this);
 
   // Without bytecode, the script counts are invalid so destroy them if they
   // still exist.
@@ -2429,6 +2435,12 @@ bool SharedImmutableScriptData::shareScriptData(
     FrontendContext* fc, RefPtr<SharedImmutableScriptData>& sisd) {
   MOZ_ASSERT(sisd);
   MOZ_ASSERT(sisd->refCount() == 1);
+
+  if (!fc->hasScriptDataTableHolder()) {
+    // If the FrontendContext is created with shareScriptData==false option,
+    // do nothing and let the compiled stencil hold the only reference.
+    return true;
+  }
 
   SharedImmutableScriptData* data = sisd.get();
 
@@ -3493,6 +3505,12 @@ void JSScript::updateJitCodeRaw(JSRuntime* rt) {
             setJitCodeRaw(ptr->value()->raw());
             usingEntryTrampoline = true;
           }
+          // We're running with emitInterpreterEntryTrampoline on, and the map
+          // exists: Assert that this script has a trampoline.
+          // Dying scripts may already have been removed from the map.
+          MOZ_ASSERT_IF(!JS::RuntimeHeapIsBusy() &&
+                            !gc::IsAboutToBeFinalizedUnbarriered(this),
+                        usingEntryTrampoline);
         }
       }
     }
@@ -3993,10 +4011,10 @@ JS::ubi::Base::Size JS::ubi::Concrete<BaseScript>::size(
     size += allocSitesSize;
 
     size_t baselineSize = 0;
-    jit::AddSizeOfBaselineData(script, mallocSizeOf, &baselineSize);
+    jit::AddSizeOfBaselineData(script, &baselineSize);
     size += baselineSize;
 
-    size += jit::SizeOfIonData(script, mallocSizeOf);
+    size += jit::SizeOfIonData(script);
   }
 
   MOZ_ASSERT(size > 0);

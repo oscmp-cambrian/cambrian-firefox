@@ -5,6 +5,7 @@
 #ifndef nsHtml5String_h
 #define nsHtml5String_h
 
+#include "mozilla/fallible.h"
 #include "nsAtom.h"
 #include "nsString.h"
 
@@ -132,7 +133,22 @@ class nsHtml5String final {
 
   bool LowerCaseEqualsASCII(const char* aLowerCaseLiteral) const;
 
+  template <size_t N>
+  bool LowerCaseEqualsASCII(const char (&aLowerCaseLiteral)[N]) const {
+    constexpr size_t length = N - 1;
+    return Length() == length &&
+           !nsCharTraits<char16_t>::compareLowerCaseToASCII(
+               AsPtr(), aLowerCaseLiteral, length);
+  }
+
   bool EqualsASCII(const char* aLiteral) const;
+
+  template <size_t N>
+  bool EqualsASCII(const char (&aLiteral)[N]) const {
+    constexpr size_t length = N - 1;
+    return Length() == length &&
+           !nsCharTraits<char16_t>::compareASCII(AsPtr(), aLiteral, length);
+  }
 
   bool LowerCaseStartsWithASCII(const char* aLowerCaseLiteral) const;
 
@@ -144,6 +160,10 @@ class nsHtml5String final {
 
   static nsHtml5String FromBuffer(char16_t* aBuffer, int32_t aLength,
                                   nsHtml5TreeBuilder* aTreeBuilder);
+
+  // Returns a logically null string on allocation failure.
+  static nsHtml5String FromBuffer(const char16_t* aBuffer, int32_t aLength,
+                                  const mozilla::fallible_t&);
 
   static nsHtml5String FromLiteral(const char* aLiteral);
 

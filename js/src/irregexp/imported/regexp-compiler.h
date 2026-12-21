@@ -21,6 +21,15 @@ class Diagnostics;
 class DynamicBitSet;
 class SpecialLoopState;
 
+class NonAssertingLabel : public Label {
+ public:
+  explicit NonAssertingLabel(Compiler* compiler) : compiler_(compiler) {}
+  ~NonAssertingLabel();
+
+ private:
+  Compiler* compiler_;
+};
+
 namespace compiler_constants {
 
 // The '2' variant is has inclusive from and exclusive to.
@@ -392,11 +401,7 @@ class Trace {
   bool GetStoredPosition(int reg, int* cp_offset) const;
   // These set methods and AdvanceCurrentPositionInTrace should be used only on
   // new traces - the intention is that traces are immutable after creation.
-  void add_action(ActionNode* new_action) {
-    DCHECK(action_ == nullptr);  // Otherwise we lose an action.
-    action_ = new_action;
-    flags_ = HasAnyActionsField::update(flags_, true);
-  }
+  void add_action(ActionNode* new_action);
   // Clears any inherited parked-position grant; see parked_grant() for when
   // an alternative must do this.
   void reset_parked_grant() {
@@ -499,7 +504,8 @@ class Trace {
 // regexp).
 class SpecialLoopState {
  public:
-  explicit SpecialLoopState(bool not_at_start, ChoiceNode* loop_choice_node);
+  SpecialLoopState(Compiler* compiler, bool not_at_start,
+                   ChoiceNode* loop_choice_node);
 
   void BindStepLabel(RegExpMacroAssembler* macro_assembler);
   void BindLoopTopLabel(RegExpMacroAssembler* macro_assembler);
@@ -510,8 +516,8 @@ class SpecialLoopState {
  private:
   // Step backwards (fixed length greed loop) or forwards (non-greedy
   // omnivourous loop.
-  Label step_label_;
-  Label loop_top_label_;
+  NonAssertingLabel step_label_;
+  NonAssertingLabel loop_top_label_;
   ChoiceNode* loop_choice_node_;
   Trace backtrack_trace_;
 };
@@ -528,8 +534,7 @@ struct PreloadState {
 // Analysis performs assertion propagation and computes eats_at_least_ values.
 // See the comments on AssertionPropagator and EatsAtLeastPropagator for more
 // details.
-Error AnalyzeRegExp(Isolate* isolate, bool is_one_byte, Flags flags,
-                    Node* node);
+Error AnalyzeRegExp(Isolate* isolate, bool is_one_byte, Node* node);
 
 class FrequencyCollator {
  public:
@@ -544,6 +549,11 @@ class FrequencyCollator {
     frequencies_[index].Increment();
     total_samples_++;
   }
+
+  // Replaces the sampled frequencies with a static table of typical subject
+  // string frequencies, so that generated code does not depend on the subject
+  // (see --regexp-static-frequencies).
+  void UseStaticFrequencies();
 
   // Does not measure in percent, but rather per-128 (the table size from the
   // regexp macro assembler).
@@ -563,6 +573,7 @@ class FrequencyCollator {
         : counter_(0), character_(character) {}
 
     void Increment() { counter_++; }
+    void Add(int n) { counter_ += n; }
     int counter() { return counter_; }
     int character() { return character_; }
 
@@ -630,22 +641,16 @@ class V8_EXPORT_PRIVATE Compiler {
   // - Wrapping the body of the regexp in capture 0.
   // - Inserting the implicit .* before/after the regexp if necessary.
   // - If the input is a one-byte string, filtering out nodes that can't match.
-  // - Fixing up regexp matches that start within a surrogate pair.
   Node* PreprocessRegExp(CompileData* data, bool is_one_byte);
-
-  // If the regexp matching starts within a surrogate pair, step back to the
-  // lead surrogate and start matching from there.
-  Node* OptionallyStepBackToLeadSurrogate(Node* on_success);
 
   struct WorkItem {
     Node* node;
-    Flags flags;
   };
 
   inline void AddWork(Node* node) {
     if (!node->on_work_list() && !node->label()->is_bound()) {
       node->set_on_work_list(true);
-      work_list_->push_back({node, flags()});
+      work_list_->push_back({node});
     }
   }
 

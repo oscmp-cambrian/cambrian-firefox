@@ -239,10 +239,11 @@ newtab-empty-section-topstories-generic = You’ve caught up. Check back later f
 
 newtab-discovery-empty-section-topstories-header = You are caught up!
 newtab-discovery-empty-section-topstories-content = Check back later for more stories.
-newtab-discovery-empty-section-topstories-try-again-button = Try Again
+newtab-discovery-empty-section-topstories-try-again-button = Try again
 newtab-discovery-empty-section-topstories-loading = Loading…
-# Displays when a layout in a section took too long to fetch articles.
-newtab-discovery-empty-section-topstories-timed-out = Oops! We almost loaded this section, but not quite.
+# Headline and body shown when stories fail to load, for example when offline or the server can’t be reached.
+newtab-discovery-empty-section-topstories-unavailable-header = Stories aren’t available right now
+newtab-discovery-empty-section-topstories-unavailable-body = Check your connection or try again later.
 
 ## Strings for the story cards carousel
 
@@ -322,16 +323,29 @@ newtab-custom-widget-timer-toggle =
   .label = Timer
 newtab-custom-widget-clock-toggle =
   .label = Clock
-newtab-custom-widget-sports-toggle2 =
-  .label = Sports
 newtab-custom-widget-privacy-toggle =
   .label = Privacy
-newtab-custom-widget-stocks-toggle =
-  .label = Stocks
+# Crossword is a widget on New Tab that shows a daily crossword puzzle.
+newtab-custom-widget-crossword-toggle =
+  .label = Crossword
+# Finance is a widget on New Tab that shows stock ticker prices.
+newtab-custom-widget-stocks-toggle2 =
+  .label = Finance
 newtab-custom-widget-picture-toggle =
   .label = Picture of the day
-newtab-custom-widget-recent-searches-toggle =
-  .label = Recent searches
+newtab-custom-widget-search-toggle =
+  .label = Search
+newtab-custom-widget-horoscopes-toggle =
+  .label = Horoscopes
+# Travel (noun) is a widget on New Tab for searching hotels, flights
+# and car rentals.
+newtab-custom-widget-travel-toggle =
+  .label = Travel
+# Solitaire is a widget on New Tab where you can play solitaire, a card game
+# for one player, also known as patience.
+# Game displays within an iframe with name “Yahoo Solitaire”
+newtab-custom-widget-solitaire-toggle =
+  .label = Solitaire
 newtab-custom-widget-section-title = Widgets
 newtab-custom-widget-section-toggle =
     .label = Widgets
@@ -380,6 +394,9 @@ newtab-wallpaper-add-an-image = Add an image
 newtab-wallpaper-custom-color = Choose a color
 newtab-wallpaper-toggle-title =
     .label = Wallpapers
+# Label for the grid of wallpaper categories in the customize panel
+newtab-wallpaper-category-list =
+    .aria-label = Wallpaper categories
 # Variables
 #   $file_size (number) - The number of the maximum image file size (in MB) that may be uploaded
 newtab-wallpaper-error-max-file-size = The image exceeded the file size limit of { $file_size }MB. Please try uploading a smaller file.
@@ -527,6 +544,10 @@ newtab-wallpaper-firefox-peak-dark = A fox’s face at the left edge, on a dark 
 newtab-wallpaper-firefox-peak-light = A fox’s face at the left edge, on a light background
 newtab-wallpaper-firefox-sky-dark = Dark purple hills under a night sky
 newtab-wallpaper-firefox-sky-light = Light hills under a soft sky
+# “Wrexham AFC” is the name of a football club. Use the name the club is known
+# by in your language, if it has one: in Welsh, “CPD Wrecsam”.
+# "crest" refers to the football club's logo (team badge).
+newtab-wallpaper-firefox-wrexham = The Wrexham AFC crest on a red background
 
 # Variables
 #   $author_string (String) - The name of the creator of the photo.
@@ -553,33 +574,43 @@ newtab-weather-see-forecast-description =
 # Variables:
 #   $provider (string) - Service provider for weather data
 newtab-weather-sponsored = { $provider } ∙ Sponsored
-newtab-weather-menu-change-location = Change location
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-weather-widget-open-menu-button =
+    .title = Open weather menu
+    .aria-label = Open weather menu
+newtab-weather-menu-change-location = Change Location
 newtab-weather-change-location-search-input-placeholder =
     .placeholder = Search location
     .aria-label = Search location
-newtab-weather-cancel-input =
-    .title = Cancel
-    .aria-label = Cancel
+# "Back" is an icon-only button next to the location search field that returns to the widget.
+newtab-weather-search-back-button =
+    .title = Back
+    .aria-label = Back
+# Screen reader label for the dropdown below the location search field that
+# lists matching locations as the user types.
+newtab-weather-location-search-results =
+    .aria-label = Location suggestions
 # "Current" refers to the user's physical/geographic location detected via geolocation.
 newtab-weather-change-location-search-use-current =
     .label = Use current location
-newtab-weather-menu-weather-display = Weather display
+newtab-weather-menu-weather-display = Weather Display
 newtab-weather-todays-forecast = Today’s forecast
 newtab-weather-see-full-forecast = See full forecast
 # Display options are:
 # - Simple: Displays a current weather condition icon and the current temperature
 # - Detailed: Include simple information plus a short text summary: e.g. "Mostly cloudy"
 newtab-weather-menu-weather-display-option-simple = Simple
-newtab-weather-menu-change-weather-display-simple = Switch to simple view
+newtab-weather-menu-change-weather-display-simple = Switch to Simple View
 newtab-weather-menu-weather-display-option-detailed = Detailed
-newtab-weather-menu-change-weather-display-detailed = Switch to detailed view
-newtab-weather-menu-temperature-units = Temperature units
+newtab-weather-menu-change-weather-display-detailed = Switch to Detailed View
+newtab-weather-menu-temperature-units = Temperature Units
 newtab-weather-menu-temperature-option-fahrenheit = Fahrenheit
 newtab-weather-menu-temperature-option-celsius = Celsius
 newtab-weather-menu-change-temperature-units-fahrenheit = Switch to Fahrenheit
 newtab-weather-menu-change-temperature-units-celsius = Switch to Celsius
-newtab-weather-menu-learn-more = Learn more
-newtab-weather-menu-detect-my-location = Detect my location
+newtab-weather-menu-learn-more = Learn More
+newtab-weather-menu-detect-my-location = Detect My Location
 # This message is shown if user is working offline
 newtab-weather-error-not-available = Weather data is not available right now.
 newtab-weather-opt-in-see-weather = Do you want to see the weather for your location?
@@ -742,6 +773,7 @@ newtab-download-mobile-highlight-image =
     .aria-label = QR code to download { -brand-product-name } for mobile
 
 ## Strings for reporting issues with ads and content
+## Preceded by "Why are you reporting this?"
 
 newtab-report-content-why-reporting-this =
   .label = Why are you reporting this?
@@ -751,6 +783,12 @@ newtab-report-ads-reason-inappropriate =
   .label = It’s inappropriate
 newtab-report-ads-reason-seen-it-too-many-times =
   .label = I’ve seen it too many times
+newtab-report-ads-reason-scam =
+  .label = Scam or fraudulent
+newtab-report-ads-reason-misleading =
+  .label = Misleading or false claims
+newtab-report-ads-reason-offensive =
+  .label = Offensive or inappropriate
 newtab-report-content-wrong-category =
   .label = Wrong category
 newtab-report-content-outdated =
@@ -784,8 +822,8 @@ newtab-section-toast-block =
 ## Strings for task / to-do list productivity widget
 
 newtab-widget-section-title = Widgets
-newtab-widget-menu-hide = Hide widget
-newtab-widget-menu-change-size = Change size
+newtab-widget-menu-hide = Hide Widget
+newtab-widget-menu-change-size = Change Size
 # Parent label for a submenu in the widget menu that reorders the widget
 # among its siblings. "Left" and "Right" appear as items inside this submenu.
 newtab-widget-menu-move = Move
@@ -795,6 +833,12 @@ newtab-widget-menu-move-left = Left
 # Submenu item under "Move"; moves the widget one position to the right.
 # RTL locales should translate this as "Left".
 newtab-widget-menu-move-right = Right
+# Submenu item under "Move"; pins the widget to Home, the New Tab space the
+# page opens on.
+newtab-widget-menu-move-to-home = Home
+# Submenu item under "Move"; moves the widget from Home back to the Widgets
+# space, the New Tab space that holds every widget not pinned to Home.
+newtab-widget-menu-move-to-widgets = Widgets
 newtab-widget-size-small = Small
 newtab-widget-size-medium = Medium
 newtab-widget-size-large = Large
@@ -819,9 +863,9 @@ newtab-widget-section-menu-button =
 newtab-widget-add-widgets-button =
     .aria-label = Add widget
     .title = Add widget
-newtab-widget-section-menu-manage = Manage widgets
-newtab-widget-section-menu-hide-all = Hide widgets
-newtab-widget-section-menu-learn-more = Learn more
+newtab-widget-section-menu-manage = Manage Widgets
+newtab-widget-section-menu-hide-all = Hide Widgets
+newtab-widget-section-menu-learn-more = Learn More
 newtab-widget-section-feedback = Tell us what you think
 # Button shown when additional widgets are hidden beyond the
 # first row, allowing users to show them.
@@ -831,6 +875,10 @@ newtab-widget-section-show-more =
 # allowing users to collapse it back to one row.
 newtab-widget-section-show-less =
     .label = Show fewer widgets
+# Shown in place of a widget's content when the widget could not be loaded.
+# The widget's name is shown and read out separately, just before this message,
+# so this message names no widget.
+newtab-widget-error-not-available = Widget unavailable. Check back later.
 newtab-widget-lists-name-default = Checklist
 newtab-widget-lists-name-label-default =
     .label = Task list
@@ -860,25 +908,21 @@ newtab-widget-lists-completed-list = Completed ({ $number })
 newtab-widget-lists-celebration-headline = Good work
 newtab-widget-lists-celebration-subhead = All clear
 newtab-widget-task-list-menu-copy = Copy
-newtab-widget-lists-menu-edit = Edit list name
+newtab-widget-lists-menu-edit = Edit List Name
 newtab-widget-lists-menu-edit2 =
     .aria-label = Edit list name
-newtab-widget-lists-menu-create = Create a new list
-newtab-widget-lists-menu-delete = Delete this list
-newtab-widget-lists-menu-copy = Copy list to clipboard
-newtab-widget-lists-menu-learn-more = Learn more
-# "Change" is a verb here: the button switches which list is shown
-newtab-widget-lists-change-list =
-    .title = Change list
-    .aria-label = Change list
+newtab-widget-lists-menu-create = Create a New List
+newtab-widget-lists-menu-delete = Delete This List
+newtab-widget-lists-menu-copy = Copy List to Clipboard
+newtab-widget-lists-menu-learn-more = Learn More
 newtab-widget-lists-button-add-item = Add an item
 newtab-widget-lists-input-add-an-item2 =
     .placeholder = Add an item
     .aria-label = Add an item
 newtab-widget-lists-input-error = Please include text to add an item.
 newtab-widget-lists-input-menu-open-link = Open link
-newtab-widget-lists-input-menu-move-up = Move up
-newtab-widget-lists-input-menu-move-down = Move down
+newtab-widget-lists-input-menu-move-up = Move Up
+newtab-widget-lists-input-menu-move-down = Move Down
 newtab-widget-lists-input-menu-delete = Delete
 newtab-widget-lists-input-menu-edit = Edit
 newtab-widget-lists-input-menu-edit2 =
@@ -886,9 +930,12 @@ newtab-widget-lists-input-menu-edit2 =
 newtab-widget-lists-edit-clear =
     .aria-label = Cancel
     .title = Cancel
-# Lists is a noun, as in "options for the lists"
-newtab-widget-lists-menu-button =
-    .aria-label = Lists options
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+# Lists is a noun, as in "the menu for your lists".
+newtab-widget-lists-open-menu-button =
+    .title = Open lists menu
+    .aria-label = Open lists menu
 
 # the + symbol emphasises the functionality of adding a new list
 newtab-widget-lists-dropdown-create =
@@ -911,295 +958,22 @@ newtab-widget-timer-label-pause =
     .label = Pause
 newtab-widget-timer-reset =
     .title = Reset
-newtab-widget-timer-menu-notifications = Turn off notifications
-newtab-widget-timer-menu-notifications-on = Turn on notifications
-newtab-widget-timer-menu-learn-more = Learn more
-newtab-widget-timer-menu-button =
-    .aria-label = Timer options
+newtab-widget-timer-menu-notifications = Turn Off Notifications
+newtab-widget-timer-menu-notifications-on = Turn On Notifications
+newtab-widget-timer-menu-learn-more = Learn More
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-widget-timer-open-menu-button =
+    .title = Open timer menu
+    .aria-label = Open timer menu
 
-## Sports widget
+## Crossword widget
 
-newtab-sports-widget-menu-follow-teams = Follow teams
-newtab-sports-widget-menu-view-schedule = View schedule
-newtab-sports-widget-menu-view-upcoming = View upcoming
-newtab-sports-widget-menu-view-results = View results
-# Milestone dates (e.g. group stage, semifinals, etc.). Refers to calendar dates.
-newtab-sports-widget-menu-key-dates = Key dates
-newtab-sports-widget-menu-learn-more = Learn more
-
-# “Keep tabs on” is an informal expression meaning to stay updated on, stay informed on, or regularly follow something (in this case, World Cup matches and updates).
-newtab-sports-widget-keep-tabs = Keep tabs on the World Cup
-newtab-sports-widget-get-updates = Get live match updates and more.
-newtab-sports-widget-view-matches =
-    .label = View matches
-newtab-sports-widget-follow-teams =
-    .label = Follow teams
-
-# Variables:
-#   $number (number) - Maximum number of teams a user can choose to follow in the team selection state
-newtab-sports-widget-follow-teams-title =
-    { $number ->
-        *[other] Follow up to { $number } teams
-    }
-newtab-sports-widget-choose-wallpaper =
-    .label = Choose a wallpaper
-newtab-sports-widget-skip = Skip
-newtab-sports-widget-search-country =
-    .placeholder = Search country
-    .aria-label = Search country
-newtab-sports-widget-cancel = Cancel
-newtab-sports-widget-back-button =
-    .aria-label = Back
-newtab-sports-widget-done-button =
-    .label = Done
-# Shown in the follow-teams list for a team that has been knocked out of the tournament.
-# Variables:
-#   $teamName (string) - the localized team name (e.g. "Canada").
-newtab-sports-widget-team-name-eliminated = { $teamName } (eliminated)
-newtab-sports-widget-view-all =
-    .label = View all
-newtab-sports-widget-show-less =
-    .label = Show less
-# Toggle that filters the list of teams the user follows
-newtab-sports-widget-followed-only-toggle =
-    .label = Only followed teams
-# Status shown when more matches are being fetched.
-newtab-sports-widget-loading-more = Loading more matches…
-
-## Sports widget live-games pagination. Shown when 2+ matches are live at the same time
-
-# arrow button that goes to the previous page of live matches.
-newtab-sports-widget-pagination-previous =
-    .aria-label = Previous
-    .title = Previous
-# arrow button that goes to the next page of live matches.
-newtab-sports-widget-pagination-next =
-    .aria-label = Next
-    .title = Next
-# Dot indicator that jumps directly to a given live match.
-# $index (number) - 1-based position of this dot in the list.
-# $total (number) - Total number of live matches.
-newtab-sports-widget-pagination-dot =
-    .aria-label = Live match { $index } of { $total }
-    .title = Live match { $index } of { $total }
-
-## Watch live stream dialog
-## Shown when the user clicks the “Watch live” button on a live match.
-## Lists available streaming services where the match can be watched.
-
-# Watch is a verb (as in watch matches online).
-newtab-sports-widget-watch =
-    .label = Watch
-    .title = Watch live
-
-# Watch is a verb (as in watch matches online).
-newtab-sports-widget-watch-icon =
-    .aria-label = Watch live
-    .title = Watch live
-
-newtab-sports-widget-watch-dialog-close =
-    .aria-label = Close
-    .title = Close
-
-# Tag: user can watch without paying (sign-in may still be required).
-newtab-sports-widget-watch-stream-free = Free
-
-# Tag: user can start watching via a trial; continued access may require payment after it ends.
-newtab-sports-widget-watch-stream-free-trial = Free trial
-
-# Tag: provider offers both a no-cost or trial path and a paid path.
-newtab-sports-widget-watch-stream-free-paid = Free and paid
-
-# Tag: user must pay to watch (subscription, TV provider, premium plan, or add-on).
-newtab-sports-widget-watch-stream-paid = Paid
-
-# Note: provider only streams some matches, not the full tournament.
-newtab-sports-widget-watch-stream-select-games-only = Select games only
-
-# Heading for the list of streaming services available in the user’s country/region.
-newtab-sports-widget-watch-available-region = Available in your region
-
-# Heading for the list of streaming services available outside the user’s country/region.
-newtab-sports-widget-watch-available-other-regions = Other regions
-
-# Button that opens the provider’s stream page in a new tab.
-newtab-sports-widget-watch-play =
-    .aria-label = Open stream
-    .title = Open stream
-
-##
-
-# The "LIVE" string is meant to be uppercase in English, but other languages and locales may vary in how they handle this.
-newtab-sports-widget-live = LIVE
-newtab-custom-widget-live-refresh =
-    .title = Refresh scores
-    .aria-label = Refresh scores
-# Milestone dates (e.g. group stage, semifinals, etc.). Refers to calendar dates.
-newtab-sports-widget-key-dates = Key dates
-newtab-sports-widget-upcoming = Upcoming
-# Used for a match currently ongoing
-newtab-sports-widget-now = Now
-newtab-sports-widget-results = Results
-newtab-sports-widget-round-32 = Round of 32
-newtab-sports-widget-round-16 = Round of 16
-newtab-sports-widget-quarter-finals = Quarter-finals
-newtab-sports-widget-semi-finals = Semi-finals
-newtab-sports-widget-bronze-finals = Bronze Final
-# Final is the final match for 1st place.
-newtab-sports-widget-final = Final
-
-## Labels for the 12 World Cup group-stage groups (Group A through Group L).
-## Each team is assigned to one of these groups during the World Cup tournament group stage.
-
-newtab-sports-widget-group-stage = Group Stage
-newtab-sports-widget-group-a = Group A
-newtab-sports-widget-group-b = Group B
-newtab-sports-widget-group-c = Group C
-newtab-sports-widget-group-d = Group D
-newtab-sports-widget-group-e = Group E
-newtab-sports-widget-group-f = Group F
-newtab-sports-widget-group-g = Group G
-newtab-sports-widget-group-h = Group H
-newtab-sports-widget-group-i = Group I
-newtab-sports-widget-group-j = Group J
-newtab-sports-widget-group-k = Group K
-newtab-sports-widget-group-l = Group L
-
-##
-
-# Variables:
-#   $start (Date) - Start date of a tournament stage
-#   $end (Date) - End date of a tournament stage
-newtab-sports-widget-key-date-range = { DATETIME($start, month: "short", day: "numeric") } – { DATETIME($end, month: "short", day: "numeric") }
-
-# Variables:
-#   $date (Date) - Date of a single tournament event
-newtab-sports-widget-key-date = { DATETIME($date, month: "short", day: "numeric") }
-
-newtab-sports-widget-delayed = Delayed
-newtab-sports-widget-postponed = Postponed
-newtab-sports-widget-suspended = Suspended
-newtab-sports-widget-cancelled = Cancelled
-
-newtab-sports-widget-information = Information about the match
-newtab-sports-widget-no-live-data = Live match data isn’t updating right now
-newtab-sports-widget-view-results-link = View results
-
-newtab-sports-widget-third-place = Third place
-# Runner-up is the team in 2nd place.
-newtab-sports-widget-runner-up = Runner-up
-newtab-sports-widget-champions = Champions
-newtab-sports-widget-world-cup-champions = 2026 World Cup Champions
-# Compact champions label for the medium-size widget result card; the larger
-# card uses newtab-sports-widget-world-cup-champions.
-newtab-sports-widget-world-cup-champions-short = 2026 Champions
-
-# Variables:
-#   $date (Date) - The match start time
-newtab-sports-widget-match-time = { DATETIME($date, hour: "2-digit", minute: "2-digit") }
-newtab-sports-widget-match-full-time = Full time
-newtab-sports-widget-match-halftime = Halftime
-newtab-sports-widget-match-extra-time = Extra time
-newtab-sports-widget-match-penalties = Penalties
-# Separator shown between two teams in a placeholder match row when no upcoming
-# match details are available yet.
-newtab-sports-widget-match-vs = vs
-# Note shown in the Upcoming tab when no match details are available yet.
-newtab-sports-widget-no-upcoming-matches = Stay tuned for upcoming match details
-
-## Accessible labels for match rows in the sports widget. These are read by
-## screen readers to announce the match details and status.
-## Variables shared by all messages in this group:
-##   $homeTeam (String) - The full name of the home team (e.g. "Mexico")
-##   $awayTeam (String) - The full name of the away team (e.g. "Russia")
-
-# A finished match row (regular full-time result).
-# Variables:
-#   $homeScore (number) - The home team's regular-time score
-#   $awayScore (number) - The away team's regular-time score
-newtab-sports-widget-match-aria-label-results =
-    .aria-label = { $homeTeam }, { $homeScore } versus { $awayTeam }, { $awayScore }
-
-# A finished match row that went to a penalty shootout.
-# Parenthesized values are the shootout score.
-# Variables:
-#   $homeScore (number) - The home team's regular-time score
-#   $awayScore (number) - The away team's regular-time score
-#   $homePenalty (number) - The home team's penalty shootout score
-#   $awayPenalty (number) - The away team's penalty shootout score
-newtab-sports-widget-match-aria-label-results-penalties =
-    .aria-label = { $homeTeam }, { $homeScore } ({ $homePenalty }) versus { $awayTeam }, { $awayScore } ({ $awayPenalty })
-
-# A match that is currently in progress.
-# Variables:
-#   $homeScore (number) - The home team's current score
-#   $awayScore (number) - The away team's current score
-newtab-sports-widget-match-aria-label-now =
-    .aria-label = Live: { $homeTeam }, { $homeScore } versus { $awayTeam }, { $awayScore }
-
-# An upcoming scheduled match row. Announces kickoff time and date.
-# Variables:
-#   $date (Date) - The scheduled kickoff date/time
-newtab-sports-widget-match-aria-label-upcoming =
-    .aria-label = { $homeTeam } vs. { $awayTeam }, { DATETIME($date, hour: "numeric", minute: "numeric") }, { DATETIME($date, day: "numeric", month: "long") }
-
-# An upcoming match row whose status is "delayed".
-newtab-sports-widget-match-aria-label-upcoming-delayed =
-    .aria-label = { $homeTeam } vs. { $awayTeam }, delayed
-
-# An upcoming match row whose status is "postponed".
-newtab-sports-widget-match-aria-label-upcoming-postponed =
-    .aria-label = { $homeTeam } vs. { $awayTeam }, postponed
-
-# An upcoming match row whose status is "suspended".
-newtab-sports-widget-match-aria-label-upcoming-suspended =
-    .aria-label = { $homeTeam } vs. { $awayTeam }, suspended
-
-# An upcoming match row whose status is "cancelled".
-newtab-sports-widget-match-aria-label-upcoming-cancelled =
-    .aria-label = { $homeTeam } vs. { $awayTeam }, cancelled
-
-## Sports widget — team names (FIFA country codes)
-## Only includes names not adequately covered by standard country-code
-## internationalization tooling.
-
-newtab-sports-widget-team-name-label-bih =
-    .label = Bosnia and Herzegovina
-newtab-sports-widget-team-name-label-civ =
-    .label = Ivory Coast
-newtab-sports-widget-team-name-label-cod =
-    .label = DR Congo
-newtab-sports-widget-team-name-label-eng =
-    .label = England
-newtab-sports-widget-team-name-label-sco =
-    .label = Scotland
-
-# Placeholder used in a match row's aria-label for an undecided team (shown visually as "--").
-newtab-sports-widget-team-tbd = To be determined
-
-## Sports widget OMC messages
-## Shown as on-screen messages promoting the Sports widget and World Cup wallpapers.
-
-newtab-sports-widget-message-wallpapers-title = Kick off the World Cup with new wallpapers
-newtab-sports-widget-message-wallpapers-body = Bring some match-day energy to your browser for the tournament.
-newtab-sports-widget-message-wallpapers-cta = Choose wallpaper
-newtab-sports-widget-message-wallpapers-semifinals-title = Get a new wallpaper for the semi-finals
-newtab-sports-widget-message-wallpapers-semifinals-body = Set the stage for the World Cup’s biggest matches.
-newtab-sports-widget-message-add-widgets-cta =
-    .label = Add widgets
-newtab-sports-widget-message-day-in-play-title = Keep your day in play with { -brand-product-name } widgets
-newtab-sports-widget-message-day-in-play-body = Follow the World Cup, stay on task, track time around the globe, and more.
-newtab-sports-widget-message-explore-widgets-cta =
-    .label = Explore widgets
-
-## Survey prompts shown after the World Cup to gather feedback on the widgets experience.
-
-newtab-sports-widget-message-survey-title = Help us make widgets better
-newtab-sports-widget-message-survey-body = That’s a wrap on the World Cup. Share your feedback on the experience.
-newtab-sports-widget-message-survey-widget-title = How was the World Cup widget?
-newtab-sports-widget-message-survey-widget-body = Share your feedback to help us improve future widgets. Then, try the new one in your lineup.
-newtab-sports-widget-message-survey-cta =
-    .label = Take survey
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-crossword-widget-open-menu-button =
+    .title = Open crossword menu
+    .aria-label = Open crossword menu
 
 ## Strings introduced by the Nova redesign of the Timer widget
 
@@ -1286,24 +1060,45 @@ newtab-activation-window-message-customization-focus-primary-button =
 newtab-activation-window-message-values-focus-header = This space plays by your rules
 newtab-activation-window-message-values-focus-message = { -brand-product-name } lets you browse the way you like, with a more personal way to start your day online. Make { -brand-product-name } your own.
 
+## Strings for the New Tab customization callout shown at the Nova launch.
+
+# "Put your finishing touch on" means to add the last, personal detail that
+# makes something yours. The call to action is to open the New Tab
+# customization panel and pick a theme or wallpaper.
+newtab-nova-customization-callout-header = Put your finishing touch on { -brand-product-name }
+newtab-nova-customization-callout-message = Explore light or dark themes and wallpapers that make the new { -brand-product-name } feel more like yours.
+newtab-nova-customization-callout-primary-button =
+    .label = Choose your look
+
 ## Strings for the Clock widget
 
-newtab-clock-widget-menu-learn-more = Learn more
-newtab-clock-widget-menu-edit = Edit clocks
-newtab-clock-widget-menu-switch-to-12h = Switch to 12-hour format
-newtab-clock-widget-menu-switch-to-24h = Switch to 24-hour format
+newtab-clock-widget-menu-learn-more = Learn More
+newtab-clock-widget-menu-edit = Edit Clocks
+newtab-clock-widget-menu-switch-to-12h = Switch to 12-Hour Format
+newtab-clock-widget-menu-switch-to-24h = Switch to 24-Hour Format
 newtab-clock-widget-label-your-clocks = Your clocks
-newtab-clock-widget-search-location-input =
-    .label = Location
+# "Back" is an icon-only button next to the city search field form that returns to the list of clocks.
+newtab-clock-widget-search-back-button =
+    .title = Back
+    .aria-label = Back
+newtab-clock-widget-search-location-input2 =
     .placeholder = Search for a city
     .aria-label = Search for a city
 # "Nickname (optional)" refers to a custom, user-defined label for a saved location
 # (e.g., "Home", "Office", or "School") to make it easier to recognize.
 # Not to be translated as a legal name, username, or alias used for identity verification.
-newtab-clock-widget-input-nickname =
+# The description counts down as the user types.
+# Variables:
+#   $count (number) - How many more characters the nickname can have.
+newtab-clock-widget-input-nickname2 =
     .label = Nickname (optional)
     .placeholder = Add a nickname
     .aria-label = Nickname (optional)
+    .description =
+        { $count ->
+            [one] { $count } character left
+           *[other] { $count } characters left
+        }
 # "Add new clock" is an icon-only button in the widget toolbar — the
 # attributes are consumed as tooltip/screen-reader label only. The button
 # never renders visible text.
@@ -1364,12 +1159,11 @@ newtab-clock-widget-custom-zone-results =
 newtab-clock-widget-custom-zone-no-results = No matching time zones
 # Returns from the custom clock form back to the city search.
 newtab-clock-widget-custom-back = Back
-# "Open menu for clock" is an icon-only button in the widget toolbar — the
-# attributes are consumed as tooltip/screen-reader label only. The button
-# never renders visible text.
-newtab-clock-widget-menu-button =
-    .title = Open menu for clock
-    .aria-label = Open menu for clock
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-clock-widget-open-menu-button =
+    .title = Open clock menu
+    .aria-label = Open clock menu
 # $nickname (String) - The user-defined nickname for a saved clock location (e.g., "Home", "Office").
 newtab-clock-widget-label-nickname-with-value = Nickname: { $nickname }
 
@@ -1497,47 +1291,14 @@ home-prefs-stories-header2 =
 home-prefs-widgets-header =
     .label = Widgets
 
-# Lists is a widget on New Tab, similar to a to-do widget
-home-prefs-lists-header =
-    .label = Lists
-
-# Timer is a widget on New Tab, similar to the Pomodoro timer.
-home-prefs-timer-header =
-    .label = Timer
-
-# Sports is a widget on New Tab showing sports scores and schedules.
-home-prefs-sports-widget-header =
-    .label = Sports
-
-# Clock is a widget on New Tab that displays time zones around the world.
-home-prefs-clocks-header =
-    .label = Clock
-
-# Privacy is a widget on New Tab that shows tracking protection activity.
-home-prefs-privacy-header =
-    .label = Privacy
-
-# Crossword is a widget on New Tab that shows a daily crossword puzzle.
-home-prefs-crossword-widget-header =
-    .label = Crossword
-
-# Stocks is a widget on New Tab that shows stock ticker prices.
-home-prefs-stocks-header =
-    .label = Stocks
-
-# Picture of the day is a widget on New Tab that shows a daily Wikimedia Commons image.
-home-prefs-picture-header =
-    .label = Picture of the day
-
-# Recent searches is a widget on New Tab that shows the user's recent searches.
-home-prefs-recent-searches-header =
-    .label = Recent searches
-
 home-prefs-mission-message2 =
     .message = Our sponsors support our mission to build a better web.
 
 home-prefs-manage-topics-link2 =
     .label = Manage topics
+
+home-prefs-manage-widgets-link =
+    .label = Manage widgets
 
 home-prefs-choose-wallpaper-link2 =
     .label = Choose a wallpaper
@@ -1603,7 +1364,13 @@ newtab-privacy-widget-label =
     .aria-label = Privacy
 
 # Context menu item linking to more information about the Privacy widget.
-newtab-privacy-menu-learn-more = Learn more
+newtab-privacy-menu-learn-more = Learn More
+
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-privacy-widget-open-menu-button =
+    .title = Open privacy menu
+    .aria-label = Open privacy menu
 
 ## Privacy widget — count readout
 
@@ -1640,6 +1407,9 @@ newtab-privacy-empty-state = { -brand-short-name } automatically blocks trackers
 # Here we are referring to the number of trackers blocked, which increases as the user browses.
 # An alternative can be "See a running total here"
 newtab-privacy-empty-state-tally = See a running tally here.
+# Shorter empty-state copy for the small card, shown as two separate lines.
+newtab-privacy-empty-state-small-title = Fewer trackers, faster browsing.
+newtab-privacy-empty-state-small-message = Browse to start blocking.
 
 ## Privacy widget — Enhanced Tracking Protection off state
 
@@ -1764,11 +1534,11 @@ newtab-privacy-message-streak-cta = View protections
 newtab-privacy-message-first-protection = Keep browsing, { -brand-short-name } will keep blocking.
 newtab-privacy-message-first-protection-cta = View protections
 
-## Strings for the Stocks widget
+## Strings for the Finance widget
 
-# Accessible name for the Stocks widget; hidden because the list dropdown is
-# shown in place of the title.
-newtab-stocks-widget-title = Stocks
+# Accessible name for the Finance widget. It is usually not shown, since the
+# list dropdown or the chosen ticker symbol takes the title's place.
+newtab-stocks-widget-title2 = Finance
 
 # "Markets" is the default list of market ETFs. The value is shown in the menu,
 # and .label is shown on the button that opens it.
@@ -1780,20 +1550,39 @@ newtab-stocks-list-watchlist = Watchlist
     .label = Watchlist
 
 # Context menu item that opens the stock search (by company name or ticker symbol).
-newtab-stocks-menu-search-stocks = Search by name or symbol
+newtab-stocks-menu-search-stocks = Search by Name or Symbol
 
-# Context menu item linking to more information about the Stocks widget.
-newtab-stocks-menu-learn-more = Learn more
+# Context menu item linking to more information about the Finance widget.
+newtab-stocks-menu-learn-more = Learn More
 
-# Shown in the Stocks widget when its data could not be loaded.
+# Shown in the Finance widget when its data could not be loaded.
 newtab-stocks-error-not-available = Stock data is not available.
 
-# "Stocks widget options" is an icon-only button in the widget toolbar — the
-# attributes are consumed as tooltip/screen-reader label only. The button
-# never renders visible text.
-newtab-stocks-widget-menu-button =
-    .title = Stocks widget options
-    .aria-label = Stocks widget options
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-stocks-widget-open-menu-button2 =
+    .title = Open finance menu
+    .aria-label = Open finance menu
+
+# Toolbar button that opens the stock search. It shows only the icon until it is
+# hovered or focused, then the .label as well; "Search" is a verb. .title and
+# .aria-label name it for tooltips and screen readers.
+newtab-stocks-search-button =
+    .label = Search
+    .title = Search by name or symbol
+    .aria-label = Search by name or symbol
+
+# Shown on the Watchlist while the user has no stocks in it, above a button that
+# opens the stock search.
+newtab-stocks-watchlist-empty = Start watching stocks that matter to you
+
+# Button under the empty-watchlist message that opens the stock search. Shown
+# with a magnifying-glass icon and the .label, where "Search" is a verb; .title
+# and .aria-label name it the same way as the toolbar search button.
+newtab-stocks-watchlist-empty-search =
+    .label = Search
+    .title = Search by name or symbol
+    .aria-label = Search by name or symbol
 
 ## Screen-reader summary of a stock ticker.
 ## Variables:
@@ -1810,7 +1599,7 @@ newtab-stocks-ticker-status-down = { $name }, down { $change }, { $price }
 # Stock didn't change during the day
 newtab-stocks-ticker-status-flat = { $name }, no change, { $change }, { $price }
 
-## Stocks widget watchlist add and remove controls
+## Finance widget watchlist add and remove controls
 
 # Tooltip and screen-reader label for the button that adds a stock to the watchlist.
 # The button shows only an icon and never renders visible text.
@@ -1844,7 +1633,7 @@ newtab-stocks-added-to-watchlist = Added { $name } to watchlist
 #   $name (String) - the fund/ETF name.
 newtab-stocks-removed-from-watchlist = Removed { $name } from watchlist
 
-## Stocks widget ticker search
+## Finance widget ticker search
 
 # Placeholder and screen-reader label for the ticker search input.
 newtab-stocks-search-input =
@@ -1855,6 +1644,10 @@ newtab-stocks-search-input =
 # search. It means "results of the search", not "search within the results".
 newtab-stocks-search-results =
     .aria-label = Search results
+
+# Shown in the search panel, where the results will appear, until the user
+# has searched.
+newtab-stocks-search-hint = Search for symbols or companies to add to your watchlist
 
 # "Back" is an icon-only button in the search panel header that returns to the
 # widget — the attributes are consumed as tooltip/screen-reader label only. The
@@ -1892,6 +1685,11 @@ newtab-picture-header = Picture of the day · Wikimedia Commons
 # Shorter title shown at the top of the widget, without the source name.
 newtab-picture-header-main = Picture of the day
 
+# Title shown at the top of the widget, with the date of the picture shown.
+# $date (Date) - the day Wikimedia Commons featured the picture as its picture
+# of the day, shown in numbers (for example 10/8/2026).
+newtab-picture-header-date = Picture of the day: { DATETIME($date, year: "numeric", month: "numeric", day: "numeric") }
+
 # Attribution line shown under the title once a picture loads: an author
 # credit, a link to the picture's source page, and a link to its license.
 # "©" is the copyright symbol.
@@ -1908,36 +1706,36 @@ newtab-picture-attribution-source-link = Wikimedia Commons
 newtab-picture-attribution-license =
     .aria-label = View the { $license } license
 
-# Tooltip and screen-reader label for the icon-only button that opens the
-# widget's context menu. The button never renders visible text.
-newtab-picture-widget-menu-button =
-    .title = Picture of the day options
-    .aria-label = Picture of the day options
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-picture-widget-open-menu-button =
+    .title = Open picture of the day menu
+    .aria-label = Open picture of the day menu
 
-# Button that sets the current picture as the New Tab background wallpaper. The
-# button collapses to an icon when not hovered/focused, so .title is its tooltip.
-newtab-picture-set-wallpaper =
+# Button that sets the picture shown in the widget, which may be today’s or the
+# previous day’s, as the New Tab background wallpaper. The button collapses to an
+# icon when not hovered/focused, so .title is its tooltip.
+newtab-picture-set-wallpaper2 =
     .label = Set wallpaper
     .title = Set wallpaper
-    .aria-label = Set today’s picture as your wallpaper
+    .aria-label = Set this picture as your wallpaper
 
 # Context menu item that opens the New Tab customization panel.
-newtab-picture-menu-manage-wallpaper = Manage wallpaper
+newtab-picture-menu-manage-wallpaper = Manage Wallpaper
 
-# Context menu item that hides today’s picture, replacing it with an existing
-# wallpaper.
-newtab-picture-menu-hide-photo = Hide today’s picture
+# Context menu item that hides the picture shown in the widget.
+newtab-picture-menu-hide-photo2 = Hide This Picture
 
-# Context menu item that restores today’s picture after it has been hidden.
-newtab-picture-menu-show-photo = Show today’s picture
+# Context menu item that restores the picture after it has been hidden.
+newtab-picture-menu-show-photo2 = Show Picture
 
 # Context menu item linking to more information about the widget.
-newtab-picture-menu-learn-more = Learn more
+newtab-picture-menu-learn-more = Learn More
 
 # Icon button shown on the widget once the picture is hidden; restores it.
-newtab-picture-show-button =
-    .title = Show today’s picture
-    .aria-label = Show today’s picture
+newtab-picture-show-button2 =
+    .title = Show picture
+    .aria-label = Show picture
 
 # Shown when there is no new picture to display yet.
 newtab-picture-check-back = Check back tomorrow for a new picture
@@ -1946,17 +1744,19 @@ newtab-picture-check-back = Check back tomorrow for a new picture
 # provides no localized description.
 newtab-picture-image-alt = Wikimedia Commons picture of the day
 
-## Strings for the Recent Searches widget
+## Strings for the Search widget
 
 # Widget heading; also the widget's accessible name.
-newtab-recent-searches-widget-title = Recent searches
+newtab-search-widget-title = Search
 
-# Screen reader label for the widget's icon-only menu button.
-newtab-recent-searches-widget-menu-button =
-    .aria-label = Recent searches options
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-search-widget-open-menu-button =
+    .title = Open search menu
+    .aria-label = Open search menu
 
 # Context menu item linking to more information about the widget.
-newtab-recent-searches-menu-learn-more = Learn more
+newtab-recent-searches-menu-learn-more = Learn More
 
 # Tab listing the searches the user has made recently.
 newtab-recent-searches-tab-recent = Recent searches
@@ -1985,6 +1785,88 @@ newtab-recent-searches-empty-recent = Recent searches will show here so you can 
 
 # Shown in place of the list when there are no trending search results.
 newtab-recent-searches-empty-trending = Trending searches are not available right now.
+
+## Strings for the Horoscopes widget
+
+# Widget heading; also the widget's accessible name.
+newtab-horoscopes-widget-title = Horoscopes
+
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-horoscopes-widget-open-menu-button =
+    .title = Open horoscopes menu
+    .aria-label = Open horoscopes menu
+
+# Context menu item linking to more information about the widget.
+newtab-horoscopes-menu-learn-more = Learn More
+
+# Context menu item linking to the Yahoo website, the provider of the
+# horoscopes. “Yahoo” is a brand name and should not be translated.
+newtab-horoscopes-menu-powered-by-yahoo = Powered by Yahoo
+
+## Strings for the Travel widget
+
+# Widget heading; also the widget's accessible name. Travel (noun) is a
+# widget on New Tab for searching hotels, flights and car rentals.
+newtab-travel-widget-title = Travel
+
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-travel-widget-open-menu-button =
+    .title = Open travel menu
+    .aria-label = Open travel menu
+
+# Context menu item linking to more information about the widget.
+newtab-travel-menu-learn-more = Learn More
+
+# Context menu item linking to the Kayak website, the provider of the
+# travel search. “Kayak” is a brand name and should not be translated.
+newtab-travel-menu-powered-by-kayak = Powered by Kayak
+
+## Strings for the Solitaire widget. Solitaire is a widget on New Tab where you
+## can play solitaire, a card game for one player, also known as patience.
+## Game displays within an iframe with name “Yahoo Solitaire”
+
+# Widget heading; also the widget's accessible name.
+newtab-solitaire-widget-title = Solitaire
+
+# Tooltip and screen reader label for the icon-only button that opens the
+# widget's menu.
+newtab-solitaire-widget-open-menu-button =
+    .title = Open solitaire menu
+    .aria-label = Open solitaire menu
+
+# Context menu item linking to more information about the widget.
+newtab-solitaire-menu-learn-more = Learn More
+
+## Strings for the Wrexham AFC widget. Wrexham AFC is a football club from
+## Wrexham, Wales. For now, the widget is only expected to be shown in Welsh
+## and British English. “Wrexham AFC” is the club’s name. Use the name the
+## club is known by in your language, if it has one: in Welsh, “CPD Wrecsam”.
+
+# The widget's name. .title is its heading and accessible name, .label its
+# Customize panel toggle, and .menu-label the screen reader label of the
+# button that opens its menu.
+newtab-custom-widget-wrexhamafc =
+    .title = Wrexham AFC
+    .label = Wrexham AFC
+    .menu-label = Open Wrexham AFC menu
+
+# Menu item opening a submenu that switches what the widget shows. “View” is a
+# noun here, as in “the view the widget shows”.
+newtab-widget-wrexhamafc-menu-view = View
+
+## Options in the View submenu, each switching the widget to a different view.
+## These are football terms: “Matches” shows the club’s latest or next match,
+## with its score once it has started; “Table” shows the league table, the
+## standings of the teams in the club’s league; and “Fixtures” lists the club’s
+## upcoming scheduled matches.
+
+newtab-widget-wrexhamafc-view-matches = Matches
+newtab-widget-wrexhamafc-view-table = Table
+newtab-widget-wrexhamafc-view-fixtures = Fixtures
+# Menu item opening the New Tab customize panel, where wallpapers are chosen.
+newtab-widget-wrexhamafc-menu-wallpapers = Wallpapers
 
 ## Strings for the navigable panels that new tab content area can be
 ## split into.

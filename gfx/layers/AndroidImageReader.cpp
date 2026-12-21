@@ -19,6 +19,7 @@
 #include "ScopedGLHelpers.h"
 #include "mozilla/RemoteMediaManagerParent.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/StaticMutex.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Logging.h"
@@ -26,11 +27,49 @@
 #include "mozilla/layers/AndroidImageConsumer.h"
 #include "mozilla/webrender/RenderThread.h"
 #include "nsProxyRelease.h"
+#include "nsThreadUtils.h"
 
 namespace mozilla {
 namespace layers {
 
-constinit static RefPtr<gl::GLContext> sAImageSnapshotContext;
+static StaticMutex sAImageReadbackMutex;
+// Serialize readback and shutdown, including EGL context handoff between
+// workers.
+static bool sAImageReadbackShuttingDown MOZ_GUARDED_BY(sAImageReadbackMutex) =
+    false;
+constinit static RefPtr<gl::GLContext> sAImageSnapshotContext
+    MOZ_GUARDED_BY(sAImageReadbackMutex);
+
+static void DestroyAImageSnapshotContext() MOZ_REQUIRES(sAImageReadbackMutex) {
+  if (!sAImageSnapshotContext) {
+    return;
+  }
+
+  // Destruction can make the context current to delete GL resources. Keep the
+  // EGL display alive and unbind afterwards, including for surfaceless
+  // contexts.
+  const auto egl = gl::GLContextEGL::Cast(sAImageSnapshotContext)->mEgl;
+  sAImageSnapshotContext = nullptr;
+  if (!egl->fMakeCurrent(EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+    gfxCriticalNote
+        << "Failed to release destroyed ImageReader snapshot context";
+  }
+  gl::GLContext::ResetTLSCurrentContext();
+}
+
+static void ReleaseAImageSnapshotContext() MOZ_REQUIRES(sAImageReadbackMutex) {
+  if (!sAImageSnapshotContext) {
+    return;
+  }
+
+  const auto egl = gl::GLContextEGL::Cast(sAImageSnapshotContext)->mEgl;
+  if (!egl->fMakeCurrent(EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+    // Never reuse a context which may still be current on another pool worker.
+    gfxCriticalNote << "Failed to release ImageReader snapshot context";
+    DestroyAImageSnapshotContext();
+  }
+  gl::GLContext::ResetTLSCurrentContext();
+}
 
 AndroidImageReaderImage::AndroidImageReaderImage(
     const GpuProcessAndroidImageReaderId aImageReaderId,
@@ -86,6 +125,11 @@ nsresult AndroidImageReaderImage::BuildSurfaceDescriptorBuffer(
     const std::function<MemoryOrShmem(uint32_t)>& aAllocate) {
   MOZ_ASSERT(RemoteMediaManagerParent::OnManagerThread());
 
+  StaticMutexAutoLock lock(sAImageReadbackMutex);
+  if (sAImageReadbackShuttingDown) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
   if (!sAImageSnapshotContext) {
     nsCString discardFailureId;
     sAImageSnapshotContext =
@@ -94,7 +138,16 @@ nsresult AndroidImageReaderImage::BuildSurfaceDescriptorBuffer(
       NS_WARNING("Failed to create snapshot GLContext");
       return NS_ERROR_FAILURE;
     }
+    // The manager TaskQueue serializes calls but can run on different pool
+    // workers. The mutex and EGL unbind enforce exclusive context ownership.
+    sAImageSnapshotContext->mOwningThreadId = Nothing();
   }
+
+  // CreateHeadless also makes the context current. Unbind on every exit, after
+  // UpdateTexImageWithReadback has destroyed all of its scoped GL resources.
+  auto releaseContext = MakeScopeExit([]() MOZ_REQUIRES(sAImageReadbackMutex) {
+    ReleaseAImageSnapshotContext();
+  });
 
   auto* imageReaderMap = layers::GpuProcessAndroidImageReaderMap::Get();
   if (!imageReaderMap) {
@@ -126,9 +179,8 @@ nsresult AndroidImageReaderImage::BuildSurfaceDescriptorBuffer(
     return NS_ERROR_FAILURE;
   }
 
-  bool ret = imageReader->UpdateTexImageWithReadback(
-      mFrameId, sAImageSnapshotContext, surface, size, format);
-  if (!ret) {
+  if (!imageReader->UpdateTexImageWithReadback(mFrameId, sAImageSnapshotContext,
+                                               surface, size, format)) {
     return NS_ERROR_FAILURE;
   }
 
@@ -164,16 +216,69 @@ AndroidImageWrapper::~AndroidImageWrapper() {
 
 mozilla::UniqueFileHandle AndroidImageWrapper::CloneWriteFenceFd() {
   MutexAutoLock lock(mMutex);
+  return ipc::FileDescriptor(mWriteFenceFd.get()).TakePlatformHandle();
+}
 
-  auto writeFenceFd = ipc::FileDescriptor(mWriteFenceFd.get());
-  return writeFenceFd.TakePlatformHandle();
+bool AndroidImageWrapper::WaitForWriteFence(gl::GLContext* aGL) {
+  UniqueFileHandle writeFenceFd;
+  {
+    MutexAutoLock lock(mMutex);
+    if (!mWriteFenceFd) {
+      return true;
+    }
+    writeFenceFd =
+        ipc::FileDescriptor(mWriteFenceFd.get()).TakePlatformHandle();
+  }
+
+  const auto& egl = gl::GLContextEGL::Cast(aGL)->mEgl;
+  if (!writeFenceFd ||
+      !egl->IsExtensionSupported(gl::EGLExtension::ANDROID_native_fence_sync) ||
+      !egl->IsExtensionSupported(gl::EGLExtension::KHR_fence_sync)) {
+    gfxCriticalNoteOnce << "Cannot import AndroidImageReader acquire fence";
+    return false;
+  }
+
+  // EGL takes ownership of the duplicated fence FD.
+  const EGLint attrs[] = {LOCAL_EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+                          writeFenceFd.release(), LOCAL_EGL_NONE};
+  EGLSync sync =
+      egl->fCreateSyncKHR(LOCAL_EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+  if (!sync) {
+    gfxCriticalNoteOnce << "Failed to create AndroidImageReader acquire sync";
+    return false;
+  }
+
+  const bool waited = egl->IsExtensionSupported(gl::EGLExtension::KHR_wait_sync)
+                          ? egl->fWaitSync(sync, 0) == LOCAL_EGL_TRUE
+                          : egl->fClientWaitSync(sync, 0, LOCAL_EGL_FOREVER) ==
+                                LOCAL_EGL_CONDITION_SATISFIED;
+  egl->fDestroySync(sync);
+  if (!waited) {
+    gfxCriticalNoteOnce
+        << "Failed to wait for AndroidImageReader acquire fence";
+  }
+  return waited;
 }
 
 void AndroidImageWrapper::SetReadFenceFd(UniqueFileHandle&& aFenceFd) {
-  MutexAutoLock lock(mMutex);
+  if (!aFenceFd) {
+    return;
+  }
 
-  mReadFenceFd = AndroidHardwareBuffer::MergeFences(std::move(mReadFenceFd),
-                                                    std::move(aFenceFd));
+  UniqueFileHandle fence = std::move(aFenceFd);
+  MutexAutoLock lock(mMutex);
+  if (!mReadFenceFd) {
+    mReadFenceFd = std::move(fence);
+    return;
+  }
+
+  auto merged = AndroidHardwareBuffer::TryMergeFences(mReadFenceFd, fence);
+  if (!merged) {
+    // Keep the registered fence and close the incoming FD without waiting.
+    gfxCriticalNoteOnce << "Failed to merge AndroidImageReader read fences";
+    return;
+  }
+  mReadFenceFd = std::move(merged);
 }
 
 /* static */
@@ -195,6 +300,7 @@ already_AddRefed<AndroidImageReader> AndroidImageReader::Create() {
   }
 
   imageReaderMap->Register(imageReader);
+  imageReader->mRegistered = true;
 
   return imageReader.forget();
 }
@@ -205,10 +311,25 @@ AndroidImageReader::AndroidImageReader()
 
 AndroidImageReader::~AndroidImageReader() {
   auto* imageReaderMap = layers::GpuProcessAndroidImageReaderMap::Get();
-  if (imageReaderMap) {
+  if (imageReaderMap && mRegistered) {
     imageReaderMap->Unregister(mImageReaderId);
   }
   ReleaseResources();
+}
+
+void AndroidImageReader::Shutdown() {
+  RefPtr<AndroidImageWrapper> image;
+  {
+    MonitorAutoLock lock(mMonitor);
+    mShuttingDown = true;
+    // AndroidImageWrapper holds a strong reference to this reader. Break the
+    // cycle while the decoder still owns the reader; consumers may retain
+    // images.
+    image.swap(mCurrentImage);
+    mMonitor.NotifyAll();
+  }
+  // Release the cached image outside the monitor, since its destructor may
+  // call AImage_delete() or AImage_deleteAsync().
 }
 
 bool AndroidImageReader::Init() {
@@ -265,22 +386,22 @@ bool AndroidImageReader::Init() {
 }
 
 void AndroidImageReader::ReleaseResources() {
-  MonitorAutoLock lock(mMonitor);
-
-  if (!mAImageReader) {
+  AImageReader* reader = nullptr;
+  {
+    MonitorAutoLock lock(mMonitor);
+    reader = mAImageReader;
+    mAImageReader = nullptr;
+    // The native window is owned by AImageReader.
+    mNativeWindow = nullptr;
+  }
+  if (!reader) {
     return;
   }
 
-  AImageReader_setImageListener(mAImageReader, nullptr);
-
-  // Delete all images before closing the associated image reader.
-
-  // Delete the image reader.
-  AImageReader_delete(mAImageReader);
-  mAImageReader = nullptr;
-  // mNativeWindow is not owned by AndroidImageReader.
-  // It is owned by AImageReader.
-  mNativeWindow = nullptr;
+  // Deletion stops the callback thread. Do not hold the monitor that an
+  // in-flight OnFrameAvailable callback needs to finish.
+  AImageReader_setImageListener(reader, nullptr);
+  AImageReader_delete(reader);
 }
 
 /* static */
@@ -313,7 +434,8 @@ bool AndroidImageReader::UpdateTexImage(const AndroidMediaCodecFrameId aFrameId,
 
   MOZ_ASSERT(mCurrentImage);
 
-  // XXX add fence handling
+  // The caller must wait on the acquire fence in the GL context that
+  // will sample this image.
 
   const auto& gle = gl::GLContextEGL::Cast(aGL);
   const auto& egl = gle->mEgl;
@@ -360,16 +482,22 @@ bool AndroidImageReader::UpdateTexImageWithReadback(
   MonitorAutoLock lock(mMonitor);
 
   DoUpdateTexImage(lock, aFrameId);
-  if (!mCurrentImage) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
+  // A timeout is recoverable. Do not read back a previous frame as aFrameId.
+  if (!mCurrentImage || mCurrentFrameId != aFrameId) {
     return false;
   }
 
-  aGL->MakeCurrent();
+  if (!aGL->MakeCurrent()) {
+    return false;
+  }
   gl::ScopedTexture scopedTex(aGL);
 
   const auto& gle = gl::GLContextEGL::Cast(aGL);
   const auto& egl = gle->mEgl;
+
+  if (!mCurrentImage->WaitForWriteFence(aGL)) {
+    return false;
+  }
 
   const EGLint attrs[] = {
       LOCAL_EGL_IMAGE_PRESERVED,
@@ -425,18 +553,21 @@ bool AndroidImageReader::DoUpdateTexImage(const MonitorAutoLock& aProofOfLock,
                                           AndroidMediaCodecFrameId aFrameId) {
   MOZ_ASSERT(static_cast<int32_t>(mAcquiredImageCount) <= mMaxImageCount);
 
-  if (mCurrentFrameId == aFrameId) {
+  if (mShuttingDown || mCurrentFrameId == aFrameId) {
     return false;
   }
 
   // Limit as only one thread could do DoUpdateTexImage()
   const TimeDuration pendingTimeout = TimeDuration::FromMilliseconds(20);
-  while (mIsPendingNextImage) {
+  while (mIsPendingNextImage && !mShuttingDown) {
     CVStatus status = mMonitor.Wait(pendingTimeout);
     if (status == CVStatus::Timeout) {
       gfxCriticalNoteOnce << "Pending next image wait timeout";
       return false;
     }
+  }
+  if (mShuttingDown) {
+    return false;
   }
   MOZ_ASSERT(!mIsPendingNextImage);
 
@@ -447,25 +578,56 @@ bool AndroidImageReader::DoUpdateTexImage(const MonitorAutoLock& aProofOfLock,
 
   mIsPendingNextImage = true;
 
-  MOZ_ASSERT(!mWaitingFrameAvailable);
-  mWaitingFrameAvailable = true;
+  // Bound the total notification wait in this call, including an older frame
+  // left outstanding by a previous timeout.
+  const TimeStamp deadline =
+      TimeStamp::Now() + TimeDuration::FromMilliseconds(20);
+  bool updated = false;
 
-  if (!MaybeReleaseFrameToCodec(aProofOfLock, aFrameId, /* aRender */ true)) {
-    mWaitingFrameAvailable = false;
-    return false;
-  }
+  while (mCurrentFrameId != aFrameId) {
+    if (mPendingFrameId.isNothing()) {
+      MOZ_ASSERT(!mWaitingFrameAvailable);
+      mPendingFrameId = Some(aFrameId);
+      mWaitingFrameAvailable = true;
+      if (!MaybeReleaseFrameToCodec(aProofOfLock, aFrameId,
+                                    /* aRender */ true)) {
+        mPendingFrameId.reset();
+        mWaitingFrameAvailable = false;
+        return updated;
+      }
+    }
 
-  const TimeDuration timeout = TimeDuration::FromMilliseconds(20);
+    while (mWaitingFrameAvailable && !mShuttingDown) {
+      const TimeDuration remaining = deadline - TimeStamp::Now();
+      if (remaining <= TimeDuration()) {
+        gfxCriticalNoteOnce << "UpdateTexImage wait timeout";
+        // The image may already be queued even if its notification is late.
+        // Try acquiring it before giving up on this update.
+        break;
+      }
+      mMonitor.Wait(remaining);
+    }
 
-  while (mWaitingFrameAvailable) {
-    CVStatus status = mMonitor.Wait(timeout);
-    if (status == CVStatus::Timeout) {
-      gfxCriticalNoteOnce << "UpdateTexImage wait timeout";
+    if (mShuttingDown) {
       return false;
     }
+
+    // OnFrameAvailable does not carry a frame ID. Consume the outstanding
+    // frame before releasing another, even when aFrameId has since changed.
+    if (!AcquirePendingImage()) {
+      // Keep the pending frame ID and notification state if no image was
+      // acquired. Do not release another codec buffer until it is consumed.
+      return updated;
+    }
+    updated = true;
   }
 
-  mWaitingFrameAvailable = false;
+  return updated;
+}
+
+bool AndroidImageReader::AcquirePendingImage() {
+  MOZ_ASSERT(mPendingFrameId.isSome());
+  // Acquisition is also allowed before OnFrameAvailable after a timeout.
 
   AImage* image = nullptr;
   media_status_t ret = AMEDIA_OK;
@@ -497,13 +659,18 @@ bool AndroidImageReader::DoUpdateTexImage(const MonitorAutoLock& aProofOfLock,
     return false;
   }
 
+  // This buffer has been consumed even if importing it subsequently fails.
+  const AndroidMediaCodecFrameId frameId = mPendingFrameId.value();
+  mPendingFrameId.reset();
+  mWaitingFrameAvailable = false;
+
   AHardwareBuffer* nativeBuffer = nullptr;
   media_status_t result = AImage_getHardwareBuffer(image, &nativeBuffer);
   if (!nativeBuffer) {
     gfxCriticalNoteOnce << "AImage_getHardwareBuffer failed"
                         << static_cast<int32_t>(result);
     if (fence) {
-      AImage_deleteAsync(image, fence.get());
+      AImage_deleteAsync(image, fence.release());
     } else {
       AImage_delete(image);
     }
@@ -521,7 +688,7 @@ bool AndroidImageReader::DoUpdateTexImage(const MonitorAutoLock& aProofOfLock,
 
   mCurrentImage = new AndroidImageWrapper(this, image, nativeBuffer, size,
                                           format, std::move(fence));
-  mCurrentFrameId = aFrameId;
+  mCurrentFrameId = frameId;
 
   MOZ_ASSERT(static_cast<int32_t>(mAcquiredImageCount) <= mMaxImageCount);
 
@@ -575,13 +742,26 @@ StaticAutoPtr<GpuProcessAndroidImageReaderMap>
 
 /* static */
 void GpuProcessAndroidImageReaderMap::Init() {
+  MOZ_ASSERT(NS_IsMainThread());
   MOZ_ASSERT(XRE_IsGPUProcess());
 
+  StaticMutexAutoLock lock(sAImageReadbackMutex);
+  MOZ_ASSERT(!sInstance);
+  MOZ_ASSERT(!sAImageSnapshotContext);
+  sAImageReadbackShuttingDown = false;
   sInstance = new GpuProcessAndroidImageReaderMap();
 }
 
 /* static */
-void GpuProcessAndroidImageReaderMap::Shutdown() { sInstance = nullptr; }
+void GpuProcessAndroidImageReaderMap::Shutdown() {
+  MOZ_ASSERT(NS_IsMainThread());
+
+  // Wait for any readback to release the context before destroying it here.
+  StaticMutexAutoLock lock(sAImageReadbackMutex);
+  sAImageReadbackShuttingDown = true;
+  DestroyAImageSnapshotContext();
+  sInstance = nullptr;
+}
 
 GpuProcessAndroidImageReaderMap::GpuProcessAndroidImageReaderMap()
     : mMonitor("GpuProcessAndroidImageReaderMap.mMonitor") {}
@@ -604,7 +784,7 @@ void GpuProcessAndroidImageReaderMap::Register(
   }
 
   mImageReaders.emplace(aImageReader->mImageReaderId,
-                        MakeUnique<ImageReaderHolder>(aImageReader));
+                        std::make_unique<ImageReaderHolder>(aImageReader));
 }
 
 void GpuProcessAndroidImageReaderMap::Unregister(
@@ -628,7 +808,7 @@ RefPtr<AndroidImageReader> GpuProcessAndroidImageReaderMap::GetImageReader(
   if (it == mImageReaders.end()) {
     return nullptr;
   }
-  return it->second->mImageReader;
+  return RefPtr<AndroidImageReader>(it->second->mImageReader);
 }
 
 bool GpuProcessAndroidImageReaderMap::MaybeReleaseFrameToCodec(
@@ -663,8 +843,13 @@ RefPtr<AndroidImageConsumer> GpuProcessAndroidImageReaderMap::GetImageConsumer(
     return nullptr;
   }
 
+  RefPtr<AndroidImageReader> imageReader(holder->mImageReader);
+  if (!imageReader) {
+    return nullptr;
+  }
+
   RefPtr<AndroidImageConsumer> imageConsumer;
-  imageConsumer = AndroidImageConsumer::Create(holder->mImageReader, aGL);
+  imageConsumer = AndroidImageConsumer::Create(imageReader, aGL);
   if (!imageConsumer) {
     MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     return nullptr;

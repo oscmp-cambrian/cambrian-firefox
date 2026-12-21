@@ -682,11 +682,6 @@ static bool fun_resolve(JSContext* cx, HandleObject obj, HandleId id,
 static bool fun_symbolHasInstance(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
 
-  if (args.length() < 1) {
-    args.rval().setBoolean(false);
-    return true;
-  }
-
   /* Step 1. */
   HandleValue func = args.thisv();
 
@@ -701,7 +696,8 @@ static bool fun_symbolHasInstance(JSContext* cx, unsigned argc, Value* vp) {
 
   /* Step 2. */
   bool result;
-  if (!OrdinaryHasInstance(cx, obj, args[0], &result)) {
+  HandleValue arg = args.length() > 0 ? args[0] : JS::UndefinedHandleValue;
+  if (!OrdinaryHasInstance(cx, obj, arg, &result)) {
     return false;
   }
 
@@ -1182,9 +1178,6 @@ const JSClass js::ExtendedFunctionClass = {
     &JSFunctionClassOps,
     &JSFunctionClassSpec,
 };
-
-const JSClass* const js::FunctionClassPtr = &FunctionClass;
-const JSClass* const js::FunctionExtendedClassPtr = &ExtendedFunctionClass;
 
 bool JSFunction::isDerivedClassConstructor() const {
   bool derived = hasBaseScript() && baseScript()->isDerivedClassConstructor();
@@ -1740,18 +1733,18 @@ static bool NewFunctionEnvironmentIsWellFormed(JSContext* cx,
 
 static inline const JSClass* FunctionClassForAllocKind(
     gc::AllocKind allocKind) {
-  return (allocKind == gc::AllocKind::FUNCTION) ? FunctionClassPtr
-                                                : FunctionExtendedClassPtr;
+  return (allocKind == gc::AllocKind::FUNCTION) ? &FunctionClass
+                                                : &ExtendedFunctionClass;
 }
 
 static void AssertClassMatchesAllocKind(const JSClass* clasp,
                                         gc::AllocKind kind) {
 #ifdef DEBUG
   if (kind == gc::AllocKind::FUNCTION_EXTENDED) {
-    MOZ_ASSERT(clasp == FunctionExtendedClassPtr);
+    MOZ_ASSERT(clasp == &ExtendedFunctionClass);
   } else {
     MOZ_ASSERT(kind == gc::AllocKind::FUNCTION);
-    MOZ_ASSERT(clasp == FunctionClassPtr);
+    MOZ_ASSERT(clasp == &FunctionClass);
   }
 #endif
 }

@@ -5,15 +5,18 @@
 #
 # This script builds the official interpreter for the python language,
 # while also packing in a few default extra packages.
+# Arguments are patches to apply to the cpython source.
 
 set -e
 set -x
 
 # Required fetch artifact
-clang_bindir=${MOZ_FETCHES_DIR}/clang/bin
-clang_libdir=${MOZ_FETCHES_DIR}/clang/lib
 python_src=${MOZ_FETCHES_DIR}/cpython-source
 xz_prefix=${MOZ_FETCHES_DIR}/xz
+
+for p in "$@"; do
+    patch -d ${python_src} -p1 --fuzz=0 < $(dirname $0)/$p
+done
 
 # Make the compiler-rt available to clang.
 env UPLOAD_DIR= $GECKO_PATH/taskcluster/scripts/misc/repack-clang.sh
@@ -22,25 +25,15 @@ env UPLOAD_DIR= $GECKO_PATH/taskcluster/scripts/misc/repack-clang.sh
 case `uname -s` in
     Darwin)
         # Use taskcluster clang instead of host compiler on OSX
-        export PATH=${clang_bindir}:${PATH}
+        . $GECKO_PATH/taskcluster/scripts/misc/macos-setup.sh
+        # python records CC/CXX for later extension builds; keep them PATH-relative.
         export CC=clang
         export CXX=clang++
-        export LDFLAGS=-fuse-ld=lld
-
-        case `uname -m` in
-            arm64 | aarch64)
-                macosx_version_min=11.0
-                ;;
-            *)
-                macosx_version_min=10.15
-                ;;
-        esac
         # NOTE: both CFLAGS and CPPFLAGS need to be set here, otherwise
         # configure step fails.
-        sysroot_flags="-isysroot ${MOZ_FETCHES_DIR}/MacOSX26.5.sdk -mmacosx-version-min=${macosx_version_min}"
-        export CPPFLAGS="${sysroot_flags} -I${xz_prefix}/include"
-        export CFLAGS=${sysroot_flags}
-        export LDFLAGS="${LDFLAGS} ${sysroot_flags} -L${xz_prefix}/lib"
+        export CPPFLAGS="${MACOS_CFLAGS} -I${xz_prefix}/include"
+        export CFLAGS=${MACOS_CFLAGS}
+        export LDFLAGS="${MACOS_CFLAGS} -L${xz_prefix}/lib"
 
         if [ -d "${MOZ_FETCHES_DIR}/openssl" ]; then
             # Self-contained build: use the fetched openssl/xz toolchains rather
@@ -58,6 +51,7 @@ case `uname -s` in
             openssl_libssl_crypto_id=/openssl/lib/libcrypto.1.1.dylib
         else
             openssl_prefix=/usr/local/opt/openssl
+            export DYLD_FALLBACK_LIBRARY_PATH=${xz_prefix}/lib:/usr/local/lib:/usr/lib
             openssl_ssl_id=/usr/local/opt/openssl@1.1/lib/libssl.1.1.dylib
             openssl_crypto_id=/usr/local/opt/openssl@1.1/lib/libcrypto.1.1.dylib
             openssl_libssl_crypto_id=/usr/local/Cellar/openssl@1.1/1.1.1h/lib/libcrypto.1.1.dylib
@@ -71,13 +65,18 @@ case `uname -s` in
     Linux)
         # Use host gcc on Linux
         export LDFLAGS="${LDFLAGS} -Wl,-rpath,\\\$ORIGIN/../.."
+        # Without pkg-config, Python 3.12+ only finds the ncursesw headers through the include path.
+        export CPPFLAGS="${CPPFLAGS} -I/usr/include/ncursesw"
         ;;
 esac
 
 # Patch Python to honor MOZPYTHONHOME instead of PYTHONHOME. That way we have a
 # relocatable python for free, while not interfering with the system Python that
 # already honors PYTHONHOME.
-find ${python_src} -type f -print0 | xargs -0 perl -i -pe "s,PYTHONHOME,MOZPYTHONHOME,g"
+# Only rewrite the files that need it: touching the others would make the
+# Makefile regenerate sources such as Modules/_blake2/blake2s_impl.c with the
+# host python3, which is too old for Tools/clinic since Python 3.12.
+grep -rlZ PYTHONHOME ${python_src} | xargs -0 perl -i -pe "s,PYTHONHOME,MOZPYTHONHOME,g"
 
 # Actual build
 work_dir=`pwd`
@@ -85,6 +84,17 @@ tardir=python
 
 cd `mktemp -d`
 ${python_src}/configure --prefix=/${tardir} --enable-optimizations --with-lto ${configure_flags_extra} || { exit_status=$? && cat config.log && exit $exit_status ; }
+# make re-adds these to the configure-recorded flags.
+case `uname -s` in
+    Darwin)
+        unset CFLAGS CPPFLAGS LDFLAGS
+        ;;
+    Linux)
+        # Escape $ORIGIN for make, which links the extension modules since Python 3.12.
+        sed -i 's/\\\$ORIGIN/\\$$ORIGIN/g' Makefile
+        unset CPPFLAGS LDFLAGS
+        ;;
+esac
 
 export MAKEFLAGS=-j`nproc`
 make
@@ -105,8 +115,20 @@ build_time_vars = {
 PYCODE
 fi
 
-${work_dir}/python/bin/python3 -m pip install --upgrade pip==23.0
-${work_dir}/python/bin/python3 -m pip install -r ${GECKO_PATH}/build/psutil_requirements.txt -r ${GECKO_PATH}/build/zstandard_requirements.txt
+if ${work_dir}/python/bin/python3 -c "import sys; sys.exit(sys.version_info < (3, 12))"; then
+    pip_version=24.0
+else
+    pip_version=23.0
+fi
+${work_dir}/python/bin/python3 -m pip install --upgrade pip==${pip_version}
+${work_dir}/python/bin/python3 -m pip install -r ${GECKO_PATH}/build/psutil_requirements.txt -r ${GECKO_PATH}/build/zstandard_requirements.txt -r ${GECKO_PATH}/build/pyyaml_requirements.txt
+${work_dir}/python/bin/python3 -c "import yaml; assert yaml.__with_libyaml__"
+${work_dir}/python/bin/python3 -c "import curses"
+case `uname -s` in
+    Linux)
+        readelf -d ${work_dir}/python/lib/python3.*/lib-dynload/_curses.*.so | grep -F '[$ORIGIN/../..]'
+        ;;
+esac
 
 case `uname -s` in
     Darwin)
@@ -138,7 +160,7 @@ case `uname -s` in
         ${work_dir}/python/bin/python3 -c "import lzma"
 
         # We may not have access to system certificate on OSX
-        ${work_dir}/python/bin/python3 -m pip install certifi==2024.2.2
+        ${work_dir}/python/bin/python3 -m pip install certifi==2026.10.23
         ;;
     Linux)
         cp /usr/lib/$(uname -m)-linux-gnu/libffi.so.* ${work_dir}/python/lib/

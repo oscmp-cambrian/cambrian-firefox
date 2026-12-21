@@ -15,12 +15,13 @@ or on the relevant bug.
 
 ## Firefox Production
 
-These tests are found within the [mozilla-central](https://hg.mozilla.org/mozilla-central)
-tree, along with the product code.
+These tests are found within the
+[Firefox repository](https://github.com/mozilla-firefox/firefox),
+along with the product code.
 
 They are run when a changeset is pushed
-to [mozilla-central](https://hg.mozilla.org/mozilla-central),
-[autoland](https://hg.mozilla.org/integration/autoland/), or
+to the [`main` branch](https://github.com/mozilla-firefox/firefox/tree/main),
+[autoland](https://github.com/mozilla-firefox/firefox/tree/autoland), or
 {doc}`try </tools/try/index>`, with the results showing up on
 [Treeherder](https://treeherder.mozilla.org/). Not all tests will be run on
 every changeset; alogrithms are put in place to run the most likely failures,
@@ -76,7 +77,7 @@ analysing the code with a linter.
    "``Wr``", "`web-platform-tests <https://web-platform-tests.org/writing-tests/reftests.html>`__", "All", "Child", "Content", "Yes", "Low", "Layout and graphic correctness for standardized features; tests are shared with other vendors."
    "``Mn``", ":doc:`Marionette </remote/marionette/Testing>`", "Desktop", "?", "Content, Browser", "?", "High", "Large out-of-process function integration tests and tests that do communication with multiple remote Gecko processes."
    "``Fxfn``", ":doc:`Firefox UI Tests </remote/Testing>`", "Desktop", "?", "Content, Browser", "Yes", "High", "Integration tests with a focus on the user interface and localization."
-   "``tt(c)``", ":doc:`telemetry-tests-client </toolkit/components/telemetry/internals/tests>`", "Desktop", "N/A", "Content, Browser", "Yes", "High", "Integration tests for the Firefox Telemetry client."
+   "``tt(c)``", ":doc:`telemetry-tests-client </toolkit/components/telemetry/internals/integration_tests/index>`", "Desktop", "N/A", "Content, Browser", "Yes", "High", "Integration tests for the Firefox Telemetry client."
    "``TV``", ":doc:`Test Verification (test-verify) </testing/test-verification/index>`", "All", "Depends on test harness", "?", "?", "?", "Uses other test harnesses - mochitest, reftest, xpcshell - to perform extra testing on new/modified tests."
    "``TVw``", ":doc:`Test Verification for wpt (test-verify-wpt) </testing/test-verification/index>`", "Desktop", "Child", "?", "?", "?", "Uses wpt test harnesses to perform extra testing on new/modified web-platform tests."
    "``WR(wrench)``", ":doc:`WebRender standalone tests </testing/webrender/index>`", "All", "N/A", "Terminal", "N/A", "N/A", "WebRender rust code (as a standalone module, with Gecko integration)."

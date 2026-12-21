@@ -12,7 +12,6 @@ import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.verify
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -78,7 +77,7 @@ class CrashContentIntegrationTest {
                     customTabSessionId = sessionId,
                     dispatcher = testDispatcher,
                     getTopToolbarHeightValue = { _ -> 100 },
-                    getBottomToolbarHeightValue = { _ -> 100 },
+                    getBottomToolbarHeightValue = { _, _ -> 100 },
                 )
             val controllerCaptor = slot<CrashReporterController>()
             integration.viewProvider = { crashReporterView }
@@ -116,7 +115,7 @@ class CrashContentIntegrationTest {
                     customTabSessionId = sessionId,
                     dispatcher = testDispatcher,
                     getTopToolbarHeightValue = { _ -> 100 },
-                    getBottomToolbarHeightValue = { _ -> 100 },
+                    getBottomToolbarHeightValue = { _, _ -> 100 },
                 )
 
             integration.viewProvider = { crashReporterView }
@@ -147,7 +146,7 @@ class CrashContentIntegrationTest {
                         customTabSessionId = sessionId,
                         dispatcher = testDispatcher,
                         getTopToolbarHeightValue = { _ -> 100 },
-                        getBottomToolbarHeightValue = { _ -> 100 },
+                        getBottomToolbarHeightValue = { _, _ -> 100 },
                     )
                 )
 
@@ -163,7 +162,6 @@ class CrashContentIntegrationTest {
             verify { integration.updateVerticalMargins() }
         }
 
-    @OptIn(ExperimentalCoroutinesApi::class) // advanceUntilIdle
     @Test
     fun `GIVEN integration was stopped and then restarted WHEN orientation state changes THEN margins are updated`() =
         runTest(testDispatcher) {
@@ -187,7 +185,7 @@ class CrashContentIntegrationTest {
                         customTabSessionId = sessionId,
                         dispatcher = testDispatcher, // First dispatcher
                         getTopToolbarHeightValue = { _ -> 100 },
-                        getBottomToolbarHeightValue = { _ -> 100 },
+                        getBottomToolbarHeightValue = { _, _ -> 100 },
                     )
                 )
 
@@ -234,7 +232,7 @@ class CrashContentIntegrationTest {
                     customTabSessionId = sessionId,
                     dispatcher = testDispatcher,
                     getTopToolbarHeightValue = { _ -> 100 },
-                    getBottomToolbarHeightValue = { _ -> 100 },
+                    getBottomToolbarHeightValue = { _, _ -> 100 },
                 )
             val controllerCaptor = slot<CrashReporterController>()
             integration.viewProvider = { crashReporterView }

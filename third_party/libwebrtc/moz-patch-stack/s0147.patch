@@ -1,38 +1,72 @@
-From: Jan Grulich <jgrulich@redhat.com>
-Date: Tue, 18 Aug 2026 13:33:00 +0000
-Subject: Bug 2055703 - WebRTC backport: Screen capture: reject negative
- videocrop position values r=pehrsons
+From: Michael Froman <mfroman@mozilla.com>
+Date: Tue, 15 Sep 2026 16:49:00 +0000
+Subject: Bug 1996020 - Cleanup remaining usages of
+ VideoFrameBuffer::CropAndScale that should check for nullptr. r=bwc
 
-Validate that SPA_META_VideoCrop position coordinates are
-non-negative before using them as offsets into the frame buffer.
+Note that while RTCNativeI420Buffer.mm's cropAndScaleWith: uses
+CropAndScale, cropAndScaleWith: is only used in upstream unittests
+and objc_frame_buffer.mm which Mozilla doesn't build.  Since all of
+the crashes we see in Bug 1996020 are Windows related, the point is
+probably moot for objective-c.
 
-This is a simple backport of an WebRTC upstream change.
-
-Upstream commit: f93c4fefee56b60876629d03df1ad01e203cc8c3
-
-Differential Revision: https://phabricator.services.mozilla.com/D319398
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/c814c6d6515563ed9e53d7ad0cc7968fab42353a
+Differential Revision: https://phabricator.services.mozilla.com/D326238
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/7fc0f681f70e21f6f4ccbb4460141b1f226cc0b7
 ---
- .../desktop_capture/linux/wayland/shared_screencast_stream.cc | 4 ++--
- 1 file changed, 2 insertions(+), 2 deletions(-)
+ modules/video_coding/codecs/av1/libaom_av1_encoder.cc | 6 ++++++
+ modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc | 7 +++++++
+ modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc | 7 +++++++
+ 3 files changed, 20 insertions(+)
 
-diff --git a/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc b/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc
-index d79df396b4..b4429e7000 100644
---- a/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc
-+++ b/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc
-@@ -973,13 +973,13 @@ void SharedScreenCastStreamPrivate::ProcessBuffer(pw_buffer* buffer) {
-   // that the position doesn't exceed the size of the stream itself.
-   // NOTE: Currently it looks there is no implementation using this.
-   uint32_t y_offset =
--      videocrop_metadata_use &&
-+      videocrop_metadata_use && videocrop_metadata->region.position.y >= 0 &&
-               (videocrop_metadata->region.position.y + frame_size_.height() <=
-                stream_size_.height())
-           ? videocrop_metadata->region.position.y
-           : 0;
-   uint32_t x_offset =
--      videocrop_metadata_use &&
-+      videocrop_metadata_use && videocrop_metadata->region.position.x >= 0 &&
-               (videocrop_metadata->region.position.x + frame_size_.width() <=
-                stream_size_.width())
-           ? videocrop_metadata->region.position.x
+diff --git a/modules/video_coding/codecs/av1/libaom_av1_encoder.cc b/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
+index 8a2a9306ba..c1c8449453 100644
+--- a/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
++++ b/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
+@@ -823,6 +823,12 @@ int32_t LibaomAv1Encoder::Encode(
+     scaled_image = buffer->Scale(
+         encoder_settings_.spatialLayers[last_active_layer_].width,
+         encoder_settings_.spatialLayers[last_active_layer_].height);
++    if (!scaled_image) {
++      RTC_LOG(LS_ERROR) << "Failed to scale "
++                        << VideoFrameBufferTypeToString(buffer->type())
++                        << " image. Can't encode frame.";
++      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
++    }
+   }
+ 
+   scoped_refptr<VideoFrameBuffer> mapped_buffer;
+diff --git a/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc b/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc
+index f32b732029..ef580a933a 100644
+--- a/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc
++++ b/modules/video_coding/codecs/vp8/libvpx_vp8_encoder.cc
+@@ -1577,6 +1577,13 @@ std::vector<scoped_refptr<VideoFrameBuffer>> LibvpxVp8Encoder::PrepareBuffers(
+ 
+     auto scaled_buffer =
+         buffer_to_scale->Scale(raw_images_[i].d_w, raw_images_[i].d_h);
++    if (!scaled_buffer) {
++      RTC_LOG(LS_ERROR) << "Failed to scale "
++                        << VideoFrameBufferTypeToString(
++                               buffer_to_scale->type())
++                        << " image. Can't encode frame.";
++      return {};
++    }
+     if (scaled_buffer->type() == VideoFrameBuffer::Type::kNative) {
+       auto mapped_scaled_buffer =
+           scaled_buffer->GetMappedFrameBuffer(mapped_type);
+diff --git a/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc b/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc
+index f4af3eb9b0..1f170e5b89 100644
+--- a/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc
++++ b/modules/video_coding/codecs/vp9/libvpx_vp9_encoder.cc
+@@ -1234,6 +1234,13 @@ int LibvpxVp9Encoder::Encode(const VideoFrame& input_image,
+     scaled_image = input_image.video_frame_buffer()->Scale(
+         codec_.spatialLayers[num_active_spatial_layers_ - 1].width,
+         codec_.spatialLayers[num_active_spatial_layers_ - 1].height);
++    if (!scaled_image) {
++      RTC_LOG(LS_ERROR) << "Failed to scale "
++                        << VideoFrameBufferTypeToString(
++                               input_image.video_frame_buffer()->type())
++                        << " image. Can't encode frame.";
++      return WEBRTC_VIDEO_CODEC_ERROR;
++    }
+   }
+ 
+   RTC_DCHECK_EQ(scaled_image->width(), config_->g_w);

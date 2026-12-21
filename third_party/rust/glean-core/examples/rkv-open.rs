@@ -56,10 +56,12 @@ fn main() {
         session_mode: glean_core::SessionMode::Auto,
         session_sample_rate: 1.0,
         session_inactivity_timeout_ms: 1_800_000,
+        events_ping_acceleration_factor: None,
+        enable_store_submitted_pings: false,
     };
 
     let client_info = ClientInfoMetrics::unknown();
 
     glean_set_test_mode(true);
-    glean_initialize(config, client_info, Box::new(EventHandler));
+    glean_initialize(config, client_info, Box::new(EventHandler), None);
 }

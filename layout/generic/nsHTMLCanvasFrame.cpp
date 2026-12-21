@@ -295,7 +295,7 @@ class nsDisplayCanvas final : public nsPaintedDisplayItem {
     }
 
     const Rect srcRect(surface->GetRect());
-    if (presContext->Type() != nsPresContext::eContext_Print ||
+    if (!presContext->IsPrintingOrPrintPreview() ||
         !canvas->GetMozPrintCallback() ||
         !dt.TryToReplaySurface(surface, destRect, srcRect)) {
       dt.DrawSurface(
@@ -312,8 +312,7 @@ class nsDisplayCanvas final : public nsPaintedDisplayItem {
 };
 
 nsIFrame* NS_NewHTMLCanvasFrame(PresShell* aPresShell, ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsHTMLCanvasFrame(aStyle, aPresShell->GetPresContext());
+  return new nsHTMLCanvasFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_QUERYFRAME_HEAD(nsHTMLCanvasFrame)

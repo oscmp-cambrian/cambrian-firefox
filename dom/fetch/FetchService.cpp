@@ -17,7 +17,6 @@
 #include "mozilla/dom/PerformanceStorage.h"
 #include "mozilla/dom/PerformanceTiming.h"
 #include "mozilla/dom/ServiceWorkerDescriptor.h"
-#include "mozilla/ipc/BackgroundUtils.h"
 #include "mozilla/net/CookieJarSettings.h"
 #include "nsContentUtils.h"
 #include "nsIContentSecurityPolicy.h"
@@ -176,12 +175,7 @@ nsresult FetchService::FetchInstance::Initialize(FetchArgs&& aArgs) {
     FETCH_LOG(("FetchInstance::Initialize [%p] request[%p]", this,
                mRequest.unsafeGetRawPtr()));
 
-    auto principalOrErr = PrincipalInfoToPrincipal(
-        mArgs.as<MainThreadFetchArgs>().mPrincipalInfo);
-    if (principalOrErr.isErr()) {
-      return principalOrErr.unwrapErr();
-    }
-    mPrincipal = principalOrErr.unwrap();
+    mPrincipal = mArgs.as<MainThreadFetchArgs>().mPrincipal;
     nsresult rv = NS_NewLoadGroup(getter_AddRefs(mLoadGroup), mPrincipal);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       return rv;
@@ -202,12 +196,7 @@ nsresult FetchService::FetchInstance::Initialize(FetchArgs&& aArgs) {
     FETCH_LOG(("FetchInstance::Initialize [%p] request[%p]", this,
                mRequest.unsafeGetRawPtr()));
 
-    auto principalOrErr =
-        PrincipalInfoToPrincipal(mArgs.as<WorkerFetchArgs>().mPrincipalInfo);
-    if (principalOrErr.isErr()) {
-      return principalOrErr.unwrapErr();
-    }
-    mPrincipal = principalOrErr.unwrap();
+    mPrincipal = mArgs.as<WorkerFetchArgs>().mPrincipal;
     nsresult rv = NS_NewLoadGroup(getter_AddRefs(mLoadGroup), mPrincipal);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       return rv;
@@ -317,6 +306,14 @@ bool FetchService::FetchInstance::IsLocalHostFetch() const {
     return false;
   }
   return res;
+}
+
+bool FetchService::FetchInstance::IsServiceWorkerEligible() const {
+  if (!mArgs.is<WorkerFetchArgs>() ||
+      mArgs.as<WorkerFetchArgs>().mController.isNothing()) {
+    return false;
+  }
+  return mRequest && !mRequest->SkipServiceWorker();
 }
 
 void FetchService::FetchInstance::Cancel(bool aForceAbort) {
@@ -850,7 +847,11 @@ RefPtr<FetchServicePromises> FetchService::Fetch(FetchArgs&& aArgs) {
     return NetworkErrorResponse(rv, fetch->Args());
   }
 
-  if (mOffline && !fetch->IsLocalHostFetch()) {
+  // A controlled client's request has to be dispatched to the service worker
+  // before the network is consulted, so it cannot be failed here. If no
+  // service worker answers it, the channel fails on its own while offline.
+  if (mOffline && !fetch->IsLocalHostFetch() &&
+      !fetch->IsServiceWorkerEligible()) {
     FETCH_LOG(("FetchService::Fetch network offline"));
     return NetworkErrorResponse(NS_ERROR_OFFLINE, fetch->Args());
   }

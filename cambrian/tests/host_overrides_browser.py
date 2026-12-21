@@ -135,7 +135,9 @@ def content(m, script, args=None):
 def check_result(check, records, baseline):
     result_obj = check.get("result") if isinstance(check.get("result"), dict) else {}
     if check["name"] == "process-path":
-        return bool(result_obj.get("launched")) == (check["expected"] == "on") and (check["expected"] != "on" or result_obj.get("pid", 0) > 0)
+        if check["expected"] == "parent":
+            return result_obj.get("socketProcessAPI") is False and result_obj.get("parent") is True
+        return result_obj.get("socketProcessAPI") is True and bool(result_obj.get("launched")) == (check["expected"] == "on") and (check["expected"] != "on" or result_obj.get("pid", 0) > 0)
     if check["name"] == "untrusted-navigation-insecure":
         return result_obj.get("title") == "host override" and result_obj.get("origin") == check["url"].rsplit("/", 1)[0] and result_obj.get("location") == check["url"]
     if check["name"].startswith("indicator-"):
@@ -247,7 +249,7 @@ def main():
     parser.add_argument("--overrides", default="dev-test.invalid=127.0.0.2")
     parser.add_argument("--report", required=True)
     parser.add_argument("--baseline", action="store_true", help="expect mapped cases to fail")
-    parser.add_argument("--socket-process", choices=("on", "off"), default="on")
+    parser.add_argument("--socket-process", choices=("on", "off", "parent"), default="parent")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     results = {"firefox": args.firefox, "overrides": args.overrides, "baseline": args.baseline, "checks": [], "setup": {}}
@@ -269,8 +271,9 @@ def main():
             if "dns-proof.invalid=" not in initial_overrides:
                 initial_overrides += ",dns-proof.invalid=127.0.0.2"
             (profile / "user.js").write_text(f"user_pref('marionette.port', {marionette_port});\n" + f"user_pref('network.host_overrides', {json.dumps(initial_overrides)});\n", encoding="utf-8")
-            with (profile / "user.js").open("a") as prefs:
-                prefs.write("user_pref('network.process.enabled', " + ("true" if args.socket_process == "on" else "false") + ");\n")
+            if args.socket_process != "parent":
+                with (profile / "user.js").open("a") as prefs:
+                    prefs.write("user_pref('network.process.enabled', " + ("true" if args.socket_process == "on" else "false") + ");\n")
             results["setup"]["socketProcessRequested"] = args.socket_process
             log = temp / "firefox.log"
             env = os.environ.copy()
@@ -416,7 +419,7 @@ def main():
                         results["checks"].extend([{"name": "cookie-persistence", "url": "", "result": {"ok": False, "error": str(exc)}}, {"name": "cors-matrix", "url": "", "result": {"ok": False, "error": str(exc)}}])
                 if not args.baseline:
                     marionette.command("Marionette:SetContext", {"value": "chrome"})
-                    process_info = content(marionette, "const io = Components.classes['@mozilla.org/network/io-service;1'].getService(Components.interfaces.nsIIOService); return {launched:io.socketProcessLaunched,pid:io.socketProcessId};")
+                    process_info = content(marionette, "const io = Components.classes['@mozilla.org/network/io-service;1'].getService(Components.interfaces.nsIIOService); const info = Components.classes['@mozilla.org/xre/app-info;1'].getService(Components.interfaces.nsIXULRuntime); return {parent:info.processType === Components.interfaces.nsIXULRuntime.PROCESS_TYPE_DEFAULT,socketProcessAPI:'socketProcessLaunched' in io,launched:io.socketProcessLaunched,pid:io.socketProcessId};")
                     results["checks"].append({"name": "process-path", "expected": args.socket_process, "result": process_info})
                     marionette.command("Marionette:SetContext", {"value": "content"})
             finally:

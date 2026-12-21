@@ -10,7 +10,7 @@ plugins to our ESLint configuration.
 ## General Notes
 
 - Enabling of new rules and adding plugins should happen in agreement with the
-  [JavaScript Usage, Tools and Style module owner and peers](/mots/index.html#javascript-usage-tools-and-style).
+  [JavaScript Usage, Tools and Style module owner and peers](/mots/index.md#javascript-usage-tools-and-style).
 
 - Enabling of rules for sub-components should also be discussed with the owner
   and peers.
@@ -74,7 +74,7 @@ New rules should be added in one of the configurations in
 {searchfox}`eslint-plugin-mozilla <tools/lint/eslint/eslint-plugin-mozilla/lib/configs>`.
 
 These will then automatically be applied to the relevant places.
-eslint-plugin-mozilla is used by a few projects outside of mozilla-central,
+eslint-plugin-mozilla is used by a few projects outside of the Firefox repository,
 so they will pick up the rule addition when eslint-plugin-mozilla is next released.
 
 Where existing failures are disabled/turned to warnings, these should be handled

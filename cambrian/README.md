@@ -1,8 +1,8 @@
-# CambrianFirefox 157.0
+# CambrianFirefox 162.0.1
 
-This fork packages the `FIREFOX_157_0_RELEASE` source revision
-`fdd757a2e09c9471cddf383e64e631e4ce178499` from
-`https://github.com/rileymat-codex/cambrian-firefox`. It is a working fork
+This fork packages the `FIREFOX_162_0_1_RELEASE` source revision
+`ce6adfe35a9021167733ceda961c17a59df8928b` from
+`https://github.com/oscmp-cambrian/cambrian-firefox`. It is a working fork
 label, not an official Mozilla binary. The browser inside the archive keeps
 Firefox's upstream application name and resources, including its Mozilla
 license files.
@@ -54,11 +54,11 @@ sparse packaging worktree contains only `cambrian/`; it is not a build source
 checkout. A reproducible command sequence is:
 
 ```sh
-git clone --branch feature/host-overrides https://github.com/rileymat-codex/cambrian-firefox.git
+git clone --branch firefox-162-rain https://github.com/oscmp-cambrian/cambrian-firefox.git
 cd cambrian-firefox
 git rev-parse HEAD
-export MOZ_OBJDIR="$HOME/builds/cambrian-firefox-157.0/objdir"
-export CAMBRIAN_PACKAGE_OUTPUT="$HOME/CambrianFirefox-157.0-ubuntu.tar.xz"
+export MOZ_OBJDIR="$HOME/builds/cambrian-firefox-162.0.1/objdir"
+export CAMBRIAN_PACKAGE_OUTPUT="$HOME/CambrianFirefox-162.0.1-ubuntu.tar.xz"
 ./cambrian/bootstrap.sh
 ./cambrian/build.sh -j4
 ./cambrian/package.sh

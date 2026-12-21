@@ -4,7 +4,7 @@ Intermittent oranges are test failures which happen intermittently,
 in a seemingly random way. Many of such failures could be avoided by
 good test writing principles. This page tries to explain some of
 those principles for use by people who contribute tests, and also
-those who review them for inclusion into mozilla-central.
+those who review them for inclusion into the Firefox repository.
 
 They are also called flaky tests in other projects.
 
@@ -328,7 +328,7 @@ should be taken into account. For example consecutive calls to
 [Date()](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/Date) don't
 guarantee to get different values. Also when crossing XPCOM different
 time implementations can give surprising results. For example when
-comparing a timestamp got through {ref}`PR_Now` with one
+comparing a timestamp got through {doc}`/nspr/reference/pr_now` with one
 got though a JavaScript date, the last call could result in the past of
 the first call! These differences are more pronounced on Windows, where
 the skew can be up to 16ms. Globally, the timers' resolutions are

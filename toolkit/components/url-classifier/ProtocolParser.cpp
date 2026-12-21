@@ -20,6 +20,7 @@
 #include "mozilla/EndianUtils.h"
 #include "mozilla/ErrorNames.h"
 #include "mozilla/IntegerPrintfMacros.h"
+#include "nsCharSeparatedTokenizer.h"
 
 // MOZ_LOG=UrlClassifierProtocolParser:5
 extern mozilla::LazyLogModule gUrlClassifierDbServiceLog;
@@ -1216,6 +1217,10 @@ nsresult ProtocolParserProtobufV5::ProcessOneResponse(
       break;
     case v5::HashList::COMPRESSED_ADDITIONS_NOT_SET:
       break;
+  }
+  if (NS_FAILED(rv)) {
+    PARSER_LOG(("Failed to parse encoded additions."));
+    return rv;
   }
 
   if (aHashList.has_compressed_removals()) {

@@ -28,6 +28,7 @@
 #include "mozilla/dom/ElementInlines.h"
 #include "mozilla/dom/HTMLBRElement.h"
 #include "mozilla/dom/NameSpaceConstants.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/Selection.h"
 #include "mozilla/dom/Text.h"
 
@@ -47,7 +48,6 @@
 #include "nsISupportsImpl.h"
 #include "nsLiteralString.h"
 #include "nsNameSpaceManager.h"
-#include "nsRange.h"
 #include "nsReadableUtils.h"
 #include "nsString.h"
 #include "nsStringFwd.h"
@@ -275,7 +275,16 @@ nsresult HTMLEditor::SetInlinePropertiesAsSubAction(
     return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
   }
 
-  if (SelectionRef().IsCollapsed()) {
+  // Due to a bug of a selection modifier, some ranges may be in native
+  // anonymous nodes. In that case, the range boundary is not editable. So, we
+  // can ban the bogus ranges with calling EnsureOnlyEditableRanges().
+  // TODO: We should adjust the range boundary container to the closest editable
+  // container. Then, we can apply style with ignoring non-editable nodes.
+  AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
+  selectionRanges.EnsureOnlyEditableRanges(aEditingHost);
+  selectionRanges.RemoveCollapsedRanges(
+      AutoClonedRangeArray::PreservePrimaryRangeIfAllRangesCollapsed::No);
+  if (selectionRanges.IsCollapsed()) {
     // Manipulating text attributes on a collapsed selection only sets state
     // for the next text insertion
     mPendingStylesToApplyToNewContent->PreserveStyles(aStylesToSet);
@@ -310,7 +319,6 @@ nsresult HTMLEditor::SetInlinePropertiesAsSubAction(
   //       mutation event listeners.  We should try to delete this in a bug.
   AutoTransactionsConserveSelection dontChangeMySelection(*this);
 
-  AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
   nsresult rv = SetInlinePropertiesAroundRanges(selectionRanges, aStylesToSet,
                                                 aEditingHost);
   if (NS_FAILED(rv)) {
@@ -335,7 +343,7 @@ nsresult HTMLEditor::SetInlinePropertiesAroundRanges(
   MOZ_ASSERT(!aRanges.HasSavedRanges());
   for (const EditorInlineStyleAndValue& styleToSet : aStylesToSet) {
     AutoInlineStyleSetter inlineStyleSetter(styleToSet);
-    for (OwningNonNull<nsRange>& domRange : aRanges.Ranges()) {
+    for (OwningNonNull<dom::Range>& domRange : aRanges.Ranges()) {
       inlineStyleSetter.Reset();
       auto rangeOrError =
           [&]() MOZ_CAN_RUN_SCRIPT -> Result<EditorDOMRange, nsresult> {
@@ -418,7 +426,7 @@ nsresult HTMLEditor::SetInlinePropertiesAroundRanges(
         }
         DebugOnly<nsresult> rvIgnored = domRange->CollapseTo(emptyTextNode, 0);
         NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
-                             "nsRange::CollapseTo() failed, but ignored");
+                             "Range::CollapseTo() failed, but ignored");
         continue;
       }
 
@@ -1287,11 +1295,11 @@ Result<CaretPoint, nsresult> HTMLEditor::AutoInlineStyleSetter::ApplyStyle(
           aContent, MOZ_KnownLive(HTMLPropertyRef()),
           !mAttribute ? HTMLEditor::DoNothingForNewElement
                       // MOZ_CAN_RUN_SCRIPT_BOUNDARY due to bug 1758868
-                      : [&](HTMLEditor& aHTMLEditor, Element& aNewElement,
+                      : [&](HTMLEditor& /*aHTMLEditor*/, Element& aNewElement,
                             const EditorDOMPoint&) MOZ_CAN_RUN_SCRIPT_BOUNDARY {
-                          nsresult rv =
-                              aNewElement.SetAttr(kNameSpaceID_None, mAttribute,
-                                                  attributeValue, false);
+                          nsresult rv = aNewElement.SetAttr(
+                              kNameSpaceID_None, mAttribute, attributeValue,
+                              false, IsKnownNewAttr::Yes);
                           NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                                                "Element::SetAttr() failed");
                           return rv;
@@ -1960,7 +1968,8 @@ HTMLEditor::AutoInlineStyleSetter::ExtendOrShrinkRangeToApplyTheStyle(
             range.EndRef(),
             // We don't want to wrap only the padding line break into the new
             // styled element.
-            PaddingForEmptyBlock::Unnecessary, aEditingHost);
+            TreatAsUnnecessaryLineBreak{LineBreakFor::PaddingForEmptyBlock},
+            aEditingHost);
     if (nextThing.MaybeIgnoredLineBreak().isSome() &&
         nextThing.MaybeIgnoredLineBreak()->IsInclusiveDescendantOf(
             aEditingHost) &&
@@ -2986,7 +2995,7 @@ nsresult HTMLEditor::GetInlinePropertyBase(const EditorInlineStyle& aStyle,
   bool first = true;
 
   const bool isCollapsed = SelectionRef().IsCollapsed();
-  RefPtr<nsRange> range = SelectionRef().GetRangeAt(0);
+  RefPtr<dom::Range> range = SelectionRef().GetRangeAt(0);
   // XXX: Should be a while loop, to get each separate range
   // XXX: ERROR_HANDLING can currentItem be null?
   if (range) {
@@ -3419,7 +3428,16 @@ nsresult HTMLEditor::RemoveInlinePropertiesAsSubAction(
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
                        "EditorBase::CommitComposition() failed, but ignored");
 
-  if (SelectionRef().IsCollapsed()) {
+  // Due to a bug of a selection modifier, some ranges may be in native
+  // anonymous nodes. In that case, the range boundary is not editable. So, we
+  // can ban the bogus ranges with calling EnsureOnlyEditableRanges().
+  // TODO: We should adjust the range boundary container to the closest editable
+  // container. Then, we can remove style with ignoring non-editable nodes.
+  AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
+  selectionRanges.EnsureOnlyEditableRanges(aEditingHost);
+  selectionRanges.RemoveCollapsedRanges(
+      AutoClonedRangeArray::PreservePrimaryRangeIfAllRangesCollapsed::No);
+  if (selectionRanges.IsCollapsed()) {
     // Manipulating text attributes on a collapsed selection only sets state
     // for the next text insertion
     mPendingStylesToApplyToNewContent->ClearStyles(aStylesToRemove);
@@ -3455,7 +3473,6 @@ nsresult HTMLEditor::RemoveInlinePropertiesAsSubAction(
   //       mutation event listeners.  We should try to delete this in a bug.
   AutoTransactionsConserveSelection dontChangeMySelection(*this);
 
-  AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
   for (const EditorInlineStyle& styleToRemove : aStylesToRemove) {
     // The ranges may be updated by changing the DOM tree.  In strictly
     // speaking, we should save and restore the ranges at every range loop,
@@ -3468,7 +3485,7 @@ nsresult HTMLEditor::RemoveInlinePropertiesAsSubAction(
     if (styleToRemove.IsInvertibleWithCSS()) {
       styleInverter.emplace(EditorInlineStyleAndValue::ToInvert(styleToRemove));
     }
-    for (OwningNonNull<nsRange>& selectionRange : selectionRanges.Ranges()) {
+    for (OwningNonNull<dom::Range>& selectionRange : selectionRanges.Ranges()) {
       AutoTrackDOMRange trackSelectionRange(RangeUpdaterRef(), &selectionRange);
       // If we're removing <a name>, we don't want to split ancestors because
       // the split fragment will keep working as named anchor.  Therefore, we
@@ -3652,9 +3669,8 @@ nsresult HTMLEditor::RemoveInlinePropertiesAsSubAction(
                     : range.EndRef();
             DebugOnly<nsresult> rvIgnored = selectionRange->SetStartAndEnd(
                 startPoint.ToRawRangeBoundary(), endPoint.ToRawRangeBoundary());
-            NS_WARNING_ASSERTION(
-                NS_SUCCEEDED(rvIgnored),
-                "nsRange::SetStartAndEnd() failed, but ignored");
+            NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
+                                 "Range::SetStartAndEnd() failed, but ignored");
           };
 
       if (arrayOfContentsToInvertStyle.IsEmpty()) {
@@ -3984,7 +4000,7 @@ nsresult HTMLEditor::IncrementOrDecrementFontSizeAsSubAction(
 
   AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
   MOZ_ALWAYS_TRUE(selectionRanges.SaveAndTrackRanges(*this));
-  for (const OwningNonNull<nsRange>& domRange : selectionRanges.Ranges()) {
+  for (const OwningNonNull<dom::Range>& domRange : selectionRanges.Ranges()) {
     // TODO: We should stop extending the range outside ancestor blocks because
     //       we don't need to do it for setting inline styles.  However, here is
     //       chrome only handling path.  Therefore, we don't need to fix here

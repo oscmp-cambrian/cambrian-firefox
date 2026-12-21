@@ -16,7 +16,6 @@
 #include "mozilla/dom/AudioDecoderBinding.h"
 #include "mozilla/dom/EncodedAudioChunk.h"
 #include "mozilla/dom/EncodedAudioChunkBinding.h"
-#include "mozilla/dom/ImageUtils.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/TypedArray.h"
 #include "mozilla/dom/WebCodecsUtils.h"
@@ -143,6 +142,12 @@ static bool CanDecodeAudio(const Config& aConfig) {
   if (!IsSupportedAudioCodec(aConfig.mCodec)) {
     return false;
   }
+  if (aConfig.mNumberOfChannels > AudioInfo::MAX_CHANNEL_COUNT ||
+      aConfig.mSampleRate > AudioInfo::MAX_RATE) {
+    LOG("Unsupported audio configuration: {} channels at {} Hz",
+        aConfig.mNumberOfChannels, aConfig.mSampleRate);
+    return false;
+  }
   bool typeSupported = false;
   // TODO: Instead of calling CanHandleContainerType with the guessed the
   // containers, DecoderTraits should provide an API to tell if a codec is
@@ -199,6 +204,25 @@ static nsTArray<UniquePtr<TrackInfo>> GetTracksInfo(
     }
   }
   return {};
+}
+
+// https://w3c.github.io/webcodecs/pcm_codec_registration.html#fully-qualified-codec-strings
+// "pcm-u8, using format u8", "pcm-s16, using format s16", "pcm-s24, using
+// three byte (24-bit) samples", "pcm-s32, using format s32".
+static Maybe<uint32_t> IntegerPCMBitDepth(const nsAString& aCodec) {
+  if (aCodec.EqualsLiteral("pcm-u8")) {
+    return Some(8u);
+  }
+  if (aCodec.EqualsLiteral("pcm-s16")) {
+    return Some(16u);
+  }
+  if (aCodec.EqualsLiteral("pcm-s24")) {
+    return Some(24u);
+  }
+  if (aCodec.EqualsLiteral("pcm-s32")) {
+    return Some(32u);
+  }
+  return Nothing();
 }
 
 static Result<Ok, nsresult> CloneConfiguration(
@@ -271,6 +295,18 @@ Result<UniquePtr<TrackInfo>, nsresult> AudioDecoderTraits::CreateTrackInfo(
 
   ai->mChannels = aConfig.mNumberOfChannels;
   ai->mRate = aConfig.mSampleRate;
+  if (Maybe<uint32_t> bitDepth = IntegerPCMBitDepth(aConfig.mCodec)) {
+    ai->mBitDepth = *bitDepth;
+  }
+
+  if (aConfig.mCodec.EqualsLiteral("opus")) {
+    OpusCodecSpecificData opusData;
+    if (aConfig.mDescription && !aConfig.mDescription->IsEmpty()) {
+      opusData.mHeadersBinaryBlob = aConfig.mDescription;
+    }
+    ai->mCodecSpecificConfig = AudioCodecSpecificVariant{std::move(opusData)};
+    SetOpusOutputChannels(*ai);
+  }
 
   LOG("Created AudioInfo {} ({}ch {}Hz - with extra-data: {})",
       NS_ConvertUTF16toUTF8(aConfig.mCodec).get(), ai->mChannels, ai->mRate,

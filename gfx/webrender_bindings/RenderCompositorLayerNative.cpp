@@ -14,7 +14,6 @@
 #include "mozilla/gfx/Logging.h"
 #include "mozilla/gfx/gfxVars.h"
 #include "mozilla/layers/CompositionRecorder.h"
-#include "mozilla/layers/GpuFence.h"
 #include "mozilla/layers/NativeLayer.h"
 #include "mozilla/layers/ProfilerScreenshots.h"
 #include "mozilla/layers/SurfacePool.h"
@@ -24,6 +23,7 @@
 
 #if defined(MOZ_WAYLAND)
 #  include "mozilla/layers/NativeLayerWayland.h"
+#  include "mozilla/webrender/RenderLinuxTextureHost.h"
 #endif
 
 namespace mozilla::wr {
@@ -134,6 +134,10 @@ bool RenderCompositorLayerNative::EnableAsyncScreenshot() {
 void RenderCompositorLayerNative::GetCompositorCapabilities(
     CompositorCapabilities* aCaps) {
   RenderCompositor::GetCompositorCapabilities(aCaps);
+}
+
+uint32_t RenderCompositorLayerNative::GetMaxPartialPresentRects() {
+  return gfx::gfxVars::WebRenderMaxPartialPresentRects();
 }
 
 void RenderCompositorLayerNative::GetWindowProperties(
@@ -260,8 +264,6 @@ void RenderCompositorLayerNative::CompositorEndFrame() {
   DoFlush();
 #endif
 
-  mAddedLayers.Reverse();
-
   mNativeLayerRoot->SetLayers(mAddedLayers);
   mNativeLayerRoot->CommitToScreen();
   mSurfacePoolHandle->OnEndFrame();
@@ -286,12 +288,6 @@ void RenderCompositorLayerNative::UnbindNativeLayer() {
 
   mCurrentlyBoundNativeLayer->NotifySurfaceReady();
   mCurrentlyBoundNativeLayer = nullptr;
-}
-
-void RenderCompositorLayerNative::CreateSurface(
-    wr::NativeSurfaceId aId, wr::DeviceIntPoint aVirtualOffset,
-    wr::DeviceIntSize aTileSize, bool aIsOpaque) {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
 }
 
 void RenderCompositorLayerNative::CreateExternalSurface(wr::NativeSurfaceId aId,
@@ -357,10 +353,13 @@ void RenderCompositorLayerNativeOGL::AttachExternalImage(
   RenderTextureHost* image =
       RenderThread::Get()->GetRenderTexture(aExternalImage);
 
-  // image->Lock only uses the channel index to populate the returned
-  // `WrExternalImage`. Since we don't use that, it doesn't matter
-  // what channel index we pass.
-  image->Lock(0, mGL);
+  bool useGL = true;
+#if defined(MOZ_WAYLAND)
+  // LinuxTextureHost doesn't use GL context for direct composition.
+  useGL = !(image->AsRenderLinuxTextureHost() &&
+            image->AsRenderLinuxTextureHost()->SupportsDirectComposition());
+#endif
+  image->Lock(0, useGL ? mGL.get() : nullptr);
 
   RenderCompositorLayerNative::AttachExternalImage(aId, aExternalImage);
 }
@@ -370,16 +369,6 @@ void RenderCompositorLayerNative::DestroySurface(NativeSurfaceId aId) {
   MOZ_RELEASE_ASSERT(surfaceCursor != mSurfaces.end());
 
   mSurfaces.erase(surfaceCursor);
-}
-
-void RenderCompositorLayerNative::CreateTile(wr::NativeSurfaceId aId, int aX,
-                                             int aY) {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
-}
-
-void RenderCompositorLayerNative::DestroyTile(wr::NativeSurfaceId aId, int aX,
-                                              int aY) {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
 }
 
 /* static */
@@ -448,7 +437,8 @@ UniquePtr<RenderCompositor> RenderCompositorLayerNativeOGL::Create(
                     << gfx::hexa(gl.get());
     return nullptr;
   }
-  return MakeUnique<RenderCompositorLayerNativeOGL>(aWidget, std::move(gl));
+  return std::make_unique<RenderCompositorLayerNativeOGL>(aWidget,
+                                                          std::move(gl));
 }
 
 RenderCompositorLayerNativeOGL::RenderCompositorLayerNativeOGL(
@@ -508,7 +498,7 @@ void RenderCompositorLayerNativeOGL::InsertFrameDoneSync() {
     mGL->fDeleteSync(mThisFrameDoneFences->mSync);
   }
   mThisFrameDoneFences =
-      MakeUnique<BackPressureFences>(std::move(mPendingGpuFences));
+      std::make_unique<BackPressureFences>(std::move(mPendingGpuFences));
   mThisFrameDoneFences->mSync =
       mGL->fFenceSync(LOCAL_GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 #endif

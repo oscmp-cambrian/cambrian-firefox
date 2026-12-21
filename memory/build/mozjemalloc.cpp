@@ -464,13 +464,11 @@ class ArenaCollection {
 
     // We must hold the arena collection lock while updating the status
     // globally AND on each arena.
-    bool previous;
     {
       MutexAutoLock lock(mLock);
-      previous = mIsDeferredPurgeEnabled;
-      if (previous == aEnable) {
+      if (mIsDeferredPurgeEnabled == aEnable) {
         // There's nothing more to do.
-        return previous;
+        return aEnable;
       }
 
       mIsDeferredPurgeEnabled = aEnable;
@@ -482,7 +480,7 @@ class ArenaCollection {
 
     MayPurgeAll(PurgeIfThreshold, __func__);
 
-    return previous;
+    return aEnable;
   }
 
   bool IsDeferredPurgeEnabled() MOZ_REQUIRES(mLock) {
@@ -511,8 +509,8 @@ class ArenaCollection {
   //
   // Parameters:
   // aPeekOnly:     If true, check only if there is work to do without doing it.
-  // aReuseGraceMS: The time to wait with purge after a
-  //                significant re-use happened for an arena.
+  // aReuseGraceMS: The time to wait with purge after a page reuse happened
+  //                for an arena.
   // aKeepGoing:    If this returns false purging will cease.
   //
   // This could exit for 3 different reasons.
@@ -520,9 +518,9 @@ class ArenaCollection {
   //  - There are more requests but aKeepGoing() returned false. (returns true)
   //  - One arena is completely purged, (returns true).
   //
-  may_purge_now_result_t MayPurgeSteps(
-      bool aPeekOnly, uint32_t aReuseGraceMS,
-      const Maybe<std::function<bool()>>& aKeepGoing);
+  may_purge_now_result_t MayPurgeSteps(bool aPeekOnly, uint32_t aReuseGraceMS,
+                                       purge_keep_going_t aKeepGoing,
+                                       void* aClosure);
 
  private:
   const static arena_id_t MAIN_THREAD_ARENA_BIT = 0x1;
@@ -1005,29 +1003,11 @@ bool arena_t::SplitAndAllocRun(arena_run_t* aRun, size_t aSize, bool aLarge,
   return true;
 }
 
-void arena_t::InitChunk(arena_chunk_t* aChunk, size_t aMinCommittedPages) {
-  new (aChunk) arena_chunk_t(this);
-
-  mStats.mapped += kChunkSize;
-
-  // Setup the chunk's pages in two phases.  First we mark which pages are
-  // committed & decommitted and perform the decommit.  Then we update the map
-  // to create the runs.
-
-  // Clear the bits for the real header pages.
-  size_t i;
-  for (i = 0; i < gChunkHeaderNumPages - gPagesPerRealPage; i++) {
-    aChunk->mPageMap[i].bits = 0;
-  }
-  mStats.committed += gChunkHeaderNumPages - gPagesPerRealPage;
-
-  // Decommit the last header page (=leading page) as a guard.
-  MOZ_ASSERT(i % gPagesPerRealPage == 0);
-  pages_decommit((void*)(uintptr_t(aChunk) + (i << gPageSize2Pow)),
-                 gRealPageSize);
-  for (; i < gChunkHeaderNumPages; i++) {
-    aChunk->mPageMap[i].bits = CHUNK_MAP_DECOMMITTED;
-  }
+arena_chunk_t* arena_t::InitChunk(size_t aMinCommittedPages) {
+  // aMinCommittedPages will create a valid run.
+  MOZ_ASSERT(aMinCommittedPages > 0);
+  MOZ_ASSERT(aMinCommittedPages <=
+             gChunkNumPages - gChunkHeaderNumPages - gPagesPerRealPage);
 
   // If MALLOC_DECOMMIT is enabled then commit only the pages we're about to
   // use.  Otherwise commit all of them.
@@ -1047,10 +1027,43 @@ void arena_t::InitChunk(arena_chunk_t* aChunk, size_t aMinCommittedPages) {
       gChunkNumPages - gPagesPerRealPage - gChunkHeaderNumPages;
 #endif
 
+  // Map the chunk, committing only the header pages and the fresh usable pages;
+  // the remainder (any uncommitted middle pages plus the trailing guard page)
+  // is left reserved.
+  arena_chunk_t* chunk = (arena_chunk_t*)arena_chunk_alloc(
+      mChunkAllocator, kChunkSize, kChunkSize,
+      (gChunkHeaderNumPages + n_fresh_pages) << gPageSize2Pow);
+  if (!chunk) {
+    return nullptr;
+  }
+
+  new (chunk) arena_chunk_t(this);
+
+  mStats.mapped += kChunkSize;
+
+  // Setup the chunk's pages in two phases.  First we mark which pages are
+  // committed & decommitted and perform the decommit.  Then we update the map
+  // to create the runs.
+
+  // Clear the bits for the real header pages.
+  size_t i;
+  for (i = 0; i < gChunkHeaderNumPages - gPagesPerRealPage; i++) {
+    chunk->mPageMap[i].bits = 0;
+  }
+  mStats.committed += gChunkHeaderNumPages - gPagesPerRealPage;
+
+  // Decommit the last header page (=leading page) as a guard.
+  MOZ_ASSERT(i % gPagesPerRealPage == 0);
+  pages_decommit((void*)(uintptr_t(chunk) + (i << gPageSize2Pow)),
+                 gRealPageSize);
+  for (; i < gChunkHeaderNumPages; i++) {
+    chunk->mPageMap[i].bits = CHUNK_MAP_DECOMMITTED;
+  }
+
   // The committed pages are marked as Fresh.  Our caller, SplitAndAllocRun will
   // update this when it uses them.
   for (size_t j = 0; j < n_fresh_pages; j++) {
-    aChunk->mPageMap[i + j].bits = CHUNK_MAP_ZEROED | CHUNK_MAP_FRESH;
+    chunk->mPageMap[i + j].bits = CHUNK_MAP_ZEROED | CHUNK_MAP_FRESH;
   }
   i += n_fresh_pages;
   mNumFresh += n_fresh_pages;
@@ -1061,25 +1074,20 @@ void arena_t::InitChunk(arena_chunk_t* aChunk, size_t aMinCommittedPages) {
   MOZ_ASSERT(i == gChunkNumPages - gPagesPerRealPage);
 #endif
 
-  // If MALLOC_DECOMMIT is defined, then this will decommit the remainder of the
-  // chunk plus the last page which is a guard page, if it is not defined it
-  // will only decommit the guard page.
+  // The remainder of the chunk (any uncommitted middle pages plus the trailing
+  // guard page) needs to be marked decommitted so the page map matches the
+  // state of the pages.
   MOZ_ASSERT(i % gPagesPerRealPage == 0);
-  pages_decommit((void*)(uintptr_t(aChunk) + (i << gPageSize2Pow)),
-                 (gChunkNumPages - i) << gPageSize2Pow);
   for (; i < gChunkNumPages; i++) {
-    aChunk->mPageMap[i].bits = CHUNK_MAP_DECOMMITTED;
+    chunk->mPageMap[i].bits = CHUNK_MAP_DECOMMITTED;
   }
 
-  // aMinCommittedPages will create a valid run.
-  MOZ_ASSERT(aMinCommittedPages > 0);
-  MOZ_ASSERT(aMinCommittedPages <=
-             gChunkNumPages - gChunkHeaderNumPages - gPagesPerRealPage);
-
   // Create the run.
-  aChunk->mPageMap[gChunkHeaderNumPages].bits |= gMaxLargeClass;
-  aChunk->mPageMap[gChunkNumPages - gPagesPerRealPage - 1].bits |=
+  chunk->mPageMap[gChunkHeaderNumPages].bits |= gMaxLargeClass;
+  chunk->mPageMap[gChunkNumPages - gPagesPerRealPage - 1].bits |=
       gMaxLargeClass;
+
+  return chunk;
 }
 
 void arena_t::RemoveChunk(arena_chunk_t* aChunk) {
@@ -1140,56 +1148,71 @@ void arena_t::DemoteChunkToSpare(arena_chunk_t* aChunk) {
 }
 
 arena_run_t* arena_t::AllocRun(size_t aSize, bool aLarge, bool aZero) {
-  arena_run_t* run;
-  arena_chunk_map_t* mapelm;
-
   MOZ_ASSERT(aSize <= gMaxLargeClass);
   MOZ_ASSERT((aSize & gPageSizeMask) == 0);
 
   // Search the arena's chunks for the best fit.
-  mapelm = mRunsAvail.SearchOrNext(aSize);
+  arena_chunk_map_t* mapelm = mRunsAvail.SearchOrNext(aSize);
   if (mapelm) {
     arena_chunk_t* chunk = GetChunkForPtr(mapelm);
     size_t pageind = (uintptr_t(mapelm) - uintptr_t(chunk->mPageMap)) /
                      sizeof(arena_chunk_map_t);
 
     MOZ_ASSERT((chunk->mPageMap[pageind].bits & CHUNK_MAP_BUSY) == 0);
-    run = (arena_run_t*)(uintptr_t(chunk) + (pageind << gPageSize2Pow));
+    arena_run_t* run =
+        (arena_run_t*)(uintptr_t(chunk) + (pageind << gPageSize2Pow));
     mRunsAvail.Remove(mapelm);
+
+    // Update page map.
+    if (!SplitAndAllocRun(run, aSize, aLarge, aZero)) {
+      mRunsAvail.Insert(mapelm);
+      return nullptr;
+    }
+    return run;
   } else if (!mSpares.isEmpty()) {
     arena_chunk_t* chunk = mSpares.popFront();
     MOZ_ASSERT(!chunk->mIsPurging);
 
+    arena_run_t* run = (arena_run_t*)(uintptr_t(chunk) +
+                                      (gChunkHeaderNumPages << gPageSize2Pow));
+    MOZ_ASSERT((chunk->mPageMap[gChunkHeaderNumPages].bits & CHUNK_MAP_BUSY) ==
+               0);
+
+    // If the chunk is dirty it must be in mChunksDirty for
+    // SplitAndAllocRun() to work correctly, so this runs before
+    // SplitAndAllocRun(), even if SplitAndAllocRun() removes the chunk drom
+    // mChunksDirty anyway..
     if (chunk->mNumDirty) {
       MOZ_ASSERT(!mChunksDirty.ElementProbablyInList(chunk));
       mChunksDirty.pushFront(chunk);
     }
 
-    run = (arena_run_t*)(uintptr_t(chunk) +
-                         (gChunkHeaderNumPages << gPageSize2Pow));
-    MOZ_ASSERT((chunk->mPageMap[gChunkHeaderNumPages].bits & CHUNK_MAP_BUSY) ==
-               0);
-    mapelm = &chunk->mPageMap[gChunkHeaderNumPages];
+    if (!SplitAndAllocRun(run, aSize, aLarge, aZero)) {
+      // On failure rather than put the chunk back in mSpares, release it
+      // altogether.  Since we're obviously running low on memory anyway.
+      RemoveChunk(chunk);
+      arena_chunk_dealloc(mChunkAllocator, (void*)chunk, kChunkSize);
+      return nullptr;
+    }
+
+    return run;
   } else {
     // No usable runs.  Create a new chunk from which to allocate
     // the run.
-    arena_chunk_t* chunk = (arena_chunk_t*)arena_chunk_alloc(
-        mChunkAllocator, kChunkSize, kChunkSize);
+    arena_chunk_t* chunk = InitChunk(aSize >> gPageSize2Pow);
     if (!chunk) {
       return nullptr;
     }
 
-    InitChunk(chunk, aSize >> gPageSize2Pow);
-    run = (arena_run_t*)(uintptr_t(chunk) +
-                         (gChunkHeaderNumPages << gPageSize2Pow));
-    mapelm = &chunk->mPageMap[gChunkHeaderNumPages];
+    arena_run_t* run = (arena_run_t*)(uintptr_t(chunk) +
+                                      (gChunkHeaderNumPages << gPageSize2Pow));
+
+    bool result = SplitAndAllocRun(run, aSize, aLarge, aZero);
+    MOZ_RELEASE_ASSERT(result,
+                       "SplitAndAllocRun() won't fail because InitChunk should "
+                       "have left enough pages committed");
+    return run;
   }
-  // Update page map.
-  if (!SplitAndAllocRun(run, aSize, aLarge, aZero)) {
-    mRunsAvail.Insert(mapelm);
-    return nullptr;
-  }
-  return run;
 }
 
 void arena_t::UpdateMaxDirty() {
@@ -1292,7 +1315,7 @@ size_t arena_t::ExtraCommitPages(size_t aReqPages, size_t aRemainingPages) {
 #endif
 
 ArenaPurgeResult arena_t::Purge(PurgeCondition aCond, PurgeStats& aStats,
-                                const Maybe<std::function<bool()>>& aKeepGoing)
+                                purge_keep_going_t aKeepGoing, void* aClosure)
     MOZ_EXCLUDES(mLock) {
   mLock.Lock();
 
@@ -1320,7 +1343,7 @@ ArenaPurgeResult arena_t::Purge(PurgeCondition aCond, PurgeStats& aStats,
   chunk = PurgeGetDirtyChunk(aCond, aStats);
   mLock.Unlock();
   if (chunk) {
-    return PurgeDirtyPages(chunk, aCond, aStats, aKeepGoing);
+    return PurgeDirtyPages(chunk, aCond, aStats, aKeepGoing, aClosure);
   }
 
   return ReachedThresholdOrBusy;
@@ -1348,6 +1371,17 @@ arena_chunk_t* arena_t::PurgeGetSpareChunk(PurgeStats& aStats)
   RemoveChunk(chunk);
 
   return chunk;
+}
+
+arena_chunk_t* arena_t::GetExcessSpareChunk() MOZ_REQUIRES(mLock) {
+  if (!mSpares.isEmpty() && !mSpares.isSingle()) {
+    arena_chunk_t* chunk = mSpares.popBack();
+    MOZ_ASSERT(!chunk->mIsPurging);
+    RemoveChunk(chunk);
+    return chunk;
+  }
+
+  return nullptr;
 }
 
 arena_chunk_t* arena_t::PurgeGetDirtyChunk(PurgeCondition aCond,
@@ -1405,9 +1439,11 @@ arena_chunk_t* arena_t::PurgeGetDirtyChunk(PurgeCondition aCond,
   return chunk;
 }
 
-ArenaPurgeResult arena_t::PurgeDirtyPages(
-    arena_chunk_t* aChunk, PurgeCondition aCond, PurgeStats& aStats,
-    const Maybe<std::function<bool()>>& aKeepGoing) MOZ_EXCLUDES(mLock) {
+ArenaPurgeResult arena_t::PurgeDirtyPages(arena_chunk_t* aChunk,
+                                          PurgeCondition aCond,
+                                          PurgeStats& aStats,
+                                          purge_keep_going_t aKeepGoing,
+                                          void* aClosure) MOZ_EXCLUDES(mLock) {
   // True if we should continue purging memory from this arena.
   bool continue_purge_arena = true;
 
@@ -1469,7 +1505,7 @@ ArenaPurgeResult arena_t::PurgeDirtyPages(
 
     // Check budget outside any lock, after the madvise/decommit which is the
     // potentially expensive operation.
-    keep_going = aKeepGoing ? (*aKeepGoing)() : true;
+    keep_going = aKeepGoing ? aKeepGoing(aClosure) : true;
 
     bool arena_is_dying;
     {
@@ -1509,7 +1545,8 @@ ArenaPurgeResult arena_t::PurgeDirtyPages(
 
 ArenaPurgeResult arena_t::PurgeLoop(PurgeCondition aCond, const char* aCaller,
                                     uint32_t aReuseGraceMS,
-                                    Maybe<std::function<bool()>> aKeepGoing) {
+                                    purge_keep_going_t aKeepGoing,
+                                    void* aClosure) {
   PurgeStats purge_stats(mId, mLabel, aCaller);
 
 #ifdef MOZJEMALLOC_PROFILING_CALLBACKS
@@ -1526,12 +1563,11 @@ ArenaPurgeResult arena_t::PurgeLoop(PurgeCondition aCond, const char* aCaller,
   uint64_t now;
   ArenaPurgeResult pr;
   do {
-    pr = Purge(aCond, purge_stats, aKeepGoing);
+    pr = Purge(aCond, purge_stats, aKeepGoing, aClosure);
     now = aReuseGraceMS ? GetTimestampNS() : 0;
-  } while (
-      pr == NotDone &&
-      (!aReuseGraceMS || (now - mLastSignificantReuseNS >= reuseGraceNS)) &&
-      (!aKeepGoing || (*aKeepGoing)()));
+  } while (pr == NotDone &&
+           (!aReuseGraceMS || (now - mLastPageReuseNS >= reuseGraceNS)) &&
+           (!aKeepGoing || aKeepGoing(aClosure)));
 
 #ifdef MOZJEMALLOC_PROFILING_CALLBACKS
   if (callbacks) {
@@ -1633,9 +1669,10 @@ bool arena_t::PurgeInfo::ScanForFirstDirtyPage() {
     } else {
       arena_run_t* run =
           reinterpret_cast<arena_run_t*>(run_bits & ~gPageSizeMask);
-      MOZ_ASSERT(run == reinterpret_cast<arena_run_t*>(
-                            reinterpret_cast<uintptr_t>(mChunk) +
-                            (run_idx << gPageSize2Pow)));
+      MOZ_DIAGNOSTIC_ASSERT(run == reinterpret_cast<arena_run_t*>(
+                                       reinterpret_cast<uintptr_t>(mChunk) +
+                                       (run_idx << gPageSize2Pow)));
+      MOZ_DIAGNOSTIC_ASSERT(run->mMagic == ARENA_RUN_MAGIC);
       run_pages = run->mBin->mRunSizePages;
     }
     MOZ_ASSERT(run_pages > 0);
@@ -2209,7 +2246,7 @@ void* arena_t::MallocSmall(size_t aSize, bool aZero) {
     mStats.operations++;
   }
   if (num_dirty_after < num_dirty_before) {
-    NotifySignificantReuse();
+    NotifyPageReuse();
   }
   if (!aZero) {
     ApplyZeroOrJunk(ret, aSize);
@@ -2239,7 +2276,7 @@ void* arena_t::MallocLarge(size_t aSize, bool aZero) {
     mStats.operations++;
   }
   if (num_dirty_after < num_dirty_before) {
-    NotifySignificantReuse();
+    NotifyPageReuse();
   }
 
   if (!aZero) {
@@ -2310,7 +2347,7 @@ void* arena_t::PallocLarge(size_t aAlignment, size_t aSize, size_t aAllocSize) {
     mStats.operations++;
   }
   if (num_dirty_after < num_dirty_before) {
-    NotifySignificantReuse();
+    NotifyPageReuse();
   }
   // Note that since Bug 1488780we don't attempt purge dirty memory on this code
   // path. In general there won't be dirty memory above the threshold after an
@@ -2704,6 +2741,7 @@ static inline void arena_dalloc(void* aPtr, size_t aOffset, arena_t* aArena) {
   }
 
   purge_action_t purge_action;
+  arena_chunk_t* chunk_to_dealloc;
   {
     MOZ_DIAGNOSTIC_ASSERT(arena->mLock.SafeOnThisThread());
     MaybeMutexAutoLock lock(arena->mLock);
@@ -2722,9 +2760,16 @@ static inline void arena_dalloc(void* aPtr, size_t aOffset, arena_t* aArena) {
       arena->DallocLarge(chunk, aPtr);
     }
 
+    // If there is more than one spare chunk then return an excess chunk.
+    chunk_to_dealloc = arena->GetExcessSpareChunk();
     purge_action = arena->ShouldStartPurge();
-  }
 
+  }  // unlock the arena
+
+  if (chunk_to_dealloc) {
+    arena_chunk_dealloc(arena->mChunkAllocator, (void*)chunk_to_dealloc,
+                        kChunkSize);
+  }
   arena->MayDoOrQueuePurge(purge_action, "arena_dalloc");
 }
 
@@ -2780,13 +2825,13 @@ inline void arena_t::MayDoOrQueuePurge(purge_action_t aAction,
   }
 }
 
-inline void arena_t::NotifySignificantReuse() {
+inline void arena_t::NotifyPageReuse() {
   // Note that there is a chance here for a race between threads calling
   // GetTimeStampNS in a different order than writing it to the Atomic,
-  // resulting in mLastSignificantReuseNS going potentially backwards.
+  // resulting in mLastPageReuseNS going potentially backwards.
   // Our use case is not sensitive to small deviations, the worse that can
   // happen is a slightly earlier purge.
-  mLastSignificantReuseNS = GetTimestampNS();
+  mLastPageReuseNS = GetTimestampNS();
 }
 
 void arena_t::RallocShrinkLarge(arena_chunk_t* aChunk, void* aPtr, size_t aSize,
@@ -2852,7 +2897,7 @@ bool arena_t::RallocGrowLarge(arena_chunk_t* aChunk, void* aPtr, size_t aSize,
     }
   }
   if (num_dirty_after < num_dirty_before) {
-    NotifySignificantReuse();
+    NotifyPageReuse();
   }
   return true;
 }
@@ -2946,7 +2991,7 @@ arena_t::arena_t(arena_params_t* aParams, bool aIsPrivate)
       // fraction of opt_dirty_max.
       mMaxDirtyBase((aParams && aParams->mMaxDirty) ? aParams->mMaxDirty
                                                     : (opt_dirty_max / 8)),
-      mLastSignificantReuseNS(GetTimestampNS()),
+      mLastPageReuseNS(GetTimestampNS()),
       mChunkAllocator(&gSystemChunkAllocator) {
   MaybeMutex::DoLock doLock = MaybeMutex::MUST_LOCK;
   if (aParams) {
@@ -3146,14 +3191,17 @@ void* arena_t::PallocHuge(size_t aSize, size_t aAlignment, bool aZero) {
     return nullptr;
   }
 
-  // Allocate one or more contiguous chunks for this request.
-  ret = arena_chunk_alloc(mChunkAllocator, csize, aAlignment);
+  // Allocate one or more contiguous chunks for this request.  Only commit the
+  // usable psize bytes; the trailing [psize, csize) region is left as an
+  // inaccessible guard and must never be mapped read-write, otherwise an
+  // adjacent growable stack could race into it during chunk recycle.
+  psize = REAL_PAGE_CEILING(aSize);
+  MOZ_ASSERT(psize < csize);
+  ret = arena_chunk_alloc(mChunkAllocator, csize, aAlignment, psize);
   if (!ret) {
     delete node;
     return nullptr;
   }
-  psize = REAL_PAGE_CEILING(aSize);
-  MOZ_ASSERT(psize < csize);
 #ifdef MOZ_DEBUG
   if (aZero) {
     chunk_assert_zero(ret, psize);
@@ -3170,30 +3218,16 @@ void* arena_t::PallocHuge(size_t aSize, size_t aAlignment, bool aZero) {
     MutexAutoLock lock(huge_mtx);
     huge.Insert(node);
 
-    // Although we allocated space for csize bytes, we indicate that we've
-    // allocated only psize bytes.
-    //
-    // If DECOMMIT is defined, this is a reasonable thing to do, since
-    // we'll explicitly decommit the bytes in excess of psize.
-    //
-    // If DECOMMIT is not defined, then we're relying on the OS to be lazy
-    // about how it allocates physical pages to mappings.  If we never
-    // touch the pages in excess of psize, the OS won't allocate a physical
-    // page, and we won't use more than psize bytes of physical memory.
-    //
-    // A correct program will only touch memory in excess of how much it
-    // requested if it first calls malloc_usable_size and finds out how
-    // much space it has to play with.  But because we set node->mSize =
-    // psize above, malloc_usable_size will return psize, not csize, and
-    // the program will (hopefully) never touch bytes in excess of psize.
-    // Thus those bytes won't take up space in physical memory, and we can
-    // reasonably claim we never "allocated" them in the first place.
+    // Although we reserved csize bytes of address space, only psize bytes
+    // were committed (see arena_chunk_alloc above); the [psize, csize)
+    // remainder is left as an inaccessible guard.  We account for
+    // only psize bytes: malloc_usable_size returns psize (we set
+    // node->mSize = psize above), so a correct program never touches the
+    // guard region and it never takes up physical memory.
     huge_allocated += psize;
     huge_mapped += csize;
     huge_operations++;
   }
-
-  pages_decommit((void*)((uintptr_t)ret + psize), csize - psize);
 
   if (!aZero) {
     ApplyZeroOrJunk(ret, psize);
@@ -3335,6 +3369,8 @@ static bool malloc_init_hard() {
   gPageSize = page_size;
 #endif
 
+  opt_dirty_max = DIRTY_MAX_DEFAULT_BYTES / gPageSize;
+
   // Get runtime configuration.
   if ((opts = getenv("MALLOC_OPTIONS"))) {
     for (i = 0; opts[i] != '\0'; i++) {
@@ -3361,9 +3397,9 @@ static bool malloc_init_hard() {
           opt_dirty_max <<= prefix_arg;
           if (opt_dirty_max == 0) {
             // If the shift above overflowed all the bits then clamp the result
-            // instead.  If we started with DIRTY_MAX_DEFAULT then this will
-            // always be a power of two so choose the maximum power of two that
-            // fits in a size_t.
+            // instead.  If we started with the default then this will always
+            // be a power of two so choose the maximum power of two that fits
+            // in a size_t.
             opt_dirty_max = size_t(1) << (sizeof(size_t) * CHAR_BIT - 1);
           }
           break;
@@ -4030,9 +4066,9 @@ inline bool MozJemalloc::moz_enable_deferred_purge(bool aEnabled) {
 }
 
 inline may_purge_now_result_t MozJemalloc::moz_may_purge_now(
-    bool aPeekOnly, uint32_t aReuseGraceMS,
-    const Maybe<std::function<bool()>>& aKeepGoing) {
-  return gArenas.MayPurgeSteps(aPeekOnly, aReuseGraceMS, aKeepGoing);
+    bool aPeekOnly, uint32_t aReuseGraceMS, purge_keep_going_t aKeepGoing,
+    void* aClosure) {
+  return gArenas.MayPurgeSteps(aPeekOnly, aReuseGraceMS, aKeepGoing, aClosure);
 }
 
 inline void ArenaCollection::AddToOutstandingPurges(arena_t* aArena) {
@@ -4060,8 +4096,8 @@ inline bool ArenaCollection::RemoveFromOutstandingPurges(arena_t* aArena) {
 }
 
 may_purge_now_result_t ArenaCollection::MayPurgeSteps(
-    bool aPeekOnly, uint32_t aReuseGraceMS,
-    const Maybe<std::function<bool()>>& aKeepGoing) {
+    bool aPeekOnly, uint32_t aReuseGraceMS, purge_keep_going_t aKeepGoing,
+    void* aClosure) {
   // This only works on the main thread because it may process main-thread-only
   // arenas.
   MOZ_ASSERT(IsOnMainThreadWeak());
@@ -4075,7 +4111,7 @@ may_purge_now_result_t ArenaCollection::MayPurgeSteps(
       return may_purge_now_result_t::Done;
     }
     for (arena_t& arena : mOutstandingPurges) {
-      if (now - arena.mLastSignificantReuseNS >= reuseGraceNS) {
+      if (now - arena.mLastPageReuseNS >= reuseGraceNS) {
         found = &arena;
         break;
       }
@@ -4094,8 +4130,8 @@ may_purge_now_result_t ArenaCollection::MayPurgeSteps(
     mOutstandingPurges.remove(found);
   }
 
-  ArenaPurgeResult pr =
-      found->PurgeLoop(PurgeIfThreshold, __func__, aReuseGraceMS, aKeepGoing);
+  ArenaPurgeResult pr = found->PurgeLoop(PurgeIfThreshold, __func__,
+                                         aReuseGraceMS, aKeepGoing, aClosure);
 
   if (pr == ArenaPurgeResult::NotDone) {
     // If there's more work to do we re-insert the arena into the purge queue.
@@ -4121,7 +4157,7 @@ may_purge_now_result_t ArenaCollection::MayPurgeSteps(
   // Even if there is no other arena that needs work, let the caller just call
   // us again and we will do the above checks then and return their result.
   // Note that in the current surrounding setting this may (rarely) cause a
-  // new slice of our idle task runner if we are exceeding idle budget.
+  // new slice of the lazy purge task if it has to yield.
   return may_purge_now_result_t::NeedsMore;
 }
 

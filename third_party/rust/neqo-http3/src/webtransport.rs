@@ -7,16 +7,18 @@
 use std::{
     cell::RefCell,
     fmt::{self, Display, Formatter},
+    num::NonZeroUsize,
     ops::Deref,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use neqo_common::{Bytes, Encoder, Header, qdebug, qinfo, qtrace, to_u64};
+use neqo_common::{Bytes, Encoder, Header, to_u64};
 use neqo_transport::{
-    Connection, DatagramTracking, Error as TransportError, StreamId, StreamType, recv_stream,
-    send_stream, server::ConnectionRef, streams::SendOrder,
+    Connection, DatagramQueueCapacity, DatagramQueueOutcome, DatagramTracking, StreamId,
+    StreamType, recv_stream, send_stream, server::ConnectionRef, streams::SendOrder,
 };
+use tracing::{debug, info, trace};
 
 use crate::{
     Error, Http3Client, Http3OrWebTransportStream, Http3ServerEvent, Http3State, Http3StreamInfo,
@@ -61,6 +63,79 @@ pub trait ClientSession {
     ///
     /// This cannot panic. The max varint length is 8.
     fn webtransport_max_datagram_size(&self, session_id: StreamId) -> Res<u64>;
+
+    /// Set `outgoingMaxBufferedDatagrams`, or clear it with `None` (also the
+    /// initial state; the embedder supplies the spec's initial value).  Accepted
+    /// before `ready`, since the attribute can be set then; ignored once the
+    /// session is closing.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid or is not a WebTransport session.
+    fn webtransport_set_max_buffered_datagrams(
+        &mut self,
+        session_id: StreamId,
+        max_buffered_datagrams: Option<NonZeroUsize>,
+    ) -> Res<()>;
+
+    /// A snapshot of this session's outgoing-datagram queue; see
+    /// [`DatagramQueueCapacity`].  The `outgoingMaxBufferedDatagrams` limit is not included.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid or is not a WebTransport session.
+    fn webtransport_datagram_queue_capacity(
+        &self,
+        session_id: StreamId,
+    ) -> Res<DatagramQueueCapacity>;
+
+    /// Set the number of concurrent incoming unidirectional streams a WebTransport session
+    /// anticipates (`anticipatedConcurrentIncomingUnidirectionalStreams`).
+    ///
+    /// This raises a connection-wide stream limit computed as the sum of the anticipated values
+    /// set for all not-yet-closed WebTransport sessions on this connection, capped at
+    /// [`crate::MAX_ANTICIPATED_INCOMING_STREAMS`] streams per direction; it does not create a
+    /// per-session limit.  Closed sessions are excluded so a stale one cannot keep inflating the
+    /// total; sessions still negotiating are included, since the W3C API supplies this value at
+    /// construction.  A `value` that would push the sum past the cap is accepted but only takes
+    /// effect up to it. The transport limit only ever rises, so lowering `value` does not reduce
+    /// it. The limit is a concurrency window, not a cumulative budget: as the peer closes streams
+    /// it opened, it may open further streams without another call here.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid, is not a WebTransport session, or is closing.
+    fn webtransport_set_anticipated_incoming_uni_streams(
+        &mut self,
+        session_id: StreamId,
+        value: u16,
+    ) -> Res<()>;
+
+    /// Bidirectional counterpart to
+    /// [`Self::webtransport_set_anticipated_incoming_uni_streams`]
+    /// (`anticipatedConcurrentIncomingBidirectionalStreams`).
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid, is not a WebTransport session, or is closing.
+    fn webtransport_set_anticipated_incoming_bidi_streams(
+        &mut self,
+        session_id: StreamId,
+        value: u16,
+    ) -> Res<()>;
+
+    /// Set the outgoing-datagram queue's `outgoingMaxAge`, or clear it back
+    /// to the implementation-defined default with `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid or is not a WebTransport session.
+    fn webtransport_set_datagram_max_age(
+        &mut self,
+        session_id: StreamId,
+        max_age: Option<Duration>,
+        now: Instant,
+    ) -> Res<()>;
 
     /// Sets the `SendOrder` for a given stream
     ///
@@ -147,7 +222,7 @@ pub trait ClientSession {
     fn webtransport_create_session<T: RequestTarget>(
         &mut self,
         now: Instant,
-        target: T,
+        target: &T,
         headers: &[Header],
     ) -> Res<StreamId>;
 
@@ -184,18 +259,29 @@ pub trait ClientSession {
 
     /// Send a `WebTransport` datagram.
     ///
+    /// # Returns
+    ///
+    /// The queue's backpressure signal (see [`DatagramQueueOutcome`]); the
+    /// sender should wait for an [`OutgoingDatagramSpaceAvailable`] event
+    /// before sending more once the outcome is no longer
+    /// [`DatagramQueueOutcome::Ok`].
+    ///
     /// # Errors
     ///
     /// It may return `InvalidStreamId` if a stream does not exist anymore.
     /// The function returns `TooMuchData` if the supply buffer is bigger than
     /// the allowed remote datagram size.
+    ///
+    /// [`OutgoingDatagramSpaceAvailable`]: crate::Http3ClientEvent::OutgoingDatagramSpaceAvailable
     fn webtransport_send_datagram<I: Into<DatagramTracking>>(
         &mut self,
         session_id: StreamId,
         buf: &[u8],
         id: I,
         now: Instant,
-    ) -> Res<()>;
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome>;
 }
 
 impl ClientSession for Http3Client {
@@ -213,6 +299,65 @@ impl ClientSession for Http3Client {
             .connection()
             .max_datagram_size()?
             .saturating_sub(to_u64(qsid_len)))
+    }
+
+    fn webtransport_set_max_buffered_datagrams(
+        &mut self,
+        session_id: StreamId,
+        max_buffered_datagrams: Option<NonZeroUsize>,
+    ) -> Res<()> {
+        let (conn, handler) = self.connection_and_handler();
+        handler.webtransport_session_set_max_buffered_datagrams(
+            conn,
+            session_id,
+            max_buffered_datagrams,
+        )
+    }
+
+    fn webtransport_datagram_queue_capacity(
+        &self,
+        session_id: StreamId,
+    ) -> Res<DatagramQueueCapacity> {
+        self.handler()
+            .webtransport_datagram_queue_capacity(self.connection(), session_id)
+    }
+
+    fn webtransport_set_anticipated_incoming_uni_streams(
+        &mut self,
+        session_id: StreamId,
+        value: u16,
+    ) -> Res<()> {
+        let (conn, handler) = self.connection_and_handler();
+        handler.webtransport_set_anticipated_incoming_streams(
+            conn,
+            session_id,
+            StreamType::UniDi,
+            value,
+        )
+    }
+
+    fn webtransport_set_anticipated_incoming_bidi_streams(
+        &mut self,
+        session_id: StreamId,
+        value: u16,
+    ) -> Res<()> {
+        let (conn, handler) = self.connection_and_handler();
+        handler.webtransport_set_anticipated_incoming_streams(
+            conn,
+            session_id,
+            StreamType::BiDi,
+            value,
+        )
+    }
+
+    fn webtransport_set_datagram_max_age(
+        &mut self,
+        session_id: StreamId,
+        max_age: Option<Duration>,
+        now: Instant,
+    ) -> Res<()> {
+        let (conn, handler) = self.connection_and_handler();
+        handler.webtransport_session_set_datagram_max_age(conn, session_id, max_age, now)
     }
 
     fn webtransport_set_sendorder(
@@ -286,7 +431,7 @@ impl ClientSession for Http3Client {
     fn webtransport_create_session<T: RequestTarget>(
         &mut self,
         now: Instant,
-        target: T,
+        target: &T,
         headers: &[Header],
     ) -> Res<StreamId> {
         let events = Box::new(self.client_events().clone());
@@ -337,10 +482,20 @@ impl ClientSession for Http3Client {
         buf: &[u8],
         id: I,
         now: Instant,
-    ) -> Res<()> {
-        qtrace!("webtransport_send_datagram session:{session_id:?}");
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome> {
+        trace!("webtransport_send_datagram session:{session_id:?}");
         let (conn, handler) = self.connection_and_handler();
-        handler.webtransport_send_datagram(session_id, conn, buf, id, now)
+        handler.webtransport_send_datagram(
+            session_id,
+            conn,
+            buf,
+            id,
+            now,
+            send_group_id,
+            send_order,
+        )
     }
 }
 
@@ -371,18 +526,12 @@ impl ExportKeyingMaterial for Connection {
             return Err(Error::InvalidInput);
         }
 
-        let mut wt_context = Encoder::with_capacity(
-            Encoder::varint_len(session_id.as_u64()) + 1 + label.len() + 1 + context.len(),
-        );
-        wt_context.encode_varint(session_id.as_u64());
+        let mut wt_context = Encoder::with_capacity(8 + 1 + label.len() + 1 + context.len());
+        wt_context.encode_uint(8, session_id.as_u64());
         wt_context.encode_vec(1, label);
         wt_context.encode_vec(1, context);
 
-        self.export_keying_material("EXPORTER-WebTransport", wt_context.as_ref(), out)
-            .map_err(|e| match e {
-                TransportError::InvalidInput => Error::InvalidInput,
-                other => Error::Transport(other),
-            })
+        Ok(self.export_keying_material("EXPORTER-WebTransport", wt_context.as_ref(), out)?)
     }
 }
 
@@ -392,7 +541,7 @@ trait Handler {
         &mut self,
         conn: &mut Connection,
         events: Box<dyn extended_connect::ExtendedConnectEvents>,
-        target: T,
+        target: &T,
         headers: &[Header],
     ) -> Res<StreamId>;
 
@@ -414,6 +563,10 @@ trait Handler {
         now: Instant,
     ) -> Res<extended_connect::stats::SessionStats>;
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ClientSession::webtransport_send_datagram plus session_id/conn"
+    )]
     fn webtransport_send_datagram<I: Into<DatagramTracking>>(
         &self,
         session_id: StreamId,
@@ -421,7 +574,9 @@ trait Handler {
         buf: &[u8],
         id: I,
         now: Instant,
-    ) -> Res<()>;
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome>;
 }
 
 impl Handler for Http3Connection {
@@ -429,10 +584,10 @@ impl Handler for Http3Connection {
         &mut self,
         conn: &mut Connection,
         events: Box<dyn extended_connect::ExtendedConnectEvents>,
-        target: T,
+        target: &T,
         headers: &[Header],
     ) -> Res<StreamId> {
-        qinfo!("[{self}] Create WebTransport");
+        info!("[{self}] Create WebTransport");
         if !self.webtransport_enabled() {
             return Err(Error::Unavailable);
         }
@@ -453,7 +608,7 @@ impl Handler for Http3Connection {
         accept_res: &SessionAcceptAction,
         now: Instant,
     ) -> Res<()> {
-        qtrace!("Respond to WebTransport session with accept={accept_res}");
+        trace!("Respond to WebTransport session with accept={accept_res}");
         if !self.webtransport_enabled() {
             return Err(Error::Unavailable);
         }
@@ -475,16 +630,9 @@ impl Handler for Http3Connection {
         message: &str,
         now: Instant,
     ) -> Res<extended_connect::stats::SessionStats> {
-        qtrace!("Close WebTransport session {session_id:?}");
-        // Snapshot the stats before tearing the session down, so the caller sees
-        // the final values. This also rejects non-WebTransport sessions.
-        //
-        // `extended_connect_close_session` then checks the type again. That is
-        // deliberate: it is shared with connect-udp, which needs the check for its own
-        // close path, so it cannot rely on this one having happened. Two lookups once
-        // per session close is not worth a validation-skipping variant.
-        let stats = self.webtransport_session_stats(session_id)?;
-        self.extended_connect_close_session(
+        trace!("Close WebTransport session {session_id:?}");
+        // Read the stats after closing, which counts the queue's expired and dropped datagrams.
+        let session = self.extended_connect_close_session(
             conn,
             session_id,
             extended_connect::ExtendedConnectType::WebTransport,
@@ -492,7 +640,8 @@ impl Handler for Http3Connection {
             message,
             now,
         )?;
-        Ok(stats)
+        let stats = session.borrow().stats();
+        stats.ok_or(Error::InvalidStreamId)
     }
 
     fn webtransport_send_datagram<I: Into<DatagramTracking>>(
@@ -502,8 +651,18 @@ impl Handler for Http3Connection {
         buf: &[u8],
         id: I,
         now: Instant,
-    ) -> Res<()> {
-        self.extended_connect_send_datagram(session_id, conn, buf, id, now)
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome> {
+        self.extended_connect_send_datagram(
+            session_id,
+            conn,
+            buf,
+            id,
+            now,
+            send_group_id,
+            send_order,
+        )
     }
 }
 
@@ -533,12 +692,43 @@ pub(crate) trait ServerHandler {
         stream_type: StreamType,
     ) -> Res<StreamId>;
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ClientSession::webtransport_send_datagram plus session_id/conn"
+    )]
     fn webtransport_send_datagram<I: Into<DatagramTracking>>(
         &mut self,
         conn: &mut Connection,
         session_id: StreamId,
         buf: &[u8],
         id: I,
+        now: Instant,
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome>;
+
+    /// See [`ClientSession::webtransport_set_max_buffered_datagrams`].
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid or is not a WebTransport session.
+    fn webtransport_set_max_buffered_datagrams(
+        &mut self,
+        conn: &mut Connection,
+        session_id: StreamId,
+        max_buffered_datagrams: Option<NonZeroUsize>,
+    ) -> Res<()>;
+
+    /// See [`ClientSession::webtransport_set_datagram_max_age`].
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the session ID is invalid or is not a WebTransport session.
+    fn webtransport_set_datagram_max_age(
+        &mut self,
+        conn: &mut Connection,
+        session_id: StreamId,
+        max_age: Option<Duration>,
         now: Instant,
     ) -> Res<()>;
 }
@@ -595,10 +785,44 @@ impl ServerHandler for Http3ServerHandler {
         buf: &[u8],
         id: I,
         now: Instant,
-    ) -> Res<()> {
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome> {
         self.mark_needs_processing();
+        self.base_handler_mut().webtransport_send_datagram(
+            session_id,
+            conn,
+            buf,
+            id,
+            now,
+            send_group_id,
+            send_order,
+        )
+    }
+
+    fn webtransport_set_max_buffered_datagrams(
+        &mut self,
+        conn: &mut Connection,
+        session_id: StreamId,
+        max_buffered_datagrams: Option<NonZeroUsize>,
+    ) -> Res<()> {
         self.base_handler_mut()
-            .webtransport_send_datagram(session_id, conn, buf, id, now)
+            .webtransport_session_set_max_buffered_datagrams(
+                conn,
+                session_id,
+                max_buffered_datagrams,
+            )
+    }
+
+    fn webtransport_set_datagram_max_age(
+        &mut self,
+        conn: &mut Connection,
+        session_id: StreamId,
+        max_age: Option<Duration>,
+        now: Instant,
+    ) -> Res<()> {
+        self.base_handler_mut()
+            .webtransport_session_set_datagram_max_age(conn, session_id, max_age, now)
     }
 }
 
@@ -639,7 +863,7 @@ impl ServerSession {
     ///
     /// It may return `InvalidStreamId` if a stream does not exist anymore.
     pub fn response(&self, accept: &SessionAcceptAction, now: Instant) -> Res<()> {
-        qdebug!("[{self}] Set a response for a WebTransport session");
+        debug!("[{self}] Set a response for a WebTransport session");
         self.stream_handler
             .handler
             .borrow_mut()
@@ -707,17 +931,28 @@ impl ServerSession {
 
     /// Send `WebTransport` datagram.
     ///
+    /// # Returns
+    ///
+    /// The queue's backpressure signal (see [`DatagramQueueOutcome`]); the
+    /// sender should wait for an [`OutgoingDatagramSpaceAvailable`] event
+    /// before sending more once the outcome is no longer
+    /// [`DatagramQueueOutcome::Ok`].
+    ///
     /// # Errors
     ///
     /// It may return `InvalidStreamId` if a stream does not exist anymore.
     /// The function returns `TooMuchData` if the supply buffer is bigger than
     /// the allowed remote datagram size.
+    ///
+    /// [`OutgoingDatagramSpaceAvailable`]: crate::Http3ServerEvent::OutgoingDatagramSpaceAvailable
     pub fn send_datagram<I: Into<DatagramTracking>>(
         &self,
         buf: &[u8],
         id: I,
         now: Instant,
-    ) -> Res<()> {
+        send_group_id: SendGroupId,
+        send_order: SendOrder,
+    ) -> Res<DatagramQueueOutcome> {
         let session_id = self.stream_handler.stream_id();
         self.stream_handler
             .handler
@@ -728,7 +963,89 @@ impl ServerSession {
                 buf,
                 id,
                 now,
+                send_group_id,
+                send_order,
             )
+    }
+
+    /// Set the outgoing-datagram queue's max-buffered limit for this session.
+    ///
+    /// See [`ClientSession::webtransport_set_max_buffered_datagrams`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidStreamId` if the session is not yet accepted or no
+    /// longer exists.
+    pub fn set_max_buffered_datagrams(
+        &self,
+        max_buffered_datagrams: Option<NonZeroUsize>,
+    ) -> Res<()> {
+        let session_id = self.stream_handler.stream_id();
+        self.stream_handler
+            .handler
+            .borrow_mut()
+            .webtransport_set_max_buffered_datagrams(
+                &mut self.stream_handler.conn.borrow_mut(),
+                session_id,
+                max_buffered_datagrams,
+            )
+    }
+
+    /// See [`ClientSession::webtransport_set_datagram_max_age`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidStreamId` if the session is not yet accepted or no
+    /// longer exists.
+    pub fn set_datagram_max_age(&self, max_age: Option<Duration>, now: Instant) -> Res<()> {
+        let session_id = self.stream_handler.stream_id();
+        self.stream_handler
+            .handler
+            .borrow_mut()
+            .webtransport_set_datagram_max_age(
+                &mut self.stream_handler.conn.borrow_mut(),
+                session_id,
+                max_age,
+                now,
+            )
+    }
+
+    /// This session's statistics, e.g. `outgoing_datagrams.expired`.
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> extended_connect::stats::SessionStats {
+        let session_id = self.stream_handler.stream_id();
+        self.stream_handler
+            .handler
+            .borrow_mut()
+            .base_handler_mut()
+            .webtransport_session_stats(session_id)
+            .expect("test session must exist")
+    }
+
+    /// Snapshot of the outgoing-datagram queue's current byte/count state.
+    ///
+    /// Production callers use
+    /// [`ClientSession::webtransport_datagram_queue_capacity`].
+    #[cfg(test)]
+    pub(crate) fn datagram_queue_capacity(&self) -> DatagramQueueCapacity {
+        let session_id = self.stream_handler.stream_id();
+        self.stream_handler
+            .handler
+            .borrow_mut()
+            .base_handler_mut()
+            .webtransport_datagram_queue_capacity(&self.stream_handler.conn.borrow(), session_id)
+            .expect("test session must exist")
+    }
+
+    /// What the transport still queues for this session, which can outlive
+    /// the session itself.
+    #[cfg(test)]
+    pub(crate) fn transport_queued_datagrams(&self) -> usize {
+        self.stream_handler
+            .conn
+            .borrow()
+            .datagram_queue_capacity(self.stream_handler.stream_id())
+            .queued_datagrams
     }
 
     // TODO: Currently not called in neqo or gecko. It should likely be called at least from gecko.
@@ -819,7 +1136,7 @@ pub(crate) trait ServerEvents {
 
 impl ServerEvents for Http3ServerEvents {
     fn webtransport_new_session(&self, session: ServerSession, headers: Vec<Header>) {
-        self.insert(Http3ServerEvent::WebTransport(ServerEvent::NewSession {
+        self.push(Http3ServerEvent::WebTransport(ServerEvent::NewSession {
             session,
             headers,
         }));
@@ -831,7 +1148,7 @@ impl ServerEvents for Http3ServerEvents {
         reason: extended_connect::session::CloseReason,
         headers: Option<Vec<Header>>,
     ) {
-        self.insert(Http3ServerEvent::WebTransport(ServerEvent::SessionClosed {
+        self.push(Http3ServerEvent::WebTransport(ServerEvent::SessionClosed {
             session,
             reason,
             headers,
@@ -839,15 +1156,48 @@ impl ServerEvents for Http3ServerEvents {
     }
 
     fn webtransport_new_stream(&self, stream: Http3OrWebTransportStream) {
-        self.insert(Http3ServerEvent::WebTransport(ServerEvent::NewStream(
+        self.push(Http3ServerEvent::WebTransport(ServerEvent::NewStream(
             stream,
         )));
     }
 
     fn webtransport_datagram(&self, session: ServerSession, datagram: Bytes) {
-        self.insert(Http3ServerEvent::WebTransport(ServerEvent::Datagram {
+        self.push(Http3ServerEvent::WebTransport(ServerEvent::Datagram {
             session,
             datagram,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use neqo_transport::StreamId;
+    use test_fixture::connect;
+
+    use super::ExportKeyingMaterial as _;
+
+    /// The exporter context must encode the session ID as a fixed 64-bit
+    /// field, per draft-ietf-webtrans-http3 §4.8, Figure 6.
+    #[test]
+    fn exporter_context_session_id_is_64_bits() {
+        let (client, _server) = connect();
+        let session_id = StreamId::new(4);
+
+        let mut wt = [0u8; 32];
+        client
+            .webtransport_export_keying_material(session_id, b"label", b"ctx", &mut wt)
+            .unwrap();
+
+        let mut expected_context = vec![0, 0, 0, 0, 0, 0, 0, 4];
+        expected_context.push(5);
+        expected_context.extend_from_slice(b"label");
+        expected_context.push(3);
+        expected_context.extend_from_slice(b"ctx");
+        let mut raw = [0u8; 32];
+        client
+            .export_keying_material("EXPORTER-WebTransport", &expected_context, &mut raw)
+            .unwrap();
+
+        assert_eq!(wt, raw);
     }
 }
