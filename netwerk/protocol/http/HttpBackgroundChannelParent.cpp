@@ -11,7 +11,9 @@
 #include "mozilla/ipc/BackgroundParent.h"
 #include "mozilla/net/BackgroundChannelRegistrar.h"
 #include "mozilla/net/ChannelEventQueue.h"
+#include "nsIInputStream.h"
 #include "nsNetCID.h"
+#include "nsProxyRelease.h"
 #include "nsQueryObject.h"
 #include "nsThreadUtils.h"
 
@@ -145,7 +147,7 @@ bool HttpBackgroundChannelParent::OnStartRequest(
     nsHttpResponseHead&& aResponseHead, const bool& aUseResponseHead,
     const nsHttpHeaderArray& aRequestHeaders,
     const HttpChannelOnStartRequestArgs& aArgs,
-    const nsCOMPtr<nsICacheEntry>& aAltDataSource,
+    const nsCOMPtr<nsIInputStream>& aAltDataStream,
     TimeStamp aOnStartRequestStart) {
   LOG(("HttpBackgroundChannelParent::OnStartRequest [this=%p]\n", this));
   AssertIsInMainProcess();
@@ -160,11 +162,11 @@ bool HttpBackgroundChannelParent::OnStartRequest(
         NewRunnableMethod<nsHttpResponseHead&&, const bool,
                           const nsHttpHeaderArray,
                           const HttpChannelOnStartRequestArgs,
-                          const nsCOMPtr<nsICacheEntry>, TimeStamp>(
+                          const nsCOMPtr<nsIInputStream>, TimeStamp>(
             "net::HttpBackgroundChannelParent::OnStartRequest", this,
             &HttpBackgroundChannelParent::OnStartRequest,
             std::move(aResponseHead), aUseResponseHead, aRequestHeaders, aArgs,
-            aAltDataSource, aOnStartRequestStart),
+            aAltDataStream, aOnStartRequestStart),
         NS_DISPATCH_NORMAL);
 
     MOZ_DIAGNOSTIC_ASSERT(NS_SUCCEEDED(rv));
@@ -173,20 +175,11 @@ bool HttpBackgroundChannelParent::OnStartRequest(
   }
 
   HttpChannelAltDataStream altData;
-  if (aAltDataSource) {
-    nsAutoCString altDataType;
-    (void)aAltDataSource->GetAltDataType(altDataType);
-
-    if (!altDataType.IsEmpty()) {
-      nsCOMPtr<nsIInputStream> inputStream;
-      nsresult rv = aAltDataSource->OpenAlternativeInputStream(
-          altDataType, getter_AddRefs(inputStream));
-      if (NS_SUCCEEDED(rv)) {
-        (void)mozilla::ipc::SerializeIPCStream(inputStream.forget(),
-                                               altData.altDataInputStream(),
-                                               /* aAllowLazy */ true);
-      }
-    }
+  if (aAltDataStream) {
+    nsCOMPtr<nsIInputStream> inputStream = aAltDataStream;
+    (void)mozilla::ipc::SerializeIPCStream(inputStream.forget(),
+                                           altData.altDataInputStream(),
+                                           /* aAllowLazy */ true);
   }
 
   return SendOnStartRequest(std::move(aResponseHead), aUseResponseHead,
@@ -226,7 +219,7 @@ bool HttpBackgroundChannelParent::OnTransportAndData(
        aOnDataAvailableStart](const nsDependentCSubstring& aData,
                               uint64_t aOffset, uint32_t aCount) {
         return self->SendOnTransportAndData(aChannelStatus, aTransportStatus,
-                                            aOffset, aData, false,
+                                            aOffset, aData,
                                             aOnDataAvailableStart);
       };
 
@@ -269,33 +262,8 @@ bool HttpBackgroundChannelParent::OnStopRequest(
   TimeStamp lastActTabOpt = nsHttp::GetLastActiveTabLoadOptimizationHit();
 
   return SendOnStopRequest(aChannelStatus, aTiming, lastActTabOpt,
-                           aResponseTrailers, aConsoleReports, false,
+                           aResponseTrailers, aConsoleReports,
                            aOnStopRequestStart);
-}
-
-bool HttpBackgroundChannelParent::OnConsoleReport(
-    const nsTArray<ConsoleReportCollected>& aConsoleReports) {
-  LOG(("HttpBackgroundChannelParent::OnConsoleReport [this=%p]", this));
-  AssertIsInMainProcess();
-
-  if (NS_WARN_IF(!mIPCOpened)) {
-    return false;
-  }
-
-  if (!IsOnBackgroundThread()) {
-    MutexAutoLock lock(mBgThreadMutex);
-    nsresult rv = mBackgroundThread->Dispatch(
-        NewRunnableMethod<const CopyableTArray<ConsoleReportCollected>>(
-            "net::HttpBackgroundChannelParent::OnConsoleReport", this,
-            &HttpBackgroundChannelParent::OnConsoleReport, aConsoleReports),
-        NS_DISPATCH_NORMAL);
-
-    MOZ_DIAGNOSTIC_ASSERT(NS_SUCCEEDED(rv));
-
-    return NS_SUCCEEDED(rv);
-  }
-
-  return SendOnConsoleReport(aConsoleReports);
 }
 
 bool HttpBackgroundChannelParent::OnAfterLastPart(const nsresult aStatus) {
@@ -493,6 +461,7 @@ auto HttpBackgroundChannelParent::AttachStreamFilter(
 auto HttpBackgroundChannelParent::DetachStreamFilters()
     -> RefPtr<GenericPromise> {
   LOG(("HttpBackgroundChannelParent::DetachStreamFilters [this=%p]\n", this));
+  MOZ_ASSERT(IsOnBackgroundThread());
   if (NS_WARN_IF(!mIPCOpened) || !SendDetachStreamFilters()) {
     return GenericPromise::CreateAndReject(NS_ERROR_FAILURE, __func__);
   }
@@ -508,18 +477,26 @@ void HttpBackgroundChannelParent::ActorDestroy(ActorDestroyReason aWhy) {
   mIPCOpened = false;
 
   RefPtr<HttpBackgroundChannelParent> self = this;
-  DebugOnly<nsresult> rv = NS_DispatchToMainThread(NS_NewRunnableFunction(
-      "net::HttpBackgroundChannelParent::ActorDestroy", [self]() {
-        MOZ_ASSERT(NS_IsMainThread());
+  nsresult rv = NS_DispatchToMainThread(
+      NS_NewRunnableFunction("net::HttpBackgroundChannelParent::ActorDestroy",
+                             [self]() {
+                               MOZ_ASSERT(NS_IsMainThread());
 
-        RefPtr<HttpChannelParent> channelParent =
-            std::move(self->mChannelParent);
+                               RefPtr<HttpChannelParent> channelParent =
+                                   std::move(self->mChannelParent);
 
-        if (channelParent) {
-          channelParent->OnBackgroundParentDestroyed();
-        }
-      }));
-  MOZ_ASSERT(NS_SUCCEEDED(rv));
+                               if (channelParent) {
+                                 channelParent->OnBackgroundParentDestroyed();
+                               }
+                             }),
+      NS_DISPATCH_FALLIBLE);
+  if (NS_FAILED(rv)) {
+    // HttpChannelParent is not thread-safe refcounted, so don't let it be
+    // released here when the main thread is gone.
+    nsCOMPtr<nsIParentChannel> channelParent = mChannelParent.forget();
+    NS_ReleaseOnMainThread("HttpBackgroundChannelParent::mChannelParent",
+                           channelParent.forget());
+  }
 }
 
 }  // namespace net

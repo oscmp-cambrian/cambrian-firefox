@@ -81,9 +81,7 @@ XPCOMUtils.defineLazyServiceGetters(lazy, {
   BrowserHandler: ["@mozilla.org/browser/clh;1", Ci.nsIBrowserHandler],
 });
 import { MESSAGING_EXPERIMENTS_DEFAULT_FEATURES } from "resource:///modules/asrouter/MessagingExperimentConstants.sys.mjs";
-import { CFRMessageProvider } from "resource:///modules/asrouter/CFRMessageProvider.sys.mjs";
 import { OnboardingMessageProvider } from "resource:///modules/asrouter/OnboardingMessageProvider.sys.mjs";
-import { CFRPageActions } from "resource:///modules/asrouter/CFRPageActions.sys.mjs";
 
 // List of hosts for endpoints that serve router messages.
 // Key is allowed host, value is a name for the endpoint host.
@@ -96,7 +94,6 @@ const SIX_MONTHS_MS = (60 * 60 * 24 * 365 * 1000) / 2; // six months in millisec
 
 const LOCAL_MESSAGE_PROVIDERS = {
   OnboardingMessageProvider,
-  CFRMessageProvider,
 };
 const STARTPAGE_VERSION = "6";
 
@@ -119,6 +116,8 @@ const JEXL_PROVIDER_CACHE = new Set();
 // To observe the app locale change notification.
 const TOPIC_INTL_LOCALE_CHANGED = "intl:app-locales-changed";
 const TOPIC_EXPERIMENT_ENROLLMENT_CHANGED = "nimbus:enrollments-updated";
+// Notified after messages have been reloaded from at least one provider.
+const TOPIC_MESSAGES_LOADED = "asrouter:messages-loaded";
 // To observe the pref that controls if ASRouter should use the remote Fluent files for l10n.
 const USE_REMOTE_L10N_PREF =
   "browser.newtabpage.activity-stream.asrouter.useRemoteL10n";
@@ -204,11 +203,12 @@ export const MessageLoaderUtils = {
     return provider.messages;
   },
 
-  async _remoteLoaderCache(storage) {
+  async _remoteLoaderCache(routerStorage) {
     let allCached;
     try {
       allCached =
-        (await storage.get(MessageLoaderUtils.REMOTE_LOADER_CACHE_KEY)) || {};
+        (await routerStorage.get(MessageLoaderUtils.REMOTE_LOADER_CACHE_KEY)) ||
+        {};
     } catch (e) {
       // istanbul ignore next
       MessageLoaderUtils.reportError(e);
@@ -746,9 +746,9 @@ export const MessageLoaderUtils = {
    *
    * @param {Array} providers A list of activer AS Router providers
    */
-  async cleanupCache(providers, storage) {
+  async cleanupCache(providers, routerStorage) {
     const ids = providers.filter(p => p.type === "remote").map(p => p.id);
-    const cache = await MessageLoaderUtils._remoteLoaderCache(storage);
+    const cache = await MessageLoaderUtils._remoteLoaderCache(routerStorage);
     let dirty = false;
     for (let id in cache) {
       if (!ids.includes(id)) {
@@ -757,7 +757,10 @@ export const MessageLoaderUtils = {
       }
     }
     if (dirty) {
-      await storage.set(MessageLoaderUtils.REMOTE_LOADER_CACHE_KEY, cache);
+      await routerStorage.set(
+        MessageLoaderUtils.REMOTE_LOADER_CACHE_KEY,
+        cache
+      );
     }
   },
 
@@ -806,6 +809,7 @@ export class _ASRouter {
       multiProfileMessageBlocklist: [],
       messageImpressions: {},
       screenImpressions: {},
+      previousSessionEnd: 0,
       messages: [],
       groups: [],
       errors: [],
@@ -835,8 +839,7 @@ export class _ASRouter {
     if (lazy.TARGETING_PREFERENCES.includes(prefName)) {
       let invalidMessages = [];
       // Notify all tabs of messages that have become invalid after pref change
-      const context = this._getMessagesContext();
-      const targetingContext = new lazy.TargetingContext(context);
+      const targetingContext = new lazy.TargetingContext();
 
       for (const msg of this.state.messages.filter(this.isUnblockedMessage)) {
         if (!msg.targeting) {
@@ -1120,6 +1123,7 @@ export class _ASRouter {
 
       await this.setState(newState);
       await this.cleanupImpressions();
+      Services.obs.notifyObservers(null, TOPIC_MESSAGES_LOADED);
     }
 
     await this._fireMessagesLoadedTrigger();
@@ -1184,7 +1188,7 @@ export class _ASRouter {
   observe(aSubject, aTopic, aPrefName) {
     switch (aPrefName) {
       case USE_REMOTE_L10N_PREF:
-        CFRPageActions.reloadL10n();
+        lazy.RemoteL10n.reloadL10n();
         break;
     }
   }
@@ -1200,7 +1204,7 @@ export class _ASRouter {
    * @memberof _ASRouter
    */
   async init({
-    storage,
+    storage: routerStorage,
     sendTelemetry,
     clearChildMessages,
     clearChildProviders,
@@ -1211,7 +1215,7 @@ export class _ASRouter {
       return null;
     }
     this.initializing = true;
-    this._storage = storage;
+    this._storage = routerStorage;
     this.ALLOWLIST_HOSTS = this._loadAllowHosts();
     this.clearChildMessages = this.toWaitForInitFunc(clearChildMessages);
     this.clearChildProviders = this.toWaitForInitFunc(clearChildProviders);
@@ -1275,7 +1279,7 @@ export class _ASRouter {
     await this._updateMessageProviders();
     await lazy.MessagingSystemAllowlists.ensureInit();
     await this.loadMessagesFromAllProviders();
-    await MessageLoaderUtils.cleanupCache(this.state.providers, storage);
+    await MessageLoaderUtils.cleanupCache(this.state.providers, routerStorage);
 
     lazy.SpecialMessageActions.blockMessageById = this.blockMessageById;
     Services.obs.addObserver(this._onLocaleChanged, TOPIC_INTL_LOCALE_CHANGED);
@@ -1324,8 +1328,6 @@ export class _ASRouter {
       MULTIPROFILE_DATA_UPDATED
     );
     Services.prefs.removeObserver(USE_REMOTE_L10N_PREF, this);
-    // If we added any CFR recommendations, they need to be removed
-    CFRPageActions.clearRecommendations();
     this._resetInitialization();
   }
 
@@ -1353,17 +1355,16 @@ export class _ASRouter {
   }
 
   updateTargetingParameters() {
-    return this.getTargetingParameters(
-      lazy.ASRouterTargeting.Environment,
-      this._getMessagesContext()
-    ).then(targetingParameters => ({
-      ...this.state,
-      providerPrefs: lazy.ASRouterPreferences.providers,
-      userPrefs: lazy.ASRouterPreferences.getAllUserPreferences(),
-      targetingParameters,
-      errors: this.errors,
-      devtoolsEnabled: lazy.ASRouterPreferences.devtoolsEnabled,
-    }));
+    return this.getTargetingParameters(lazy.ASRouterTargeting.Environment).then(
+      targetingParameters => ({
+        ...this.state,
+        providerPrefs: lazy.ASRouterPreferences.providers,
+        userPrefs: lazy.ASRouterPreferences.getAllUserPreferences(),
+        targetingParameters,
+        errors: this.errors,
+        devtoolsEnabled: lazy.ASRouterPreferences.devtoolsEnabled,
+      })
+    );
   }
 
   getMessageById(id) {
@@ -1402,9 +1403,9 @@ export class _ASRouter {
 
   /**
    * Used by ASRouter Admin returns all ASRouterTargeting.Environment
-   * and ASRouter._getMessagesContext parameters and values
+   * parameters and values
    */
-  async getTargetingParameters(environment, localContext) {
+  async getTargetingParameters(environment, localContext = {}) {
     // Resolve objects that may contain promises.
     async function resolve(object) {
       if (typeof object === "object" && object !== null) {
@@ -1460,24 +1461,6 @@ export class _ASRouter {
         event_context: {},
       },
     });
-  }
-
-  // Return an object containing targeting parameters used to select messages
-  _getMessagesContext() {
-    const { messageImpressions, previousSessionEnd, screenImpressions } =
-      this.state;
-
-    return {
-      get messageImpressions() {
-        return messageImpressions;
-      },
-      get previousSessionEnd() {
-        return previousSessionEnd;
-      },
-      get screenImpressions() {
-        return screenImpressions;
-      },
-    };
   }
 
   async evaluateExpression({ expression, context }) {
@@ -1643,6 +1626,11 @@ export class _ASRouter {
       // This set default action always shows the OS "Open with" picker
       // (IOpenWithLauncher), which obtains the user's consent to set default.
       "SET_DEFAULT_BROWSER_OPEN_WITH",
+      // This only turns on the user's own switch for closed-browser web
+      // notifications, which an infobar then offers to turn back off. The
+      // disabling action is deliberately absent from this list: it is only
+      // ever fired from UI the user clicked.
+      "ENABLE_CLOSED_BROWSER_NOTIFICATIONS",
     ];
     // ALLOWED_ACTION_MESSAGE_ACTIONS above is the in-tree baseline. It can be
     // extended off-train via Remote Settings, except for the actions in
@@ -1672,6 +1660,34 @@ export class _ASRouter {
     return allowed.has(action.type);
   }
 
+  /**
+   * Returns a copy of an "action_only" message action with `promptOnly: true`
+   * set on every pinning action, including those nested in a MULTI_ACTION.
+   * With no message UI, the OS prompt is the only place the user can consent
+   * to pinning, so pinning must not fall back to APIs that pin silently.
+   *
+   * @param {object} action - The special message action.
+   * @returns {object}
+   */
+  _withPromptOnlyPinActions(action) {
+    const PIN_ACTIONS = ["PIN_FIREFOX_TO_TASKBAR", "PIN_AND_DEFAULT"];
+    if (PIN_ACTIONS.includes(action.type)) {
+      return { ...action, data: { ...action.data, promptOnly: true } };
+    }
+    if (action.type === "MULTI_ACTION") {
+      return {
+        ...action,
+        data: {
+          ...action.data,
+          actions: action.data.actions.map(nested =>
+            this._withPromptOnlyPinActions(nested)
+          ),
+        },
+      };
+    }
+    return action;
+  }
+
   routeCFRMessage(originalMessage, browser, trigger, force = false) {
     if (!originalMessage) {
       return { message: {} };
@@ -1689,55 +1705,6 @@ export class _ASRouter {
     // reassign it, so it stays resolved.
     let closedPromise = Promise.resolve();
     switch (message.template) {
-      case "cfr_doorhanger":
-      case "milestone_message":
-        // @TODO Bug 2041980: Remove CFRPageActions entirely. For now these are
-        // just disabled outside of automated tests.
-        if (
-          Cu.isInAutomation ||
-          Services.env.exists("XPCSHELL_TEST_PROFILE_DIR") ||
-          Services.env.get("MOZ_AUTOMATION")
-        ) {
-          if (force) {
-            CFRPageActions.forceRecommendation(
-              browser,
-              message,
-              this.dispatchCFRAction
-            );
-          } else {
-            CFRPageActions.addRecommendation(
-              browser,
-              trigger.param && trigger.param.host,
-              message,
-              this.dispatchCFRAction
-            );
-          }
-        }
-        break;
-      case "cfr_urlbar_chiclet":
-        // @TODO Bug 2041980: Remove CFRPageActions entirely. For now these are
-        // just disabled outside of automated tests.
-        if (
-          Cu.isInAutomation ||
-          Services.env.exists("XPCSHELL_TEST_PROFILE_DIR") ||
-          Services.env.get("MOZ_AUTOMATION")
-        ) {
-          if (force) {
-            CFRPageActions.forceRecommendation(
-              browser,
-              message,
-              this.dispatchCFRAction
-            );
-          } else {
-            CFRPageActions.addRecommendation(
-              browser,
-              null,
-              message,
-              this.dispatchCFRAction
-            );
-          }
-        }
-        break;
       case "toolbar_badge":
         lazy.ToolbarBadgeHub.registerBadgeNotificationListener(message, {
           force,
@@ -1762,11 +1729,18 @@ export class _ASRouter {
             action: "action_only_user_event",
             message_id: message.id,
             event: "IMPRESSION",
+            event_context: {
+              stored_impressions:
+                this.state.messageImpressions[message.id]?.length ?? 0,
+            },
           },
         });
         // Add local impression record, used for enforcing frequency caps.
         this.dispatchCFRAction({ type: "IMPRESSION", data: message });
-        lazy.SpecialMessageActions.handleAction(action, browser);
+        lazy.SpecialMessageActions.handleAction(
+          this._withPromptOnlyPinActions(action),
+          browser
+        );
         break;
       }
       case "infobar":
@@ -1870,25 +1844,30 @@ export class _ASRouter {
     // that have providers that have frequency
     if (message.frequency || groupsWithFrequency.length) {
       const time = Date.now();
-      return this.setState(state => {
-        const messageImpressions = this._addImpressionForItem(
+      const writes = [];
+      const stateUpdated = this.setState(state => {
+        const messageResult = this._addImpressionForItem(
           state.messageImpressions,
           message,
           "messageImpressions",
           time
         );
+        const messageImpressions = messageResult.impressions;
+        writes.push(messageResult.write);
         // Initialize this with state.groupImpressions, and then assign the
         // newly-updated copy to it during each iteration so that
         // all the changes get captured and either returned or passed into the
         // _addImpressionsForItem call on the next iteration.
         let { groupImpressions } = state;
         for (const group of groupsWithFrequency) {
-          groupImpressions = this._addImpressionForItem(
+          const groupResult = this._addImpressionForItem(
             groupImpressions,
             group,
             "groupImpressions",
             time
           );
+          groupImpressions = groupResult.impressions;
+          writes.push(groupResult.write);
         }
 
         let { multiProfileMessageImpressions } = state;
@@ -1897,12 +1876,14 @@ export class _ASRouter {
           message.profileScope === PROFILE_MESSAGE_SCOPE.SINGLE &&
           lazy.ASRouterTargeting.Environment.canCreateSelectableProfiles
         ) {
-          multiProfileMessageImpressions = this._addImpressionForItem(
+          const multiProfileResult = this._addImpressionForItem(
             state.multiProfileMessageImpressions,
             message,
             "multiProfileMessageImpressions",
             time
           );
+          multiProfileMessageImpressions = multiProfileResult.impressions;
+          writes.push(multiProfileResult.write);
         }
 
         return {
@@ -1911,16 +1892,57 @@ export class _ASRouter {
           multiProfileMessageImpressions,
         };
       });
+      this._reportFailedImpressionWrites(writes.filter(Boolean), message);
+      return stateUpdated;
     }
     return Promise.resolve();
   }
 
+  /**
+   * Report an undesired event for each store whose impression write failed.
+   *
+   * @param {Array<{store: string, promise: Promise}>} writes
+   *   `promise` rejects on failure, or resolves to false for shared database
+   *   writes.
+   * @param {object} message
+   */
+  async _reportFailedImpressionWrites(writes, message) {
+    const results = await Promise.allSettled(
+      writes.map(({ promise }) => promise)
+    );
+    const failures = new Map();
+    results.forEach(({ status, value, reason }, i) => {
+      const { store } = writes[i];
+      if (failures.has(store)) {
+        return;
+      }
+      if (status === "rejected") {
+        failures.set(store, reason?.name || "Error");
+      } else if (value === false) {
+        failures.set(store, "WriteFailed");
+      }
+    });
+    for (const [store, error] of failures) {
+      this.dispatchCFRAction?.({
+        type: lazy.MESSAGE_TYPE_HASH.AS_ROUTER_TELEMETRY_USER_EVENT,
+        data: {
+          action: "asrouter_undesired_event",
+          message_id: message.id,
+          event: "IMPRESSION_SAVE_FAILED",
+          event_context: { error, store },
+        },
+      });
+    }
+  }
+
   // Helper for addImpression - calculate the updated impressions object for the given
-  //                            item, then store it and return it
+  //                            item, then store it. Returns the impressions and
+  //                            the pending storage write (null if not stored).
   _addImpressionForItem(currentImpressions, item, impressionsString, time) {
     // The destructuring here is to avoid mutating passed parameters
     // (see https://redux.js.org/recipes/structuring-reducers/prerequisite-concepts#immutable-data-management)
     const impressions = { ...currentImpressions };
+    let write = null;
     if (item.frequency) {
       impressions[item.id] = [...(impressions[item.id] ?? []), time];
 
@@ -1932,15 +1954,21 @@ export class _ASRouter {
 
       if (impressionsString === "multiProfileMessageImpressions") {
         // Update shared db impressions for a message
-        this._storage.setSharedMessageImpressions(
-          item.id,
-          impressions[item.id]
-        );
+        write = {
+          store: impressionsString,
+          promise: this._storage.setSharedMessageImpressions(
+            item.id,
+            impressions[item.id]
+          ),
+        };
       } else {
-        this._storage.set(impressionsString, impressions);
+        write = {
+          store: impressionsString,
+          promise: this._storage.setWithResult(impressionsString, impressions),
+        };
       }
     }
-    return impressions;
+    return { impressions, write };
   }
 
   /**
@@ -2257,8 +2285,6 @@ export class _ASRouter {
       return returnAll ? messages : null;
     }
 
-    const context = this._getMessagesContext();
-
     // Find a message that matches the targeting context as well as the trigger context (if one is provided)
     // If no trigger is provided, we should find a message WITHOUT a trigger property defined.
     return lazy.ASRouterTargeting.findMatchingMessage({
@@ -2268,7 +2294,6 @@ export class _ASRouter {
         param: triggerParam,
         context: triggerContext,
       },
-      context,
       onError: this._handleTargetingError,
       ordered,
       shouldCache,
@@ -2540,7 +2565,12 @@ export class _ASRouter {
     return this.loadMessagesFromAllProviders();
   }
 
-  async sendPBNewTabMessage({ hideDefault }) {
+  async sendPBNewTabMessage({ hideDefault, introPlaying }) {
+    // Nothing shows alongside the intro; it is offered again next time.
+    if (introPlaying) {
+      return { message: null };
+    }
+
     let message = null;
     const PromoInfo = {
       VPN: { enabledPref: "browser.vpn_promo.enabled" },
@@ -2668,6 +2698,15 @@ export class _ASRouter {
     { browser, template, ...trigger },
     skipLoadingMessages = false
   ) {
+    // mini windows are stripped-down, always-on-top windows that never
+    // participate in the messaging system.
+    if (
+      browser?.documentGlobal?.document?.documentElement.hasAttribute(
+        "mini-window"
+      )
+    ) {
+      return { message: {} };
+    }
     lazy.ASRouterPreferences.console.debug("entering sendTriggerMessage");
     lazy.ASRouterPreferences.console.debug("trigger.id = ", trigger.id);
     if (!skipLoadingMessages) {

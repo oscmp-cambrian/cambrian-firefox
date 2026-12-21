@@ -16,6 +16,7 @@ struct HostOverride {
   bool mInsecure = false;
 };
 
+nsresult NormalizeHostOverrides(const nsACString& aInput, nsACString& aResult);
 Maybe<HostOverride> LookupHostOverride(const nsACString& aHost);
 bool HasHostOverrides();
 

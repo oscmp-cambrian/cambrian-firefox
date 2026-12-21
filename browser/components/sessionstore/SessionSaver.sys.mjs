@@ -11,17 +11,6 @@ import {
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
-const lazy = XPCOMUtils.declareLazy({
-  PrivacyFilter: "resource://gre/modules/sessionstore/PrivacyFilter.sys.mjs",
-  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
-  RunState: "moz-src:///browser/components/sessionstore/RunState.sys.mjs",
-  SessionFile: "moz-src:///browser/components/sessionstore/SessionFile.sys.mjs",
-  SessionStore:
-    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
-  sessionStoreLogger:
-    "moz-src:///browser/components/sessionstore/SessionLogger.sys.mjs",
-});
-
 /*
  * Minimal interval between two save operations (in milliseconds).
  *
@@ -44,6 +33,68 @@ const PREF_INTERVAL_ACTIVE = "browser.sessionstore.interval";
 const PREF_INTERVAL_IDLE = "browser.sessionstore.interval.idle";
 const PREF_IDLE_DELAY = "browser.sessionstore.idleDelay";
 
+// Schema keywords that only report that a nested schema failed. The nested
+// failure is reported on its own.
+const WRAPPER_KEYWORDS = new Set([
+  "$ref",
+  "additionalProperties",
+  "allOf",
+  "anyOf",
+  "items",
+  "properties",
+  "unevaluatedProperties",
+]);
+
+const lazy = XPCOMUtils.declareLazy({
+  PrivacyFilter: "resource://gre/modules/sessionstore/PrivacyFilter.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  RunState: "moz-src:///browser/components/sessionstore/RunState.sys.mjs",
+  SessionFile: "moz-src:///browser/components/sessionstore/SessionFile.sys.mjs",
+  SessionStore:
+    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
+  sessionStoreLogger:
+    "moz-src:///browser/components/sessionstore/SessionLogger.sys.mjs",
+  // Minimal interval between two save operations (in ms), while the user is
+  // active.
+  intervalWhileActive: {
+    pref: PREF_INTERVAL_ACTIVE,
+    default: 15000 /* 15 seconds */,
+    onUpdate: () => {
+      // Cancel any pending runs and call runDelayed() with
+      // zero to apply the newly configured interval.
+      SessionSaver.cancel();
+      SessionSaver.runDelayed(0);
+    },
+  },
+  // Minimal interval between two save operations (in ms), while the user is
+  // idle.
+  intervalWhileIdle: { pref: PREF_INTERVAL_IDLE, default: 3600000 /* 1 h */ },
+  validateStateOnWrite: {
+    pref: "browser.sessionstore.debug.validate_state",
+    default: false,
+  },
+  // How long before we assume that the user is idle (s).
+  idleDelay: {
+    pref: PREF_IDLE_DELAY,
+    default: 180 /* 3 minutes */,
+    onUpdate: (key, previous, latest) => {
+      // Update the idle observer for the new `PREF_IDLE_DELAY` value. Here we
+      // need to re-fetch the service instead of the original one in use; This
+      // is for a case that the Mock service in the unit test needs to be
+      // fetched to replace the original one.
+      var idleService = Cc["@mozilla.org/widget/useridleservice;1"].getService(
+        Ci.nsIUserIdleService
+      );
+      if (previous != undefined) {
+        idleService.removeIdleObserver(SessionSaver, previous);
+      }
+      if (latest != undefined) {
+        idleService.addIdleObserver(SessionSaver, latest);
+      }
+    },
+  },
+});
+
 // Notify observers about a given topic with a given subject.
 function notify(subject, topic) {
   Services.obs.notifyObservers(subject, topic);
@@ -52,7 +103,46 @@ function notify(subject, topic) {
 /**
  * The external API implemented by the SessionSaver module.
  */
-export var SessionSaver = Object.freeze({
+class _SessionSaver {
+  /**
+   * The timeout ID referencing an active timer for a delayed save. When no
+   * save is pending, this is null.
+   */
+  #timeoutID = null;
+
+  /**
+   * The idle callback ID referencing an active idle callback. When no idle
+   * callback is pending, this is null.
+   */
+  #idleCallbackID = null;
+
+  /**
+   * A timestamp that keeps track of when we saved the session last. We will
+   * this to determine the correct interval between delayed saves to not deceed
+   * the configured session write interval.
+   */
+  #lastSaveTime = 0;
+
+  /**
+   * `true` if the user has been idle for at least
+   * `browser.sessionstore.idleDelay` seconds. Idleness is computed
+   * with `nsIUserIdleService`.
+   */
+  #isIdle = false;
+
+  /**
+   * `true` if the user was idle when we last scheduled a delayed save.
+   * See `_isIdle` for details on idleness.
+   */
+  #wasIdle = false;
+
+  constructor() {
+    let idleService = Cc["@mozilla.org/widget/useridleservice;1"].getService(
+      Ci.nsIUserIdleService
+    );
+    idleService.addIdleObserver(this, lazy.idleDelay);
+  }
+
   /**
    * Immediately saves the current session to disk.
    */
@@ -60,100 +150,8 @@ export var SessionSaver = Object.freeze({
     if (!lazy.RunState.isRunning) {
       lazy.sessionStoreLogger.debug("SessionSave run called during shutdown");
     }
-    return SessionSaverInternal.run();
-  },
-
-  /**
-   * Saves the current session to disk delayed by a given amount of time. Should
-   * another delayed run be scheduled already, we will ignore the given delay
-   * and state saving may occur a little earlier.
-   */
-  runDelayed() {
-    SessionSaverInternal.runDelayed();
-  },
-
-  /**
-   * Returns the timestamp that keeps track of the last time we attempted to save the session.
-   */
-  get lastSaveTime() {
-    return SessionSaverInternal._lastSaveTime;
-  },
-
-  /**
-   * Sets the last save time to the current time. This will cause us to wait for
-   * at least the configured interval when runDelayed() is called next.
-   */
-  updateLastSaveTime() {
-    SessionSaverInternal.updateLastSaveTime();
-  },
-
-  /**
-   * Cancels all pending session saves.
-   */
-  cancel() {
-    SessionSaverInternal.cancel();
-  },
-});
-
-/**
- * The internal API.
- */
-var SessionSaverInternal = {
-  /**
-   * The timeout ID referencing an active timer for a delayed save. When no
-   * save is pending, this is null.
-   */
-  _timeoutID: null,
-
-  /**
-   * The idle callback ID referencing an active idle callback. When no idle
-   * callback is pending, this is null.
-   */
-  _idleCallbackID: null,
-
-  /**
-   * A timestamp that keeps track of when we saved the session last. We will
-   * this to determine the correct interval between delayed saves to not deceed
-   * the configured session write interval.
-   */
-  _lastSaveTime: 0,
-
-  /**
-   * `true` if the user has been idle for at least
-   * `SessionSaverInternal._intervalWhileIdle` ms. Idleness is computed
-   * with `nsIUserIdleService`.
-   */
-  _isIdle: false,
-
-  /**
-   * `true` if the user was idle when we last scheduled a delayed save.
-   * See `_isIdle` for details on idleness.
-   */
-  _wasIdle: false,
-
-  /**
-   * Minimal interval between two save operations (in ms), while the user
-   * is active.
-   */
-  _intervalWhileActive: null,
-
-  /**
-   * Minimal interval between two save operations (in ms), while the user
-   * is idle.
-   */
-  _intervalWhileIdle: null,
-
-  /**
-   * How long before we assume that the user is idle (ms).
-   */
-  _idleDelay: null,
-
-  /**
-   * Immediately saves the current session to disk.
-   */
-  run() {
-    return this._saveState(true /* force-update all windows */);
-  },
+    return this.#saveState(true /* force-update all windows */);
+  }
 
   /**
    * Saves the current session to disk delayed by a given amount of time. Should
@@ -166,24 +164,24 @@ var SessionSaverInternal = {
    */
   runDelayed(delay = 2000) {
     // Bail out if there's a pending run.
-    if (this._timeoutID) {
+    if (this.#timeoutID) {
       return;
     }
 
     // Interval until the next disk operation is allowed.
-    let interval = this._isIdle
-      ? this._intervalWhileIdle
-      : this._intervalWhileActive;
-    delay = Math.max(this._lastSaveTime + interval - Date.now(), delay, 0);
+    let interval = this.#isIdle
+      ? lazy.intervalWhileIdle
+      : lazy.intervalWhileActive;
+    delay = Math.max(this.#lastSaveTime + interval - Date.now(), delay, 0);
 
     // Schedule a state save.
-    this._wasIdle = this._isIdle;
+    this.#wasIdle = this.#isIdle;
     if (!lazy.RunState.isRunning) {
       lazy.sessionStoreLogger.debug(
         "SessionSaver scheduling a state save during shutdown"
       );
     }
-    this._timeoutID = setTimeout(() => {
+    this.#timeoutID = setTimeout(() => {
       // Execute _saveStateAsync when we have idle time.
       let saveStateAsyncWhenIdle = () => {
         if (!lazy.RunState.isRunning) {
@@ -191,30 +189,37 @@ var SessionSaverInternal = {
             "SessionSaver saveStateAsyncWhenIdle callback during shutdown"
           );
         }
-        this._saveStateAsync();
+        this.#saveStateAsync();
       };
 
-      this._idleCallbackID = requestIdleCallback(saveStateAsyncWhenIdle);
+      this.#idleCallbackID = requestIdleCallback(saveStateAsyncWhenIdle);
     }, delay);
-  },
+  }
+
+  /**
+   * Returns the timestamp that keeps track of the last time we attempted to save the session.
+   */
+  get lastSaveTime() {
+    return this.#lastSaveTime;
+  }
 
   /**
    * Sets the last save time to the current time. This will cause us to wait for
    * at least the configured interval when runDelayed() is called next.
    */
   updateLastSaveTime() {
-    this._lastSaveTime = Date.now();
-  },
+    this.#lastSaveTime = Date.now();
+  }
 
   /**
    * Cancels all pending session saves.
    */
   cancel() {
-    clearTimeout(this._timeoutID);
-    this._timeoutID = null;
-    cancelIdleCallback(this._idleCallbackID);
-    this._idleCallbackID = null;
-  },
+    clearTimeout(this.#timeoutID);
+    this.#timeoutID = null;
+    cancelIdleCallback(this.#idleCallbackID);
+    this.#idleCallbackID = null;
+  }
 
   /**
    * Observe idle/ active notifications.
@@ -222,22 +227,22 @@ var SessionSaverInternal = {
   observe(subject, topic) {
     switch (topic) {
       case "idle":
-        this._isIdle = true;
+        this.#isIdle = true;
         break;
       case "active":
-        this._isIdle = false;
-        if (this._timeoutID && this._wasIdle) {
+        this.#isIdle = false;
+        if (this.#timeoutID && this.#wasIdle) {
           // A state save has been scheduled while we were idle.
           // Replace it by an active save.
-          clearTimeout(this._timeoutID);
-          this._timeoutID = null;
+          clearTimeout(this.#timeoutID);
+          this.#timeoutID = null;
           this.runDelayed();
         }
         break;
       default:
         throw new Error(`Unexpected change value ${topic}`);
     }
-  },
+  }
 
   /**
    * Saves the current session state. Collects data and writes to disk.
@@ -246,7 +251,7 @@ var SessionSaverInternal = {
    *        Forces us to recollect data for all windows and will bypass and
    *        update the corresponding caches.
    */
-  _saveState(forceUpdateAllWindows = false) {
+  #saveState(forceUpdateAllWindows = false) {
     // Cancel any pending timeouts.
     this.cancel();
 
@@ -302,17 +307,17 @@ var SessionSaverInternal = {
     }
 
     // Clear cookies and storage on clean shutdown.
-    this._maybeClearCookiesAndStorage(state);
+    this.#maybeClearCookiesAndStorage(state);
 
     Glean.sessionRestore.collectData.stopAndAccumulate(timerId);
-    return this._writeState(state);
-  },
+    return this.#writeState(state);
+  }
 
   /**
    * Purges cookies and DOMSessionStorage data from the session on clean
    * shutdown, only if requested by the user's preferences.
    */
-  _maybeClearCookiesAndStorage(state) {
+  #maybeClearCookiesAndStorage(state) {
     // Only do this on shutdown.
     if (!lazy.RunState.isClosing) {
       return;
@@ -339,25 +344,25 @@ var SessionSaverInternal = {
         }
       }
     }
-  },
+  }
 
   /**
    * Saves the current session state. Collects data asynchronously and calls
    * _saveState() to collect data again (with a cache hit rate of hopefully
    * 100%) and write to disk afterwards.
    */
-  _saveStateAsync() {
+  #saveStateAsync() {
     // Allow scheduling delayed saves again.
-    this._timeoutID = null;
+    this.#timeoutID = null;
 
     // Write to disk.
-    this._saveState();
-  },
+    this.#saveState();
+  }
 
   /**
    * Write the given state object to disk.
    */
-  _writeState(state) {
+  #writeState(state) {
     if (!lazy.RunState.isRunning) {
       lazy.sessionStoreLogger.debug(
         "SessionSaver writing state during shutdown"
@@ -368,6 +373,10 @@ var SessionSaverInternal = {
     // this update we may save repeatedly if actions cause a runDelayed
     // before writing has completed. See Bug 902280
     this.updateLastSaveTime();
+
+    if (lazy.validateStateOnWrite) {
+      this.#reportInvalidState(state);
+    }
 
     // Write (atomically) to a session file, using a tmp file. Once the session
     // file is successfully updated, save the time stamp of the last save and
@@ -389,55 +398,64 @@ var SessionSaverInternal = {
         );
       }
     );
-  },
-};
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  SessionSaverInternal,
-  "_intervalWhileActive",
-  PREF_INTERVAL_ACTIVE,
-  15000 /* 15 seconds */,
-  () => {
-    // Cancel any pending runs and call runDelayed() with
-    // zero to apply the newly configured interval.
-    SessionSaverInternal.cancel();
-    SessionSaverInternal.runDelayed(0);
   }
-);
 
-XPCOMUtils.defineLazyPreferenceGetter(
-  SessionSaverInternal,
-  "_intervalWhileIdle",
-  PREF_INTERVAL_IDLE,
-  3600000 /* 1 h */
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  SessionSaverInternal,
-  "_idleDelay",
-  PREF_IDLE_DELAY,
-  180 /* 3 minutes */,
-  (key, previous, latest) => {
-    // Update the idle observer for the new `PREF_IDLE_DELAY` value. Here we need
-    // to re-fetch the service instead of the original one in use; This is for a
-    // case that the Mock service in the unit test needs to be fetched to
-    // replace the original one.
-    var idleService = Cc["@mozilla.org/widget/useridleservice;1"].getService(
-      Ci.nsIUserIdleService
+  /**
+   * Reports a state that, as serialized to disk, doesn't match
+   * session.schema.json to the session store log, and as a
+   * SessionStateValidationError script error, which fails the running
+   * browser-chrome test. The log's console appender can't raise that error:
+   * it prefixes the message and logs only fatal entries by default.
+   *
+   * @param {object} state
+   */
+  async #reportInvalidState(state) {
+    let result = await lazy.SessionStore.validateState(
+      JSON.parse(JSON.stringify(state))
     );
-    if (previous != undefined) {
-      idleService.removeIdleObserver(SessionSaverInternal, previous);
+    if (result?.valid) {
+      return;
     }
-    if (latest != undefined) {
-      idleService.addIdleObserver(SessionSaverInternal, latest);
+    let details = "the validator threw";
+    if (result) {
+      let errors = result.errors.filter(e => !WRAPPER_KEYWORDS.has(e.keyword));
+      // A failure inside an object leaves all of the object's properties
+      // unevaluated, so its unevaluatedProperties rejects each of them with a
+      // false schema error. Drop those, keeping undeclared properties, which
+      // are false schema errors with no other failure in their object.
+      let parentOf = location => location.slice(0, location.lastIndexOf("/"));
+      details = errors
+        .filter(e => {
+          if (e.keyword != "false") {
+            return true;
+          }
+          let parent = parentOf(e.instanceLocation);
+          return !errors.some(
+            other =>
+              other != e &&
+              other.instanceLocation.startsWith(parent + "/") &&
+              (other.keyword != "false" ||
+                parentOf(other.instanceLocation) != parent)
+          );
+        })
+        .map(e => `${e.instanceLocation}: ${e.error}`)
+        .join("; ");
     }
+    let message = `SessionStateValidationError: ${details}`;
+    lazy.sessionStoreLogger.error(message);
+    let scriptError = Cc["@mozilla.org/scripterror;1"].createInstance(
+      Ci.nsIScriptError
+    );
+    scriptError.init(
+      message,
+      "moz-src:///browser/components/sessionstore/SessionSaver.sys.mjs",
+      0,
+      0,
+      Ci.nsIScriptError.errorFlag,
+      "chrome javascript"
+    );
+    Services.console.logMessage(scriptError);
   }
-);
+}
 
-var idleService = Cc["@mozilla.org/widget/useridleservice;1"].getService(
-  Ci.nsIUserIdleService
-);
-idleService.addIdleObserver(
-  SessionSaverInternal,
-  SessionSaverInternal._idleDelay
-);
+export const SessionSaver = new _SessionSaver();

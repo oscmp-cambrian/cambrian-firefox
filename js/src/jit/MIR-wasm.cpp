@@ -338,6 +338,256 @@ MDefinition::AliasType MWasmLoadGlobalCell::mightAlias(
   return AliasType::MayAlias;
 }
 
+// Walks through cast/non-null/extern conversions to reach the definition that
+// denotes the wasm GC object. Two definitions that resolve to the same node
+// denote the same object.
+static MDefinition* ResolveWasmObject(MDefinition* def) {
+  for (;;) {
+    switch (def->op()) {
+      case MDefinition::Opcode::WasmRefCastConcrete:
+        def = def->toWasmRefCastConcrete()->ref();
+        break;
+      case MDefinition::Opcode::WasmRefCastAbstract:
+        def = def->toWasmRefCastAbstract()->ref();
+        break;
+      case MDefinition::Opcode::WasmRefCastInfallible:
+        def = def->toWasmRefCastInfallible()->ref();
+        break;
+      case MDefinition::Opcode::WasmRefAsNonNull:
+        def = def->toWasmRefAsNonNull()->ref();
+        break;
+      case MDefinition::Opcode::WasmRefConvertAnyExtern:
+        def = def->toWasmRefConvertAnyExtern()->ref();
+        break;
+      default:
+        return def;
+    }
+  }
+}
+
+static bool IsNewWasmGCObject(MDefinition* def) {
+  return def->isWasmNewStructObject() || def->isWasmNewArrayObject();
+}
+
+// Indicates that this object cannot alias a wasm GC object created in this
+// function.
+static bool CannotAliasNewWasmGCObject(MDefinition* def) {
+  return def->isWasmParameter() || def->isWasmNullConstant();
+}
+
+// True if `a` and `b`, both already passed through ResolveWasmObject, must
+// denote different objects at runtime.
+// This function is conservative.
+static bool WasmObjectsCannotAlias(MDefinition* a, MDefinition* b) {
+  if (a == b) {
+    return false;
+  }
+  // A newly allocated object is a distinct object from any other newly
+  // allocated object. It's also different from any object coming from outside
+  // this function, (a parameter, or a null ref).
+  if (IsNewWasmGCObject(a)) {
+    return IsNewWasmGCObject(b) || CannotAliasNewWasmGCObject(b);
+  }
+  if (IsNewWasmGCObject(b)) {
+    return CannotAliasNewWasmGCObject(a);
+  }
+  return false;
+}
+
+HashNumber MWasmLoadInternalField::valueHash() const {
+  // congruentTo sees through casts, so valueHash() must as well.
+  HashNumber hash = HashNumber(op());
+  hash = addU32ToHash(hash, ResolveWasmObject(object())->id());
+  hash = addU32ToHash(hash, uint32_t(type()));
+  hash = addU32ToHash(hash, offset_);
+  return hash;
+}
+
+bool MWasmLoadInternalField::congruentTo(const MDefinition* ins) const {
+  if (!ins->isWasmLoadInternalField()) {
+    return false;
+  }
+  const MWasmLoadInternalField* other = ins->toWasmLoadInternalField();
+  return type() == other->type() && offset() == other->offset() &&
+         ResolveWasmObject(object()) == ResolveWasmObject(other->object());
+}
+
+bool MWasmLoadField::isFieldImmutable() const {
+  AliasSet::Flag flags = AliasSet::Flag(getAliasSet().flags());
+  if (flags != AliasSet::WasmStructInlineDataArea &&
+      flags != AliasSet::WasmStructOutlineDataArea) {
+    return false;
+  }
+
+  MOZ_ASSERT(structFieldIndex().isSome());
+  // The object type is abstract when the object has the bottom type, for
+  // example a (ref null none) value.
+  wasm::MaybeRefType objectType = wasmObject()->wasmRefType();
+  if (objectType.isNothing() || !objectType.value().isTypeRef()) {
+    return false;
+  }
+  const wasm::StructType& structType =
+      objectType.value().typeDef()->structType();
+  return !structType.fields_[structFieldIndex().value()].isMutable;
+}
+
+// Wasm loads and stores can be proven not to alias if their offsets are
+// different or their ref types are known and disjoint. (Disjoint alias sets
+// also mean no aliasing, but this is obvious because that's just what alias
+// sets already do.)
+//
+// Different offsets -> NoAlias is true because each field (whether GC data or
+// internal data) has one and only one offset that is used to access it.
+// Disjoint types -> NoAlias is true because, well, types. When considering
+// types here, we exclude null because null loads and stores will trap anyway.
+//
+// For more rationale, see bug 2061530.
+MDefinition::AliasType MWasmLoadField::mightAlias(
+    const MDefinition* ins) const {
+  if (!(getAliasSet().flags() & ins->getAliasSet().flags())) {
+    return AliasType::NoAlias;
+  }
+  MOZ_ASSERT(!isEffectful() && ins->isEffectful());
+
+  uint32_t insOffset;
+  MDefinition* insObject;
+  if (ins->isWasmStoreField()) {
+    const MWasmStoreField* store = ins->toWasmStoreField();
+    insOffset = store->offset();
+    insObject = store->wasmObject();
+  } else if (ins->isWasmStoreFieldRef()) {
+    const MWasmStoreFieldRef* store = ins->toWasmStoreFieldRef();
+    insOffset = store->offset();
+    insObject = store->wasmObject();
+  } else if (isFieldImmutable()) {
+    // An immutable field can only be written by the MWasmStoreField(Ref)
+    // that initializes it after allocation. Therefore if we see any other
+    // potentially-aliasing "store", we know that its AliasSet is overly
+    // pessimistic and the "store" cannot in fact alias this load.
+    return AliasType::NoAlias;
+  } else {
+    // Safe default, but any other type of store that can operate on the same
+    // values as a (performance-sensitive) MWasmLoadField should probably be
+    // added above.
+    return AliasType::MayAlias;
+  }
+
+  wasm::MaybeRefType thisType = wasmObject()->wasmRefType().asNonNullable();
+  wasm::MaybeRefType insType = insObject->wasmRefType().asNonNullable();
+  if (offset() != insOffset ||
+      !wasm::MaybeRefType::mayHaveValuesInCommon(thisType, insType)) {
+    return AliasType::NoAlias;
+  }
+
+  if (WasmObjectsCannotAlias(ResolveWasmObject(wasmObject()),
+                             ResolveWasmObject(insObject))) {
+    return AliasType::NoAlias;
+  }
+
+  return AliasType::MayAlias;
+}
+
+HashNumber MWasmLoadField::valueHash() const {
+  // The default valueHash() hashes the IDs of all operands, but congruentTo
+  // only looks at the object, seeing through casts, so valueHash() must as
+  // well.
+  HashNumber hash = HashNumber(op());
+  hash = addU32ToHash(hash, uint32_t(type()));
+  hash = addU32ToHash(hash, ResolveWasmObject(wasmObject())->id());
+  hash = addU32ToHash(hash, offset_);
+  hash = addU32ToHash(hash, uint32_t(wideningOp_));
+  hash = addU32ToHash(hash, getAliasSet().flags());
+  if (MDefinition* dep = dependency()) {
+    hash = addU32ToHash(hash, dep->id());
+  }
+  return hash;
+}
+
+bool MWasmLoadField::congruentTo(const MDefinition* ins) const {
+  if (!ins->isWasmLoadField()) {
+    return false;
+  }
+  const MWasmLoadField* other = ins->toWasmLoadField();
+  // `structFieldIndex` is required: an inline field and an out-of-line field
+  // may have the same offset.
+  //
+  // A cast can narrow the type of a field, e.g. field 0 may be anyref before a
+  // cast and (ref $t) after it. `maybeRefType` is compared exactly, so two
+  // loads on either side of such a cast are never congruent and the narrower
+  // type of the load after the cast is not lost.
+  if (type() != other->type() || offset() != other->offset() ||
+      structFieldIndex() != other->structFieldIndex() ||
+      wideningOp() != other->wideningOp() ||
+      getAliasSet().flags() != other->getAliasSet().flags() ||
+      maybeRefType() != other->maybeRefType()) {
+    return false;
+  }
+  // The object, the alias set and the offset identify the location, so the
+  // base pointer is not compared. The base is either the object itself or a
+  // data pointer that is an MWasmLoadInternalField of it. Casts and
+  // conversions don't change the identity of the object, so loads through
+  // them read the same location.
+  return ResolveWasmObject(wasmObject()) ==
+         ResolveWasmObject(other->wasmObject());
+}
+
+MDefinition* MWasmLoadField::foldsTo(TempAllocator& alloc) {
+  // Store-to-load forwarding. Alias analysis has set dependency() to the last
+  // store this load might read from.
+  // If that store wrote exactly the location this load reads,
+  // the load returns the store value operand.
+  MDefinition* dep = dependency();
+  if (!dep || !dep->block()->dominates(block())) {
+    return this;
+  }
+
+  MDefinition* storeObject;
+  MDefinition* storeValue;
+  uint32_t storeOffset;
+  if (dep->isWasmStoreField()) {
+    MWasmStoreField* store = dep->toWasmStoreField();
+    if (store->narrowingOp() != MNarrowingOp::None) {
+      return this;
+    }
+    storeObject = store->wasmObject();
+    storeValue = store->value();
+    storeOffset = store->offset();
+  } else if (dep->isWasmStoreFieldRef()) {
+    MWasmStoreFieldRef* store = dep->toWasmStoreFieldRef();
+    storeObject = store->wasmObject();
+    storeValue = store->value();
+    storeOffset = store->offset();
+  } else {
+    return this;
+  }
+
+  if (storeOffset != offset() ||
+      dep->getAliasSet().flags() != getAliasSet().flags() ||
+      wideningOp() != MWideningOp::None || storeValue->type() != type()) {
+    return this;
+  }
+
+  if (ResolveWasmObject(wasmObject()) != ResolveWasmObject(storeObject)) {
+    return this;
+  }
+
+  // The store and the load may see the object through different casts, and a
+  // subtype can narrow the type of a field. The stored value is only
+  // forwarded if its type is a subtype of the type of the load, otherwise the
+  // value would get a wrong type. Missing type information prevents
+  // forwarding.
+  if (type() == MIRType::WasmAnyRef) {
+    wasm::MaybeRefType loadType = maybeRefType();
+    wasm::MaybeRefType valueType = storeValue->wasmRefType();
+    if (loadType.isNothing() || valueType.isNothing() ||
+        !wasm::RefType::isSubTypeOf(valueType.value(), loadType.value())) {
+      return this;
+    }
+  }
+
+  return storeValue;
+}
+
 HashNumber MWasmLoadInstanceDataField::valueHash() const {
   // Same comment as in MWasmLoadInstanceDataField::congruentTo() applies here.
   HashNumber hash = MUnaryInstruction::valueHash();
@@ -516,6 +766,62 @@ static bool MatchPmaddubswSequence(MWasmBinarySimd128* lhs,
   return true;
 }
 
+static bool IsZeroSimd128(MDefinition* def) {
+  return def->isWasmFloatConstant() &&
+         def->toWasmFloatConstant()->toSimd128().isZeroBits();
+}
+
+static wasm::SimdOp TestBitsOp(wasm::SimdOp op) {
+  switch (op) {
+    case wasm::SimdOp::I8x16Ne:
+      return wasm::SimdOp::MozI8x16TestBits;
+    case wasm::SimdOp::I16x8Ne:
+      return wasm::SimdOp::MozI16x8TestBits;
+    case wasm::SimdOp::I32x4Ne:
+      return wasm::SimdOp::MozI32x4TestBits;
+    case wasm::SimdOp::I64x2Ne:
+      return wasm::SimdOp::MozI64x2TestBits;
+    default:
+      return wasm::SimdOp::Limit;
+  }
+}
+
+// Match ne(and(a, b), 0) where the and has no other use.
+static MWasmBinarySimd128* MatchTestBitsSequence(MWasmBinarySimd128* ins) {
+  MDefinition* bits;
+  if (IsZeroSimd128(ins->rhs())) {
+    bits = ins->lhs();
+  } else if (IsZeroSimd128(ins->lhs())) {
+    bits = ins->rhs();
+  } else {
+    return nullptr;
+  }
+  if (!bits->isWasmBinarySimd128() ||
+      bits->toWasmBinarySimd128()->simdOp() != wasm::SimdOp::V128And ||
+      !bits->hasOneUse()) {
+    return nullptr;
+  }
+  return bits->toWasmBinarySimd128();
+}
+
+// GVN merges equal constants, so a zero is often shared. Specializing each use
+// of a shared zero is still a win on ARM64, which has compare-against-zero
+// forms that need no register.
+static bool CanSpecializeConstantOperand(MDefinition* constant,
+                                         wasm::SimdOp op) {
+  if (constant->hasOneUse()) {
+    return true;
+  }
+#  if defined(JS_CODEGEN_ARM64)
+  return constant->toWasmFloatConstant()->toSimd128().isZeroBits();
+#  elif defined(JS_CODEGEN_LOONG64)
+  return AssemblerLOONG64::CanEncodeSimdCompareImmediateFor(
+      op, constant->toWasmFloatConstant()->toSimd128());
+#  else
+  return false;
+#  endif
+}
+
 MDefinition* MWasmBinarySimd128::foldsTo(TempAllocator& alloc) {
   if (simdOp() == wasm::SimdOp::I8x16Swizzle && rhs()->isWasmFloatConstant()) {
     // Specialize swizzle(v, constant) as shuffle(mask, v, zero) to trigger all
@@ -539,6 +845,16 @@ MDefinition* MWasmBinarySimd128::foldsTo(TempAllocator& alloc) {
     return BuildWasmShuffleSimd128(alloc, shuffleMask, lhs(), zero);
   }
 
+  // Fold ne(and(a, b), 0) into one test-bits operation. This has to come
+  // before the constant specialization below, which would take the zero.
+  if (canTestBits() && TestBitsOp(simdOp()) != wasm::SimdOp::Limit) {
+    if (MWasmBinarySimd128* bitAnd = MatchTestBitsSequence(this)) {
+      return MWasmBinarySimd128::New(alloc, bitAnd->lhs(), bitAnd->rhs(),
+                                     /* commutative = */ true,
+                                     TestBitsOp(simdOp()));
+    }
+  }
+
   // Specialize var OP const / const OP var when possible.
   //
   // As the LIR layer can't directly handle v128 constants as part of its normal
@@ -552,12 +868,14 @@ MDefinition* MWasmBinarySimd128::foldsTo(TempAllocator& alloc) {
 
   if (lhs()->isWasmFloatConstant() != rhs()->isWasmFloatConstant() &&
       specializeForConstantRhs()) {
-    if (isCommutative() && lhs()->isWasmFloatConstant() && lhs()->hasOneUse()) {
+    if (isCommutative() && lhs()->isWasmFloatConstant() &&
+        CanSpecializeConstantOperand(lhs(), simdOp())) {
       return MWasmBinarySimd128WithConstant::New(
           alloc, rhs(), lhs()->toWasmFloatConstant()->toSimd128(), simdOp());
     }
 
-    if (rhs()->isWasmFloatConstant() && rhs()->hasOneUse()) {
+    if (rhs()->isWasmFloatConstant() &&
+        CanSpecializeConstantOperand(rhs(), simdOp())) {
       return MWasmBinarySimd128WithConstant::New(
           alloc, lhs(), rhs()->toWasmFloatConstant()->toSimd128(), simdOp());
     }
@@ -650,6 +968,45 @@ static int32_t Bitmask(const T& v) {
     result = result | int32_t(((v[i] >> shift) & 1) << i);
   }
   return result;
+}
+
+static uint32_t IntegerLaneBytes(wasm::SimdOp op) {
+  switch (op) {
+    case wasm::SimdOp::I8x16ExtractLaneS:
+    case wasm::SimdOp::I8x16ExtractLaneU:
+    case wasm::SimdOp::I8x16ReplaceLane:
+      return 1;
+    case wasm::SimdOp::I16x8ExtractLaneS:
+    case wasm::SimdOp::I16x8ExtractLaneU:
+    case wasm::SimdOp::I16x8ReplaceLane:
+      return 2;
+    case wasm::SimdOp::I32x4ExtractLane:
+    case wasm::SimdOp::I32x4ReplaceLane:
+      return 4;
+    case wasm::SimdOp::I64x2ExtractLane:
+    case wasm::SimdOp::I64x2ReplaceLane:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+MDefinition* MWasmReplaceLaneSimd128::foldsTo(TempAllocator& alloc) {
+  // Fold replace_lane(v, extract_lane(w)) into one lane move when the
+  // extracted lane is at least as wide as the replaced one, as the replaced
+  // lane then takes the low bits of the extracted lane.
+  if (!canMoveLane() || !rhs()->isWasmReduceSimd128()) {
+    return this;
+  }
+  MWasmReduceSimd128* extract = rhs()->toWasmReduceSimd128();
+  uint32_t dstBytes = IntegerLaneBytes(simdOp());
+  uint32_t srcBytes = IntegerLaneBytes(extract->simdOp());
+  if (dstBytes == 0 || srcBytes < dstBytes) {
+    return this;
+  }
+  uint32_t srcLaneIndex = extract->imm() * (srcBytes / dstBytes);
+  return MWasmMoveLaneSimd128::New(alloc, lhs(), extract->input(), laneIndex(),
+                                   srcLaneIndex, simdOp());
 }
 
 MDefinition* MWasmReduceSimd128::foldsTo(TempAllocator& alloc) {

@@ -8,6 +8,7 @@
 #include "Units.h"
 #include "mozilla/a11y/AccTypes.h"
 #include "mozilla/a11y/Role.h"
+#include "nsISupportsImpl.h"
 #include "nsRect.h"
 #include "nsStringFwd.h"
 
@@ -171,6 +172,12 @@ class Accessible {
              uint8_t aRoleMapEntryIndex);
 
  public:
+  // AddRef/Release are pure virtual so that RefPtr<Accessible> can be used
+  // generically, while leaving the concrete refcounting implementation
+  // to subclasses (cycle-collected for LocalAccessible, plain virtual for
+  // RemoteAccessible).
+  NS_INLINE_DECL_PURE_VIRTUAL_REFCOUNTING
+
   /**
    * Return an id for this Accessible which is unique within the document.
    * Use nsAccUtils::GetAccessibleByID to retrieve an Accessible given an id
@@ -648,6 +655,8 @@ class Accessible {
 
   bool IsHTMLListItem() const { return mType == eHTMLLiType; }
 
+  bool IsHTMLListBullet() const { return mType == eHTMLListBulletType; }
+
   bool IsHTMLLink() const { return mType == eHTMLLinkType; }
 
   bool IsHTMLOptGroup() const { return mType == eHTMLOptGroupType; }
@@ -711,13 +720,9 @@ class Accessible {
 
   /**
    * Returns true if this is a generic container element that has no meaning on
-   * its own.
+   * its own. A section that is an ePub aria role is not generic.
    */
-  bool IsGeneric() const {
-    role accRole = Role();
-    return accRole == roles::TEXT || accRole == roles::TEXT_CONTAINER ||
-           accRole == roles::SECTION;
-  }
+  bool IsGeneric() const;
 
   /**
    * Returns the nearest ancestor in the document which is not a generic

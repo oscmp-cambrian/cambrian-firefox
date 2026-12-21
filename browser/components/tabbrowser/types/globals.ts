@@ -9,10 +9,8 @@ type TabMetricsContext = import("../TabMetrics.sys.mjs").TabMetricsContext;
 type TabGroupId = import("../../sessionstore/TabGroupState.sys.mjs").TabGroupId;
 type TabGroupStateData =
   import("../../sessionstore/TabGroupState.sys.mjs").TabGroupStateData;
-
-// TaskbarTabsRegistry keeps its entry class private to Web Apps.
-// TODO(bug 2066310): the tabbrowser has no business holding one.
-type TaskbarTab = any;
+type SavedTabGroupStateData =
+  import("../../sessionstore/TabGroupState.sys.mjs").SavedTabGroupStateData;
 
 // Sessionstore names TabStateData in its JSDoc without defining it anywhere.
 type TabStateData = any;

@@ -16,7 +16,9 @@ pub fn all_dashboards() -> Vec<TeamConfig> {
                 Component::Logins,
                 Component::Places,
                 Component::RemoteSettings,
+                Component::Prefs,
                 Component::Tabs,
+                Component::WebextStorage,
             ],
             component_errors: true,
             sync_metrics: true,
@@ -35,7 +37,7 @@ pub fn all_dashboards() -> Vec<TeamConfig> {
                 }
                 .into(),
                 EventsMetric {
-                    display_name: "Logins key regeneration",
+                    display_name: "Logins key regeneration (Android)",
                     ping: "metrics",
                     category: "logins_store",
                     metrics: vec![
@@ -43,7 +45,17 @@ pub fn all_dashboards() -> Vec<TeamConfig> {
                         "key_regenerated_corrupt",
                         "key_regenerated_other",
                     ],
-                    applications: vec![Android, Ios],
+                    applications: vec![Android],
+                    options: EventsOptions::default(),
+                }
+                .into(),
+                EventsMetric {
+                    display_name: "Logins key regeneration (iOS)",
+                    ping: "metrics",
+                    category: "logins_store_key_regeneration",
+                    metrics: vec!["lost", "corrupt", "other"],
+                    applications: vec![Ios],
+                    options: EventsOptions::default(),
                 }
                 .into(),
                 EventsMetric {
@@ -52,6 +64,32 @@ pub fn all_dashboards() -> Vec<TeamConfig> {
                     category: "credit_card_key_regeneration",
                     metrics: vec!["keychain_data_lost", "lost", "corrupt", "other"],
                     applications: vec![Ios],
+                    options: EventsOptions::default(),
+                }
+                .into(),
+                EventsMetric {
+                    display_name: "Logins undecryptable count",
+                    ping: "metrics",
+                    category: "logins_store",
+                    metrics: vec![
+                        "local_undecryptable_deleted",
+                        "mirror_undecryptable_deleted",
+                    ],
+                    applications: vec![Android],
+                    options: EventsOptions {
+                        unique_user_counts: true,
+                    },
+                }
+                .into(),
+                EventsMetric {
+                    display_name: "Credit Card undecryptable count",
+                    ping: "metrics",
+                    category: "user_credit_cards",
+                    metrics: vec!["undecryptable_count"],
+                    applications: vec![Ios],
+                    options: EventsOptions {
+                        unique_user_counts: true,
+                    },
                 }
                 .into(),
             ],

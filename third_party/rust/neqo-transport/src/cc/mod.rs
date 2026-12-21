@@ -12,6 +12,7 @@ use std::{
 };
 
 use neqo_common::qlog::Qlog;
+use serde::Serialize;
 
 use crate::{Pmtud, recovery::sent, rtt::RttEstimate, stats::CongestionControlStats};
 
@@ -34,7 +35,7 @@ pub use search::Outcome;
 pub use search::Search;
 
 /// How a congestion event was triggered.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub enum CongestionTrigger {
     /// Triggered by packet loss. Carries the number of lost packets.
     Loss(usize),
@@ -62,6 +63,9 @@ pub trait CongestionController: Display + Debug {
 
     #[must_use]
     fn pmtud_mut(&mut self) -> &mut Pmtud;
+
+    /// Limit datagrams to the peer's `max_udp_payload_size`; reset cwnd if that lowers the PLPMTU.
+    fn set_peer_max_udp_payload(&mut self, peer_max_udp_payload: usize, now: Instant);
 
     fn on_packets_acked(
         &mut self,
@@ -181,6 +185,10 @@ impl CongestionController for CongestionControlImplementation {
         dispatch!(self.pmtud_mut())
     }
 
+    fn set_peer_max_udp_payload(&mut self, peer_max_udp_payload: usize, now: Instant) {
+        dispatch!(self.set_peer_max_udp_payload(peer_max_udp_payload, now));
+    }
+
     fn on_packets_acked(
         &mut self,
         acked_pkts: &[sent::Packet],
@@ -238,4 +246,4 @@ impl CongestionController for CongestionControlImplementation {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;

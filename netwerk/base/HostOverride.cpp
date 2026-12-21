@@ -60,9 +60,8 @@ bool ParseIPv4(nsACString& aValue, NetAddr& aAddress) {
   return true;
 }
 
-bool Parse(ParsedOverrides& aResult) {
-  const auto pref = StaticPrefs::network_host_overrides();
-  nsAutoCString input(*pref);
+bool Parse(const nsACString& aInput, ParsedOverrides& aResult) {
+  nsAutoCString input(aInput);
   input.Trim(" \t\r\n");
   if (input.IsEmpty()) {
     return true;
@@ -108,7 +107,7 @@ bool Parse(ParsedOverrides& aResult) {
     if (host.Last() == '.') {
       host.Truncate(host.Length() - 1);
     }
-    if (host.IsEmpty()) {
+    if (host.IsEmpty() || host.Last() == '.') {
       return false;
     }
     ToLowerCase(host);
@@ -134,7 +133,32 @@ bool Parse(ParsedOverrides& aResult) {
   return true;
 }
 
+bool ParseCurrent(ParsedOverrides& aResult) {
+  const auto pref = StaticPrefs::network_host_overrides();
+  return Parse(*pref, aResult);
+}
+
 }  // namespace
+
+nsresult NormalizeHostOverrides(const nsACString& aInput, nsACString& aResult) {
+  aResult.Truncate();
+  ParsedOverrides parsed;
+  if (!Parse(aInput, parsed)) {
+    return NS_ERROR_INVALID_ARG;
+  }
+  for (size_t i = 0; i < parsed.mHosts.Length(); ++i) {
+    if (i) {
+      aResult.Append(',');
+    }
+    aResult.Append(parsed.mHosts[i]);
+    aResult.Append('=');
+    aResult.Append(parsed.mEntries[i].mAddress);
+    if (parsed.mEntries[i].mInsecure) {
+      aResult.AppendLiteral("|insecure");
+    }
+  }
+  return NS_OK;
+}
 
 Maybe<HostOverride> LookupHostOverride(const nsACString& aHost) {
   nsAutoCString host(aHost);
@@ -147,7 +171,7 @@ Maybe<HostOverride> LookupHostOverride(const nsACString& aHost) {
   ToLowerCase(host);
 
   ParsedOverrides parsed;
-  if (!Parse(parsed)) {
+  if (!ParseCurrent(parsed)) {
     return Nothing();
   }
   for (uint32_t i = 0; i < parsed.mHosts.Length(); ++i) {
@@ -160,7 +184,7 @@ Maybe<HostOverride> LookupHostOverride(const nsACString& aHost) {
 
 bool HasHostOverrides() {
   ParsedOverrides parsed;
-  return Parse(parsed) && !parsed.mEntries.IsEmpty();
+  return ParseCurrent(parsed) && !parsed.mEntries.IsEmpty();
 }
 
 }  // namespace mozilla::net

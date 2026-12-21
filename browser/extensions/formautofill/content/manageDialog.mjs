@@ -16,6 +16,7 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AutofillDataTypes: "resource://gre/modules/shared/AutofillDataTypes.sys.mjs",
   CreditCard: "resource://gre/modules/CreditCard.sys.mjs",
+  CreditCardRecord: "resource://gre/modules/shared/CreditCardRecord.sys.mjs",
   FormAutofillUtils: "resource://gre/modules/shared/FormAutofillUtils.sys.mjs",
   formAutofillStorage: "resource://autofill/FormAutofillStorage.sys.mjs",
   FormAutofillPreferences:
@@ -104,8 +105,8 @@ class ManageRecords {
   }
 
   async _loadRecords() {
-    let storage = await this.getStorage();
-    let records = await storage.getAll();
+    let autofillStorage = await this.getStorage();
+    let records = await autofillStorage.getAll();
     // Sort by last used time starting with most recent
     records.sort((a, b) => {
       let aLastUsed = a.timeLastUsed || a.timeLastModified;
@@ -158,13 +159,13 @@ class ManageRecords {
    * @param  {Array<DOMElement>} options
    */
   async removeRecords(options) {
-    let storage = await this.getStorage();
+    let autofillStorage = await this.getStorage();
     // Pause listening to storage change event to avoid triggering `loadRecords`
     // when removing records
     Services.obs.removeObserver(this, "formautofill-storage-changed");
 
     for (let option of options) {
-      storage.remove(option.value);
+      autofillStorage.remove(option.value);
       option.remove();
     }
     this.updateButtonsStates(this._selectedOptions);
@@ -390,13 +391,51 @@ export class ManageCreditCards extends ManageRecords {
     const typeName = typeL10nId
       ? await document.l10n.formatValue(typeL10nId)
       : (type ?? ""); // Unknown card type
-    return lazy.CreditCard.getLabelInfo({
+    const labelInfo = lazy.CreditCard.getLabelInfo({
       name: creditCard["cc-name"],
       number: creditCard["cc-number"],
       month: creditCard["cc-exp-month"],
       year: creditCard["cc-exp-year"],
       type: typeName,
     });
+
+    if (
+      !FormAutofill.isAutofillCreditCardCVVEnabled ||
+      !lazy.CreditCardRecord.hasSecurityCode(creditCard)
+    ) {
+      return labelInfo;
+    }
+    return this.#withSecurityCodeLabel(labelInfo, creditCard);
+  }
+
+  /**
+   * Wrap a credit card label so that it notes a security code is saved for the
+   * card. The wrapping string takes the label as an argument, so the label has
+   * to be formatted here rather than by the element it ends up on.
+   *
+   * @param {object} labelInfo
+   *        The pair returned by CreditCard.getLabelInfo().
+   * @param {string} labelInfo.id
+   *        Fluent id of the label to wrap.
+   * @param {object} labelInfo.args
+   *        Fluent arguments for that label.
+   * @param {object} creditCard
+   *        The card, whose network decides what the security code is called.
+   * @returns {Promise<object>} An { id, args } pair for the wrapping string.
+   */
+  async #withSecurityCodeLabel({ id, args }, creditCard) {
+    const [message] = await document.l10n.formatMessages([{ id, args }]);
+    const ariaLabel = message?.attributes?.find(
+      attribute => attribute.name == "aria-label"
+    )?.value;
+    return {
+      id: "credit-card-label-with-security-code-3",
+      args: {
+        label: message?.value ?? "",
+        ariaLabel: ariaLabel ?? message?.value ?? "",
+        securityCode: lazy.CreditCard.formatSecurityCodeName(creditCard),
+      },
+    };
   }
 
   async renderRecordElements(records) {

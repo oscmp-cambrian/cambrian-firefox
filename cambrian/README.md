@@ -1,8 +1,8 @@
-# CambrianFirefox 157.0
+# CambrianFirefox 162.0.1
 
-This fork packages the `FIREFOX_157_0_RELEASE` source revision
-`fdd757a2e09c9471cddf383e64e631e4ce178499` from
-`https://github.com/rileymat-codex/cambrian-firefox`. It is a working fork
+This fork packages the `FIREFOX_162_0_1_RELEASE` source revision
+`ce6adfe35a9021167733ceda961c17a59df8928b` from
+`https://github.com/oscmp-cambrian/cambrian-firefox`. It is a working fork
 label, not an official Mozilla binary. The browser inside the archive keeps
 Firefox's upstream application name and resources, including its Mozilla
 license files.
@@ -20,12 +20,16 @@ Ubuntu runtime libraries are expected to be available on the host (including
 GTK and related desktop libraries). Other Linux distributions may need their
 equivalent packages.
 
-## Host override prototype
+## Host overrides
 
 For the reasons behind this fork, a map of the implementation, and the commits
 that introduced each part, start with [fork changes](docs/fork-changes.md).
 
-In `about:config`, set the string preference `network.host_overrides`:
+Press Alt to reveal the menu bar on Linux and choose **Tools → Host Overrides**.
+Add a hostname and IPv4 address, then choose **Apply**. Reload with Ctrl+Shift+R
+to request fresh content. The URL bar reports the configured mapping.
+
+The underlying `about:config` string preference is `network.host_overrides`. Example
 
 ```text
 dev-test.invalid=127.0.0.2
@@ -54,11 +58,11 @@ sparse packaging worktree contains only `cambrian/`; it is not a build source
 checkout. A reproducible command sequence is:
 
 ```sh
-git clone --branch feature/host-overrides https://github.com/rileymat-codex/cambrian-firefox.git
+git clone --branch firefox-162-rain https://github.com/oscmp-cambrian/cambrian-firefox.git
 cd cambrian-firefox
 git rev-parse HEAD
-export MOZ_OBJDIR="$HOME/builds/cambrian-firefox-157.0/objdir"
-export CAMBRIAN_PACKAGE_OUTPUT="$HOME/CambrianFirefox-157.0-ubuntu.tar.xz"
+export MOZ_OBJDIR="$HOME/builds/cambrian-firefox-162.0.1/objdir"
+export CAMBRIAN_PACKAGE_OUTPUT="$HOME/CambrianFirefox-162.0.1-ubuntu.tar.xz"
 ./cambrian/bootstrap.sh
 ./cambrian/build.sh -j4
 ./cambrian/package.sh

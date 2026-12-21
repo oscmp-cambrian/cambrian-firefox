@@ -164,12 +164,15 @@ void ScriptElement::ContentWillBeRemoved(nsIContent* aChild,
 
 bool ScriptElement::MaybeProcessScript(nsCOMPtr<nsIParser> aParser) {
   nsIContent* cont = GetAsContent();
+  MOZ_ASSERT(cont->IsScriptElement(),
+             "nsINode::IsScriptElement should return true if the node inherits "
+             "ScriptElement");
 
   NS_ASSERTION(cont->DebugGetSlots()->mMutationObservers.contains(this),
                "You forgot to add self as observer");
 
   if (mAlreadyStarted || !mDoneAddingChildren || !cont->GetComposedDoc() ||
-      mMalformed) {
+      mMalformed || cont->IsInSVGUseShadowTree()) {
     return false;
   }
 
@@ -246,8 +249,11 @@ bool ScriptElement::MaybeProcessScript(const nsAString& aSourceText) {
       // to process. However, we must perform a microtask checkpoint afterwards,
       // as per https://html.spec.whatwg.org/#clean-up-after-running-script
       if (mKind == JS::loader::ScriptKind::eClassic && !mExternal) {
-        nsContentUtils::AddScriptRunner(NS_NewRunnableFunction(
-            "ScriptElement::MaybeProcessScript", []() { nsAutoMicroTask mt; }));
+        nsContentUtils::AddScriptRunner(
+            NS_NewRunnableFunction("ScriptElement::MaybeProcessScript",
+                                   [doc = RefPtr{cont->OwnerDoc()}]() {
+                                     nsAutoMicroTaskForDocument mt(doc);
+                                   }));
       }
       return false;
     }
@@ -344,8 +350,7 @@ bool ScriptElement::GetScriptType(nsAString& aType) {
 
 void ScriptElement::UpdateTrustWorthiness(
     MutationEffectOnScript aMutationEffectOnScript) {
-  if (aMutationEffectOnScript == MutationEffectOnScript::DropTrustWorthiness &&
-      StaticPrefs::dom_security_trusted_types_enabled()) {
+  if (aMutationEffectOnScript == MutationEffectOnScript::DropTrustWorthiness) {
     nsCOMPtr<nsIPrincipal> subjectPrincipal;
     if (JSContext* cx = nsContentUtils::GetCurrentJSContext()) {
       subjectPrincipal = nsContentUtils::SubjectPrincipal(cx);

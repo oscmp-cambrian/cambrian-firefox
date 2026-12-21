@@ -7,7 +7,7 @@ import { UrlbarResult } from "chrome://browser/content/urlbar/UrlbarResult.mjs";
 
 /**
  * @import {UrlbarActorPort} from "moz-src:///browser/components/urlbar/actors/UrlbarChild.sys.mjs"
- * @import {BuiltBounce} from "moz-src:///browser/components/urlbar/UrlbarParentController.sys.mjs"
+ * @import {BuiltBounce} from "moz-src:///browser/components/urlbar/UrlbarSession.sys.mjs"
  */
 
 /**
@@ -182,33 +182,6 @@ export class UrlbarParentControllerProxy {
   }
 
   /**
-   * Ships a search to the parent recorder, which resolves the engine by name.
-   * The counterpart to the controller's `recordSearch()`.
-   *
-   * @param {Parameters<UrlbarParentController["recordSearch"]>[0]} options
-   */
-  recordSearch(options) {
-    this.#port.sendAsyncMessage("RecordSearch", {
-      instanceId: this.#instanceId,
-      ...options,
-    });
-  }
-
-  /**
-   * Records a search opening in a new tab, against that tab's browser resolved
-   * parent-side. The counterpart to the controller's `recordSearchInOpenedTab()`.
-   *
-   * @param {Parameters<UrlbarParentController["recordSearch"]>[0]} searchData
-   *   The data for `recordSearch`.
-   */
-  recordSearchInOpenedTab(searchData) {
-    this.#port.sendAsyncMessage("RecordSearchInOpenedTab", {
-      instanceId: this.#instanceId,
-      searchData,
-    });
-  }
-
-  /**
    * Ships a zero-prefix view event to the parent recorder. The counterpart to
    * the controller's `recordZeroPrefix()`.
    *
@@ -219,6 +192,16 @@ export class UrlbarParentControllerProxy {
     this.#port.sendAsyncMessage("RecordZeroPrefix", {
       instanceId: this.#instanceId,
       kind,
+    });
+  }
+
+  /**
+   * Ships a URL canonization to the parent. The counterpart to the
+   * controller's `recordCanonization()`.
+   */
+  recordCanonization() {
+    this.#port.sendAsyncMessage("RecordCanonization", {
+      instanceId: this.#instanceId,
     });
   }
 
@@ -336,8 +319,8 @@ export class UrlbarParentControllerProxy {
    * Loads a URL in the embedder browser. The params are structured-cloned to
    * the parent; the target browser is resolved there from `loadData.browserId`.
    *
-   * @param {object} loadData The serializable load parameters.
-   * @returns {Promise<{reverted: boolean}>} Whether the input should revert.
+   * @param {Parameters<UrlbarParentController["loadURL"]>[0]} loadData
+   * @returns {Promise<ReturnType<UrlbarParentController["loadURL"]>>}
    */
   loadURL(loadData) {
     return this.#port.sendQuery("LoadURL", {
@@ -473,7 +456,7 @@ export class UrlbarParentControllerProxy {
   }
 
   /** @type {UrlbarParentController["openSERP"]} */
-  openSERP(engineId, searchTerms, where, inBackground, browserId) {
+  openSERP(engineId, searchTerms, where, inBackground, browserId, searchData) {
     this.#port.sendAsyncMessage("OpenSERP", {
       instanceId: this.#instanceId,
       engineId,
@@ -481,6 +464,7 @@ export class UrlbarParentControllerProxy {
       where,
       inBackground,
       browserId,
+      searchData,
     });
   }
 
@@ -496,10 +480,19 @@ export class UrlbarParentControllerProxy {
   }
 
   /** @type {UrlbarParentController["openPreferences"]} */
-  openPreferences(paneID) {
+  openPreferences(paneID, extraArgs) {
     this.#port.sendAsyncMessage("OpenPreferences", {
       instanceId: this.#instanceId,
       paneID,
+      extraArgs,
+    });
+  }
+
+  /** @type {UrlbarParentController["openContainerCreationPanel"]} */
+  openContainerCreationPanel(entrypoint) {
+    this.#port.sendAsyncMessage("OpenContainerCreationPanel", {
+      instanceId: this.#instanceId,
+      entrypoint,
     });
   }
 }

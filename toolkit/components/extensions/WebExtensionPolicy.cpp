@@ -15,6 +15,7 @@
 #include "mozilla/ResultExtensions.h"
 #include "mozilla/StaticPrefs_extensions.h"
 #include "mozilla/Try.h"
+#include "nsAboutProtocolUtils.h"
 #include "nsContentUtils.h"
 #include "nsEscape.h"
 #include "nsGlobalWindowInner.h"
@@ -218,6 +219,7 @@ WebExtensionPolicyCore::WebExtensionPolicyCore(GlobalObject& aGlobal,
       mExtensionPageCSP(aInit.mExtensionPageCSP),
       mSandboxPageCSP(aInit.mSandboxPageCSP),
       mIsPrivileged(aInit.mIsPrivileged),
+      mAboutNewTabMayAccess(aInit.mIsPrivileged || EPS().UseRemoteExtensions()),
       mTemporarilyInstalled(aInit.mTemporarilyInstalled),
       mBackgroundWorkerScript(aInit.mBackgroundWorkerScript),
       mIgnoreQuarantine(aInit.mIsPrivileged || aInit.mIgnoreQuarantine),
@@ -302,6 +304,25 @@ bool WebExtensionPolicyCore::SourceMayAccessPath(
     RefPtr<WebExtensionPolicyCore> policyCore =
         ExtensionPolicyService::GetCoreByHost(aURI.Host());
     return policyCore != nullptr;
+  }
+
+  if (aURI.Scheme() == nsGkAtoms::about) {
+    nsAutoCString aboutModule;
+    if (NS_SUCCEEDED(NS_GetAboutModuleName(aURI.URI(), aboutModule)) &&
+        (aboutModule.EqualsLiteral("newtab") ||
+         aboutModule.EqualsLiteral("home"))) {
+      // For about:newtab/about:home source URIs, allow access to extension
+      // resources without requiring the moz-extension:// URL to be listed as
+      // web_accessible_resources in the extension manifest.
+      //
+      // Unprivileged extensions are only allowed when remote extensions are
+      // enabled, because moz-extension:// subframes of privilegedabout pages
+      // are only isolated in the extension process in that configuration
+      // (see Bug 2070189), and unprivileged code must never run in the
+      // privilegedabout process. Non-frame loads are restricted by the
+      // about:newtab CSP, which only allows moz-extension: in frame-src.
+      return mAboutNewTabMayAccess;
+    }
   }
 
   if (ManifestVersion() < 3) {
@@ -984,12 +1005,12 @@ bool MozDocumentMatcher::Matches(const DocInfo& aDoc,
     // In MV3, activeTab only allows access to same-origin iframes.
     if (mHasActiveTabPermission && aDoc.IsSameOriginWithTop() &&
         MatchPattern::MatchesAllURLs(urlinfo)) {
-      return true;
+      return mExtension->CheckGuarded(urlinfo).IsNull();
     }
   } else {
     if (mHasActiveTabPermission && aDoc.ShouldMatchActiveTabPermission() &&
         MatchPattern::MatchesAllURLs(urlinfo)) {
-      return true;
+      return !mExtension || mExtension->CheckGuarded(urlinfo).IsNull();
     }
   }
 

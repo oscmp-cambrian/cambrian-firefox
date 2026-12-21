@@ -30,6 +30,7 @@ import androidx.navigation.findNavController
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import androidx.preference.Preference
+import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceFragmentCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -87,6 +88,7 @@ import org.mozilla.fenix.nimbus.FxNimbus
 import org.mozilla.fenix.perf.ProfilerViewModel
 import org.mozilla.fenix.perf.ProfilerViewModelFactory
 import org.mozilla.fenix.settings.account.AccountUiView
+import org.mozilla.fenix.settings.account.SignInPromoPreference
 import org.mozilla.fenix.snackbar.FenixSnackbarDelegate
 import org.mozilla.fenix.snackbar.SnackbarBinding
 import org.mozilla.fenix.utils.Settings
@@ -154,6 +156,15 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
                 httpClient = requireComponents.core.client,
             )
 
+        requirePreference<SignInPromoPreference>(R.string.pref_key_sign_in_promo).onClick = {
+            SettingsMetrics.signIntoSync.add()
+            navigateFromSettings(
+                SettingsFragmentDirections.actionSettingsFragmentToTurnOnSyncFragment(
+                    entrypoint = FenixFxAEntryPoint.SettingsMenu
+                )
+            )
+        }
+
         addonFilePicker = AddonFilePicker(requireContext(), requireComponents.addonManager)
         addonFilePicker.registerForResults(this)
 
@@ -211,6 +222,11 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
 
         findPreference<Preference>(getPreferenceKey(R.string.pref_key_ai_controls))?.isVisible =
             requireComponents.settings.aiControlsFeatureFlagEnabled
+
+        if (requireComponents.settings.accountSettingsNewUi) {
+            findPreference<PreferenceCategory>(getPreferenceKey(R.string.pref_key_account_category))
+                ?.setTitle(R.string.preferences_account_and_sync_settings)
+        }
     }
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
@@ -671,6 +687,16 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment 
         setupTrackingProtectionPreference(settings)
         setupDnsOverHttpsPreference(settings)
         setupEmailMaskPreference(settings, requireComponents)
+        setupAutofillPreferences(settings)
+    }
+
+    private fun setupAutofillPreferences(settings: Settings) {
+        if (settings.isAutofillSupported) {
+            return
+        }
+
+        requirePreference<Preference>(R.string.pref_key_passwords).isVisible = false
+        requirePreference<Preference>(R.string.pref_key_credit_cards).isVisible = false
     }
 
     private val setToDefaultPromptRequestLauncher: ActivityResultLauncher<Intent> =

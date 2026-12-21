@@ -17,6 +17,7 @@
 #    include "mozilla/a11y/nsWinUtils.h"
 #  endif
 #endif
+#include "mozilla/AntiTrackingUtils.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
 #include "mozilla/dom/BindingIPCUtils.h"
@@ -25,6 +26,7 @@
 #include "mozilla/dom/BrowserParent.h"
 #include "mozilla/dom/BrowsingContextGroup.h"
 #include "mozilla/dom/BrowsingContextBinding.h"
+#include "mozilla/dom/ChromeUtils.h"
 #include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/Document.h"
@@ -53,6 +55,7 @@
 #include "mozilla/dom/workerinternals/RuntimeService.h"
 #include "mozilla/dom/SyncedContextInlines.h"
 #include "mozilla/dom/XULFrameElement.h"
+#include "mozilla/intl/Locale.h"
 #include "mozilla/ipc/ProtocolUtils.h"
 #include "mozilla/net/DocumentLoadListener.h"
 #include "mozilla/net/RequestContextService.h"
@@ -135,6 +138,11 @@ struct ParamTraits<mozilla::dom::PrefersReducedMotionOverride>
           mozilla::dom::PrefersReducedMotionOverride> {};
 
 template <>
+struct ParamTraits<mozilla::dom::PrefersContrastOverride>
+    : public mozilla::dom::WebIDLEnumSerializer<
+          mozilla::dom::PrefersContrastOverride> {};
+
+template <>
 struct ParamTraits<mozilla::dom::ExplicitActiveStatus>
     : public ContiguousEnumSerializer<
           mozilla::dom::ExplicitActiveStatus,
@@ -152,6 +160,31 @@ DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::dom::EmbedderColorSchemes, mUsed,
 
 }  // namespace IPC
 
+namespace geckoprofiler::markers {
+
+class NavigationRateLimitedMarker
+    : public mozilla::BaseMarkerType<NavigationRateLimitedMarker> {
+ public:
+  static constexpr const char* Name = "NavigationRateLimited";
+  static constexpr const char* Description =
+      "A location or history API call was ignored because the navigation rate "
+      "limit was reached.";
+
+  using MS = mozilla::MarkerSchema;
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"limit", MS::InputType::Uint32, "Limit", MS::Format::Integer},
+      {"timespan", MS::InputType::TimeDuration, "Timespan",
+       MS::Format::Duration}};
+
+  static constexpr MS::Location Locations[] = {MS::Location::MarkerChart,
+                                               MS::Location::MarkerTable};
+  static constexpr const char* TableLabel =
+      "Limit of {marker.data.limit} calls per {marker.data.timespan} reached";
+  static constexpr const char* ChartLabel = "{marker.name}";
+};
+
+}  // namespace geckoprofiler::markers
+
 namespace mozilla {
 namespace dom {
 
@@ -168,23 +201,27 @@ static LazyLogModule gBrowsingContextLog("BrowsingContext");
 static LazyLogModule gBrowsingContextSyncLog("BrowsingContextSync");
 
 typedef nsTHashMap<nsUint64HashKey, BrowsingContext*> BrowsingContextMap;
+using CurrentTopByBrowserIdMap =
+    nsTHashMap<nsUint64HashKey, WeakPtr<BrowsingContext>>;
 
 // All BrowsingContexts indexed by Id
 static StaticAutoPtr<BrowsingContextMap> sBrowsingContexts;
 // Top-level Content BrowsingContexts only, indexed by BrowserId instead of Id
-static StaticAutoPtr<BrowsingContextMap> sCurrentTopByBrowserId;
+static StaticAutoPtr<CurrentTopByBrowserIdMap> sCurrentTopByBrowserId;
 
 static bool gIPCEnabledAnnotation = false;
 static bool gFissionEnabledAnnotation = false;
 
-static void UnregisterBrowserId(BrowsingContext* aBrowsingContext) {
-  if (!aBrowsingContext->IsTopContent() || !sCurrentTopByBrowserId) {
+// static
+void BrowsingContext::UnregisterBrowserId(BrowsingContext* aBrowsingContext) {
+  const Maybe<uint64_t> key =
+      std::move(aBrowsingContext->mCurrentTopBrowserIdKey);
+  if (!key || !sCurrentTopByBrowserId) {
     return;
   }
 
   // Avoids an extra lookup
-  auto browserIdEntry =
-      sCurrentTopByBrowserId->Lookup(aBrowsingContext->BrowserId());
+  auto browserIdEntry = sCurrentTopByBrowserId->Lookup(*key);
   if (browserIdEntry && browserIdEntry.Data() == aBrowsingContext) {
     browserIdEntry.Remove();
   }
@@ -192,10 +229,7 @@ static void UnregisterBrowserId(BrowsingContext* aBrowsingContext) {
 
 static void Register(BrowsingContext* aBrowsingContext) {
   sBrowsingContexts->InsertOrUpdate(aBrowsingContext->Id(), aBrowsingContext);
-  if (aBrowsingContext->IsTopContent()) {
-    sCurrentTopByBrowserId->InsertOrUpdate(aBrowsingContext->BrowserId(),
-                                           aBrowsingContext);
-  }
+  BrowsingContext::UpdateCurrentTopByBrowserId(aBrowsingContext);
 
   aBrowsingContext->Group()->Register(aBrowsingContext);
 }
@@ -203,10 +237,16 @@ static void Register(BrowsingContext* aBrowsingContext) {
 // static
 void BrowsingContext::UpdateCurrentTopByBrowserId(
     BrowsingContext* aNewBrowsingContext) {
-  if (aNewBrowsingContext->IsTopContent()) {
-    sCurrentTopByBrowserId->InsertOrUpdate(aNewBrowsingContext->BrowserId(),
-                                           aNewBrowsingContext);
+  if (!aNewBrowsingContext->IsTopContent()) {
+    return;
   }
+
+  const uint64_t browserId = aNewBrowsingContext->BrowserId();
+  if (aNewBrowsingContext->mCurrentTopBrowserIdKey != Some(browserId)) {
+    UnregisterBrowserId(aNewBrowsingContext);
+  }
+  sCurrentTopByBrowserId->InsertOrUpdate(browserId, aNewBrowsingContext);
+  aNewBrowsingContext->mCurrentTopBrowserIdKey = Some(browserId);
 }
 
 BrowsingContext* BrowsingContext::GetParent() const {
@@ -261,7 +301,7 @@ WindowContext* BrowsingContext::GetTopWindowContext() const {
 void BrowsingContext::Init() {
   if (!sBrowsingContexts) {
     sBrowsingContexts = new BrowsingContextMap();
-    sCurrentTopByBrowserId = new BrowsingContextMap();
+    sCurrentTopByBrowserId = new CurrentTopByBrowserIdMap();
     ClearOnShutdown(&sBrowsingContexts);
     ClearOnShutdown(&sCurrentTopByBrowserId);
     CrashReporter::RegisterAnnotationBool(
@@ -293,7 +333,7 @@ already_AddRefed<BrowsingContext> BrowsingContext::GetCurrentTopByBrowserId(
   // The map is cleared on shutdown but callers may still run afterwards (e.g.
   // during cycle collector teardown), so mirror Get() and null-check it.
   if (sCurrentTopByBrowserId) {
-    return do_AddRef(sCurrentTopByBrowserId->Get(aBrowserId));
+    return do_AddRef(sCurrentTopByBrowserId->Get(aBrowserId).get());
   }
 
   return nullptr;
@@ -312,6 +352,11 @@ CanonicalBrowsingContext* BrowsingContext::Canonical() {
 bool BrowsingContext::IsOwnedByProcess() const {
   return mIsInProcess && mDocShell &&
          !nsDocShell::Cast(mDocShell)->WillChangeProcess();
+}
+
+bool BrowsingContext::IsScriptClosable() const {
+  return GetTopLevelCreatedByWebContent() ||
+         (mChildSessionHistory && mChildSessionHistory->Count() == 1);
 }
 
 bool BrowsingContext::SameOriginWithTop() {
@@ -345,6 +390,85 @@ bool BrowsingContext::SameOriginWithTop() {
 }
 
 /* static */
+BrowsingContext::FieldValues BrowsingContext::ComputeInitialFields(
+    WindowContext* aParentWindow, BrowsingContext* aOpener,
+    BrowsingContextGroup* aGroup, Type aType) {
+  BrowsingContext* const parentBC =
+      aParentWindow ? aParentWindow->GetBrowsingContext() : nullptr;
+
+  BrowsingContext* const inherit = parentBC ? parentBC : aOpener;
+
+  FieldValues fields;
+  if (inherit) {
+    fields.Get<IDX_AllowContentRetargeting>() =
+        inherit->GetAllowContentRetargetingOnChildren();
+    fields.Get<IDX_AllowContentRetargetingOnChildren>() =
+        inherit->GetAllowContentRetargetingOnChildren();
+    fields.Get<IDX_DefaultLoadFlags>() = inherit->GetDefaultLoadFlags();
+    fields.Get<IDX_UseGlobalHistory>() = inherit->GetUseGlobalHistory();
+    fields.Get<IDX_AllowJavascript>() = inherit->GetAllowJavascript();
+    fields.Get<IDX_IPAddressSpace>() = inherit->GetIPAddressSpace();
+    fields.Get<IDX_ParentalControlsEnabled>() =
+        inherit->GetParentalControlsEnabled();
+  }
+
+  if (aOpener) {
+    fields.Get<IDX_OpenerId>() = aOpener->Id();
+    fields.Get<IDX_HadOriginalOpener>() = true;
+    fields.Get<IDX_MessageManagerGroup>() =
+        aOpener->Top()->GetMessageManagerGroup();
+
+    if (aType == Type::Chrome && !aParentWindow) {
+      // See SetOpener for why we do this inheritance.
+      fields.Get<IDX_PrefersColorSchemeOverride>() =
+          aOpener->Top()->GetPrefersColorSchemeOverride();
+    }
+  }
+
+  if (aParentWindow) {
+    // Non-toplevel content documents are always embedded within content.
+    fields.Get<IDX_EmbeddedInContentDocument>() = parentBC->IsContent();
+    fields.Get<IDX_BrowserId>() = parentBC->GetBrowserId();
+    fields.Get<IDX_AncestorLoading>() = parentBC->GetAncestorLoading();
+    fields.Get<IDX_FullZoom>() = parentBC->FullZoom();
+    fields.Get<IDX_TextZoom>() = parentBC->TextZoom();
+  } else if (aGroup->IsPotentiallyCrossOriginIsolated()) {
+    // A brand-new toplevel BC in a potentially cross-origin isolated group
+    // starts out with a strict opener policy.
+    fields.Get<IDX_OpenerPolicy>() =
+        nsILoadInfo::OPENER_POLICY_SAME_ORIGIN_EMBEDDER_POLICY_REQUIRE_CORP;
+  }
+
+  fields.Get<IDX_ExplicitActive>() = [&] {
+    if (parentBC || aType == Type::Content) {
+      // Non-root browsing-contexts inherit their status from its parent.
+      // Top-content either gets managed by the top chrome, or gets manually
+      // managed by the front-end (see ManuallyManagesActiveness). In any case
+      // we want to start off as inactive.
+      return ExplicitActiveStatus::None;
+    }
+    // Chrome starts as active.
+    return ExplicitActiveStatus::Active;
+  }();
+
+  // Assume top allows fullscreen for its children unless otherwise stated.
+  // Subframes start with it false unless otherwise noted in SetEmbedderElement.
+  fields.Get<IDX_FullscreenAllowedByOwner>() = !aParentWindow;
+
+  if (!inherit && XRE_IsParentProcess()) {
+    fields.Get<IDX_ParentalControlsEnabled>() =
+        CanonicalBrowsingContext::ShouldEnforceParentalControls();
+  }
+
+  fields.Get<IDX_ShouldDelayMediaFromStart>() =
+      !parentBC && StaticPrefs::media_block_autoplay_until_in_foreground();
+
+  fields.Get<IDX_HistoryID>() = nsID::GenerateUUID();
+
+  return fields;
+}
+
+/* static */
 already_AddRefed<BrowsingContext> BrowsingContext::CreateDetached(
     nsGlobalWindowInner* aParent, BrowsingContext* aOpener,
     BrowsingContextGroup* aSpecificGroup, const nsAString& aName, Type aType,
@@ -367,8 +491,6 @@ already_AddRefed<BrowsingContext> BrowsingContext::CreateDetached(
       aParent ? aParent->GetBrowsingContext() : nullptr;
   RefPtr<WindowContext> parentWC =
       aParent ? aParent->GetWindowContext() : nullptr;
-  BrowsingContext* inherit = parentBC ? parentBC.get() : aOpener;
-
   // Determine which BrowsingContextGroup this context should be created in.
   RefPtr<BrowsingContextGroup> group = aSpecificGroup;
   if (aType == Type::Chrome) {
@@ -378,48 +500,30 @@ already_AddRefed<BrowsingContext> BrowsingContext::CreateDetached(
     group = BrowsingContextGroup::Select(parentWC, aOpener);
   }
 
-  // Configure initial values for synced fields.
-  FieldValues fields;
+  MOZ_DIAGNOSTIC_ASSERT_IF(aOpener, !aParent);
+  MOZ_DIAGNOSTIC_ASSERT_IF(aOpener, aOpener->Group() == group);
+  MOZ_DIAGNOSTIC_ASSERT_IF(aOpener, aOpener->mType == aType);
+  MOZ_DIAGNOSTIC_ASSERT_IF(aParent, parentBC->Group() == group);
+  MOZ_DIAGNOSTIC_ASSERT_IF(aParent, parentBC->mType == aType);
+
+  FieldValues fields = ComputeInitialFields(parentWC, aOpener, group, aType);
   fields.Get<IDX_Name>() = aName;
+  fields.Get<IDX_IsPopupRequested>() = aOptions.isPopupRequested;
+  fields.Get<IDX_TopLevelCreatedByWebContent>() =
+      aOptions.topLevelCreatedByWebContent;
 
-  if (aOpener) {
-    MOZ_DIAGNOSTIC_ASSERT(!aParent,
-                          "new BC with both initial opener and parent");
-    MOZ_DIAGNOSTIC_ASSERT(aOpener->Group() == group);
-    MOZ_DIAGNOSTIC_ASSERT(aOpener->mType == aType);
-    fields.Get<IDX_OpenerId>() = aOpener->Id();
-    fields.Get<IDX_HadOriginalOpener>() = true;
-    fields.Get<IDX_MessageManagerGroup>() =
-        aOpener->Top()->GetMessageManagerGroup();
-
-    if (aType == Type::Chrome && !aParent) {
-      // See SetOpener for why we do this inheritance.
-      fields.Get<IDX_PrefersColorSchemeOverride>() =
-          aOpener->Top()->GetPrefersColorSchemeOverride();
-    }
-  }
-
-  if (aParent) {
-    MOZ_DIAGNOSTIC_ASSERT(parentBC->Group() == group);
-    MOZ_DIAGNOSTIC_ASSERT(parentBC->mType == aType);
-    fields.Get<IDX_EmbedderInnerWindowId>() = aParent->WindowID();
-    // Non-toplevel content documents are always embededed within content.
-    fields.Get<IDX_EmbeddedInContentDocument>() =
-        parentBC->mType == Type::Content;
-
+  if (parentWC) {
     // XXX(farre): Can/Should we check aParent->IsLoading() here? (Bug
     // 1608448) Check if the parent was itself loading already
-    auto readystate = aParent->GetDocument()->GetReadyStateEnum();
+    const auto readystate = aParent->GetDocument()->GetReadyStateEnum();
     fields.Get<IDX_AncestorLoading>() =
-        parentBC->GetAncestorLoading() ||
+        fields.Get<IDX_AncestorLoading>() ||
         readystate == Document::ReadyState::READYSTATE_LOADING ||
         readystate == Document::ReadyState::READYSTATE_INTERACTIVE;
+  } else {
+    fields.Get<IDX_BrowserId>() = nsContentUtils::GenerateBrowserId();
   }
 
-  fields.Get<IDX_BrowserId>() =
-      parentBC ? parentBC->GetBrowserId() : nsContentUtils::GenerateBrowserId();
-
-  fields.Get<IDX_OpenerPolicy>() = nsILoadInfo::OPENER_POLICY_UNSAFE_NONE;
   if (aOpener && aOpener->SameOriginWithTop()) {
     // We inherit the opener policy if there is a creator and if the creator's
     // origin is same origin with the creator's top-level origin.
@@ -428,14 +532,14 @@ already_AddRefed<BrowsingContext> BrowsingContext::CreateDetached(
 
     // If we inherit a policy which is potentially cross-origin isolated, we
     // must be in a potentially cross-origin isolated BCG.
-    bool isPotentiallyCrossOriginIsolated =
+    const bool isPotentiallyCrossOriginIsolated =
         fields.Get<IDX_OpenerPolicy>() ==
         nsILoadInfo::OPENER_POLICY_SAME_ORIGIN_EMBEDDER_POLICY_REQUIRE_CORP;
     MOZ_RELEASE_ASSERT(isPotentiallyCrossOriginIsolated ==
                        group->IsPotentiallyCrossOriginIsolated());
   } else if (aOpener) {
     // They are not same origin
-    auto topPolicy = aOpener->Top()->GetOpenerPolicy();
+    const auto topPolicy = aOpener->Top()->GetOpenerPolicy();
     MOZ_RELEASE_ASSERT(
         topPolicy == nsILoadInfo::OPENER_POLICY_UNSAFE_NONE ||
         topPolicy == nsILoadInfo::OPENER_POLICY_SAME_ORIGIN_ALLOW_POPUPS ||
@@ -444,84 +548,11 @@ already_AddRefed<BrowsingContext> BrowsingContext::CreateDetached(
       // Ensure our opener policy is consistent for printing for our top.
       fields.Get<IDX_OpenerPolicy>() = topPolicy;
     }
-  } else if (!aParent && group->IsPotentiallyCrossOriginIsolated()) {
-    // If we're creating a brand-new toplevel BC in a potentially cross-origin
-    // isolated group, it should start out with a strict opener policy.
-    fields.Get<IDX_OpenerPolicy>() =
-        nsILoadInfo::OPENER_POLICY_SAME_ORIGIN_EMBEDDER_POLICY_REQUIRE_CORP;
   }
-
-  fields.Get<IDX_HistoryID>() = nsID::GenerateUUID();
-  fields.Get<IDX_ExplicitActive>() = [&] {
-    if (parentBC || aType == Type::Content) {
-      // Non-root browsing-contexts inherit their status from its parent.
-      // Top-content either gets managed by the top chrome, or gets manually
-      // managed by the front-end (see ManuallyManagesActiveness). In any case
-      // we want to start off as inactive.
-      return ExplicitActiveStatus::None;
-    }
-    // Chrome starts as active.
-    return ExplicitActiveStatus::Active;
-  }();
-
-  fields.Get<IDX_FullZoom>() = parentBC ? parentBC->FullZoom() : 1.0f;
-  fields.Get<IDX_TextZoom>() = parentBC ? parentBC->TextZoom() : 1.0f;
-
-  bool allowContentRetargeting =
-      inherit ? inherit->GetAllowContentRetargetingOnChildren() : true;
-  fields.Get<IDX_AllowContentRetargeting>() = allowContentRetargeting;
-  fields.Get<IDX_AllowContentRetargetingOnChildren>() = allowContentRetargeting;
-
-  // Assume top allows fullscreen for its children unless otherwise stated.
-  // Subframes start with it false unless otherwise noted in SetEmbedderElement.
-  fields.Get<IDX_FullscreenAllowedByOwner>() = !aParent;
-
-  fields.Get<IDX_DefaultLoadFlags>() =
-      inherit ? inherit->GetDefaultLoadFlags() : nsIRequest::LOAD_NORMAL;
-
-  fields.Get<IDX_OrientationLock>() = mozilla::hal::ScreenOrientation::None;
-
-  fields.Get<IDX_UseGlobalHistory>() =
-      inherit ? inherit->GetUseGlobalHistory() : false;
-
-  fields.Get<IDX_UseErrorPages>() = true;
-
-  fields.Get<IDX_TouchEventsOverrideInternal>() = TouchEventsOverride::None;
-
-  fields.Get<IDX_AllowJavascript>() =
-      inherit ? inherit->GetAllowJavascript() : true;
-
-  fields.Get<IDX_IPAddressSpace>() = inherit
-                                         ? inherit->GetIPAddressSpace()
-                                         : nsILoadInfo::IPAddressSpace::Unknown;
-
-  bool parentalControlsEnabled;
-  if (inherit) {
-    parentalControlsEnabled = inherit->GetParentalControlsEnabled();
-  } else if (XRE_IsParentProcess()) {
-    parentalControlsEnabled =
-        CanonicalBrowsingContext::ShouldEnforceParentalControls();
-  } else {
-    parentalControlsEnabled = false;
-  }
-
-  fields.Get<IDX_ParentalControlsEnabled>() = parentalControlsEnabled;
-
-  fields.Get<IDX_IsPopupRequested>() = aOptions.isPopupRequested;
-
-  fields.Get<IDX_TopLevelCreatedByWebContent>() =
-      aOptions.topLevelCreatedByWebContent;
 
   if (aOptions.isForPrinting && !parentBC) {
     fields.Get<IDX_IsPrinting>() = true;
   }
-
-  if (!parentBC) {
-    fields.Get<IDX_ShouldDelayMediaFromStart>() =
-        StaticPrefs::media_block_autoplay_until_in_foreground();
-  }
-
-  fields.Get<IDX_AnimationsPlayBackRateMultiplier>() = 1.0;
 
   RefPtr<BrowsingContext> context;
   if (XRE_IsParentProcess()) {
@@ -537,7 +568,7 @@ already_AddRefed<BrowsingContext> BrowsingContext::CreateDetached(
   context->mWindowless = aOptions.windowless;
   context->mEmbeddedByThisProcess = XRE_IsParentProcess() || aParent;
   context->mCreatedDynamically = aOptions.createdDynamically;
-  if (inherit) {
+  if (BrowsingContext* inherit = parentBC ? parentBC.get() : aOpener) {
     context->mPrivateBrowsingId = inherit->mPrivateBrowsingId;
     context->mUseRemoteTabs = inherit->mUseRemoteTabs;
     context->mUseRemoteSubframes = inherit->mUseRemoteSubframes;
@@ -598,6 +629,28 @@ mozilla::ipc::IPCResult BrowsingContext::CreateFromIPC(
 
   RefPtr<WindowContext> parent = aInit.GetParent();
 
+  // In the parent process the initializer was authored by a content process.
+  // Start from the values this process derives for itself and reconcile the
+  // initializer's values against them below.
+  FieldValues fields;
+  if (XRE_IsContentProcess()) {
+    fields = std::move(aInit.mFields);
+  } else {
+    RefPtr<BrowsingContext> opener;
+    if (aInit.GetOpenerId() != 0) {
+      opener = BrowsingContext::Get(aInit.GetOpenerId());
+      MOZ_DIAGNOSTIC_ASSERT(opener && opener->Group() == aGroup,
+                            "validated by RecvCreateBrowsingContext");
+    }
+    fields = ComputeInitialFields(parent, opener, aGroup, Type::Content);
+    if (!parent) {
+      // The only content process path creating a toplevel context is
+      // ContentChild::ProvideWindowCommon.
+      fields.Get<IDX_TopLevelCreatedByWebContent>() = true;
+      fields.Get<IDX_PendingInitialization>() = true;
+    }
+  }
+
   RefPtr<BrowsingContext> context;
   if (XRE_IsParentProcess()) {
     // If the new BrowsingContext has a parent, it is a sub-frame embedded in
@@ -606,10 +659,22 @@ mozilla::ipc::IPCResult BrowsingContext::CreateFromIPC(
     uint64_t embedderProcessId = (aInit.mWindowless || parent) ? originId : 0;
     context = new CanonicalBrowsingContext(parent, aGroup, aInit.mId, originId,
                                            embedderProcessId, Type::Content,
-                                           std::move(aInit.mFields));
+                                           std::move(fields));
   } else {
     context = new BrowsingContext(parent, aGroup, aInit.mId, Type::Content,
-                                  std::move(aInit.mFields));
+                                  std::move(fields));
+  }
+
+  Transaction correction;
+  if (XRE_IsParentProcess()) {
+    MOZ_DIAGNOSTIC_ASSERT(!context->EverAttached());
+    Transaction::ReconcileInitialFields(context, std::move(aInit.mFields),
+                                        aOriginProcess, correction);
+    // A toplevel's BrowserId is generated by the creating process; there is no
+    // derived value to fall back to if it was refused.
+    if (!parent && context->GetBrowserId() == 0) {
+      return IPC_FAIL(aOriginProcess, "Invalid BrowserId for new toplevel");
+    }
   }
 
   context->mWindowless = aInit.mWindowless;
@@ -642,6 +707,10 @@ mozilla::ipc::IPCResult BrowsingContext::CreateFromIPC(
   Register(context);
 
   context->Attach(/* aFromIPC */ true, aOriginProcess);
+
+  if (XRE_IsParentProcess()) {
+    correction.SendCorrection(context, aOriginProcess);
+  }
   return IPC_OK();
 }
 
@@ -780,7 +849,7 @@ static bool OwnerAllowsFullscreen(const Element& aEmbedder) {
     return !aEmbedder.HasAttr(nsGkAtoms::disablefullscreen);
   }
   if (aEmbedder.IsHTMLElement(nsGkAtoms::iframe)) {
-    // This is controlled by feature policy.
+    // This is controlled by permissions policy.
     return true;
   }
   if (const auto* embed = HTMLEmbedElement::FromNode(aEmbedder)) {
@@ -804,10 +873,6 @@ void BrowsingContext::SetEmbedderElement(Element* aEmbedder) {
     txn.SetEmbedderElementType(Some(aEmbedder->LocalName()));
     txn.SetEmbeddedInContentDocument(
         aEmbedder->OwnerDoc()->IsContentDocument());
-    if (nsCOMPtr<nsPIDOMWindowInner> inner =
-            do_QueryInterface(aEmbedder->GetDocumentGlobal())) {
-      txn.SetEmbedderInnerWindowId(inner->WindowID());
-    }
     txn.SetFullscreenAllowedByOwner(OwnerAllowsFullscreen(*aEmbedder));
     if (XRE_IsParentProcess() && aEmbedder->IsXULElement() && IsTopContent()) {
       nsAutoString messageManagerGroup;
@@ -830,10 +895,10 @@ void BrowsingContext::SetEmbedderElement(Element* aEmbedder) {
     }
 
     MOZ_ALWAYS_SUCCEEDS(txn.Commit(this));
-  }
 
-  if (XRE_IsParentProcess() && IsTopContent()) {
-    Canonical()->MaybeSetPermanentKey(aEmbedder);
+    if (XRE_IsParentProcess() && IsTopContent()) {
+      Canonical()->SetCrossGroupEmbedderElement(aEmbedder);
+    }
   }
 
   mEmbedderElement = aEmbedder;
@@ -1163,7 +1228,8 @@ void BrowsingContext::Detach(bool aFromIPC) {
     if (XRE_IsParentProcess() && Canonical()->IsReplaced()) {
       why = u"replace";
     }
-    obs->NotifyObservers(ToSupports(this), "browsing-context-discarded", why);
+    obs->NotifyWhenScriptSafe(ToSupports(this), "browsing-context-discarded",
+                              why);
   }
 
   // NOTE: Doesn't use SetClosed, as it will be set in all processes
@@ -1223,7 +1289,7 @@ void BrowsingContext::PrepareForProcessChange() {
 }
 
 bool BrowsingContext::IsTargetable() const {
-  return !GetClosed() && AncestorsAreCurrent();
+  return !GetClosed() && AncestorsAreCurrent() && !Top()->GetIsPrinting();
 }
 
 void BrowsingContext::SetOpener(BrowsingContext* aOpener) {
@@ -1236,9 +1302,9 @@ void BrowsingContext::SetOpener(BrowsingContext* aOpener) {
     // Inherit color scheme overrides from parent window. This is to inherit the
     // color scheme of dark themed PBM windows in dialogs opened by such
     // windows.
-    auto openerOverride = aOpener->Top()->PrefersColorSchemeOverride();
-    if (openerOverride != PrefersColorSchemeOverride()) {
-      MOZ_ALWAYS_SUCCEEDS(SetPrefersColorSchemeOverride(openerOverride));
+    if (auto* doc = aOpener->GetExtantDocument()) {
+      MOZ_ALWAYS_SUCCEEDS(SetPrefersColorSchemeOverride(
+          doc->GetOverriddenOrEmbedderColorScheme()));
     }
   }
 }
@@ -1280,9 +1346,22 @@ void BrowsingContext::SetIsEnteringBFCache(bool aIsEnteringBFCache) {
   mIsEnteringBFCache = aIsEnteringBFCache;
 }
 
-void BrowsingContext::DeactivateDocuments() {
+// https://html.spec.whatwg.org/#deactivate-a-document-for-a-cross-document-navigation
+void BrowsingContext::DeactivateDocuments(
+    const SessionHistoryInfo* aPageSwapTargetInfo,
+    NavigationType aNavigationType, bool aForUnload) {
   MOZ_RELEASE_ASSERT(mozilla::BFCacheInParent());
   MOZ_DIAGNOSTIC_ASSERT(IsTop());
+
+  if (aForUnload) {
+    // The old document can't enter BFCache. Only fire pageswap, since
+    // Destroy() unloads the document right after.
+    if (mDocShell) {
+      nsDocShell::Cast(mDocShell)->MaybeFirePageSwapOnDeactivate(
+          aPageSwapTargetInfo, aNavigationType);
+    }
+    return;
+  }
 
   if (XRE_IsContentProcess() && mDocShell) {
     nsDocShell::Cast(mDocShell)->MaybeDisconnectChildListenersOnPageHide();
@@ -1293,7 +1372,11 @@ void BrowsingContext::DeactivateDocuments() {
     aContext->SetIsEnteringBFCache(/* aIsEnteringBFCache */ true);
 
     if (shell) {
-      nsDocShell::Cast(shell)->FirePageHideShowNonRecursive(false);
+      // Only the top document fires pageswap.
+      const bool isTop = aContext == this;
+      nsDocShell::Cast(shell)->FirePageHideShowNonRecursive(
+          false, isTop ? aPageSwapTargetInfo : nullptr,
+          isTop ? aNavigationType : NavigationType::Push);
     }
   });
 
@@ -1314,19 +1397,8 @@ void BrowsingContext::DeactivateDocuments() {
   });
 }
 
-static void GetSubframeReactivationData(
-    BrowsingContext* aBrowsingContext,
-    Maybe<SessionHistoryInfo>& aReactivatedEntry,
-    nsTArray<SessionHistoryInfo>& aNewSHEs,
-    const Maybe<PreviousSessionHistoryInfo>& aPreviousEntryForActivation) {
-  // See bug 1991680
-  MOZ_LOG_FMT(gNavigationAPILog, LogLevel::Debug,
-              "We currently don't know how to reactivate subframes");
-}
-
 void BrowsingContext::ReactivateDocuments(
-    const Maybe<SessionHistoryInfo>& aReactivatedEntry,
-    const nsTArray<SessionHistoryInfo>& aNewSHEs,
+    const nsTArray<NavigationReactivationData>& aReactivationData,
     const Maybe<PreviousSessionHistoryInfo>& aPreviousEntryForActivation) {
   UpdateCurrentTopByBrowserId(this);
   PreOrderWalk(
@@ -1344,16 +1416,14 @@ void BrowsingContext::ReactivateDocuments(
         // We need to restore our navigation object state before calling
         // pageshow. This is ok, since we will fire any
         // NavigationHistoryEntry.dispose events async.
-        if (aContext->IsTop()) {
-          aContext->UpdateForReactivation(aReactivatedEntry, aNewSHEs,
-                                          aPreviousEntryForActivation);
-        } else {
-          Maybe<SessionHistoryInfo> reactivatedEntry;
-          nsTArray<SessionHistoryInfo> newSHEs;
-          GetSubframeReactivationData(aContext, reactivatedEntry, newSHEs,
-                                      aPreviousEntryForActivation);
-          aContext->UpdateForReactivation(reactivatedEntry, newSHEs,
-                                          aPreviousEntryForActivation);
+        for (auto& data : aReactivationData) {
+          if (data.context().ContextId() == aContext->Id()) {
+            aContext->UpdateForReactivation(
+                Some(data.reactivatedEntry()), data.newSHEs(),
+                aContext->IsTop() ? aPreviousEntryForActivation
+                                  : Maybe<PreviousSessionHistoryInfo>());
+            break;
+          }
         }
       });
 
@@ -1744,9 +1814,9 @@ JSObject* BrowsingContext::WrapObject(JSContext* aCx,
   return BrowsingContext_Binding::Wrap(aCx, this, aGivenProto);
 }
 
-bool BrowsingContext::WriteStructuredClone(JSContext* aCx,
+bool BrowsingContext::WriteStructuredClone(JSContext* /*aCx*/,
                                            JSStructuredCloneWriter* aWriter,
-                                           StructuredCloneHolder* aHolder) {
+                                           StructuredCloneHolder* /*aHolder*/) {
   MOZ_DIAGNOSTIC_ASSERT(mEverAttached);
   return (JS_WriteUint32Pair(aWriter, SCTAG_DOM_BROWSING_CONTEXT, 0) &&
           JS_WriteUint32Pair(aWriter, uint32_t(Id()), uint32_t(Id() >> 32)));
@@ -1985,9 +2055,7 @@ NS_IMETHODIMP BrowsingContext::GetUseTrackingProtection(
   *aUseTrackingProtection = false;
 
   if (GetForceEnableTrackingProtection() ||
-      StaticPrefs::privacy_trackingprotection_enabled() ||
-      (UsePrivateBrowsing() &&
-       StaticPrefs::privacy_trackingprotection_pbmode_enabled())) {
+      AntiTrackingUtils::IsTrackingProtectionEnabled(UsePrivateBrowsing())) {
     *aUseTrackingProtection = true;
     return NS_OK;
   }
@@ -2074,6 +2142,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(BrowsingContext)
     sBrowsingContexts->Remove(tmp->Id());
   }
   UnregisterBrowserId(tmp);
+  NS_IMPL_CYCLE_COLLECTION_UNLINK_WEAK_PTR
 
   if (tmp->GetIsPopupSpam()) {
     PopupBlocker::UnregisterOpenPopupSpam();
@@ -2175,20 +2244,31 @@ bool BrowsingContext::RemoveRootFromBFCacheSync() {
   return false;
 }
 
-nsresult BrowsingContext::CheckSandboxFlags(nsDocShellLoadState* aLoadState) {
+nsresult BrowsingContext::EnsureSourceSandboxAllowsNavigation(
+    nsDocShellLoadState* aLoadState, bool aForClose) {
   const auto& sourceBC = aLoadState->SourceBrowsingContext();
   if (sourceBC.IsNull()) {
     return NS_OK;
   }
+  return EnsureSourceSandboxAllowsNavigation(sourceBC.GetMaybeDiscarded(),
+                                             aForClose);
+}
 
+nsresult BrowsingContext::EnsureSourceSandboxAllowsNavigation(
+    BrowsingContext* aSourceBC, bool aForClose) {
   // We might be called after the source BC has been discarded, but before we've
   // destroyed our in-process instance of the BrowsingContext object in some
   // situations (e.g. after creating a new pop-up with window.open while the
   // window is being closed). In these situations we want to still perform the
   // sandboxing check against our in-process copy. If we've forgotten about the
   // context already, assume it is sanboxed. (bug 1643450)
-  BrowsingContext* bc = sourceBC.GetMaybeDiscarded();
-  if (!bc || bc->IsSandboxedFrom(this)) {
+  if (!aSourceBC || aSourceBC->IsSandboxedFrom(this)) {
+    nsPrintfCString msg(
+        "Blocked attempt to %s another window from a sandboxed frame.",
+        aForClose ? "close" : "navigate");
+    nsContentUtils::ReportToConsoleNonLocalized(
+        NS_ConvertUTF8toUTF16(msg), nsIScriptError::errorFlag, "Window"_ns,
+        aSourceBC ? aSourceBC->GetExtantDocument() : nullptr);
     return NS_ERROR_DOM_SECURITY_ERR;
   }
   return NS_OK;
@@ -2318,7 +2398,7 @@ nsresult BrowsingContext::LoadURI(nsDocShellLoadState* aLoadState,
   // triggering the load, and we don't want the target process to have to trust
   // the triggering process to do the appropriate checks for the
   // BrowsingContext's sandbox flags.
-  MOZ_TRY(CheckSandboxFlags(aLoadState));
+  MOZ_TRY(EnsureSourceSandboxAllowsNavigation(aLoadState));
   SetTriggeringAndInheritPrincipals(aLoadState->TriggeringPrincipal(),
                                     aLoadState->PrincipalToInherit(),
                                     aLoadState->GetLoadIdentifier());
@@ -2344,7 +2424,7 @@ nsresult BrowsingContext::LoadURI(nsDocShellLoadState* aLoadState,
     if (!effectiveRemoteType.IsNotRemote() &&
         !ContentTriggeredURILoadIsAllowed(aLoadState->URI(),
                                           effectiveRemoteType)) {
-#ifdef MOZ_DIAGNOSTIC_ASSERT_ENABLED
+#ifdef DEBUG
       nsAutoCString aboutModuleOrScheme;
       if (aLoadState->URI()->SchemeIs("about")) {
         (void)NS_GetAboutModuleName(aLoadState->URI(), aboutModuleOrScheme);
@@ -2479,7 +2559,7 @@ nsresult BrowsingContext::InternalLoad(nsDocShellLoadState* aLoadState) {
   // triggering the load, and we don't want the target process to have to trust
   // the triggering process to do the appropriate checks for the
   // BrowsingContext's sandbox flags.
-  MOZ_TRY(CheckSandboxFlags(aLoadState));
+  MOZ_TRY(EnsureSourceSandboxAllowsNavigation(aLoadState));
 
   const auto& sourceBC = aLoadState->SourceBrowsingContext();
 
@@ -2498,6 +2578,9 @@ nsresult BrowsingContext::InternalLoad(nsDocShellLoadState* aLoadState) {
   // Note: We do this check both here and in `nsDocShell::InternalLoad`.
   // Same reason as for the sandbox flags.
   MOZ_TRY(CheckFramebusting(aLoadState));
+
+  // Ensure we don't keep a strong reference to the source element for too long.
+  aLoadState->SetSourceElement(nullptr);
 
   if (XRE_IsParentProcess()) {
     ContentParent* cp = Canonical()->GetContentParent();
@@ -2599,7 +2682,6 @@ BrowsingContext::CheckURLAndCreateLoadState(nsIURI* aURI,
       aSourceDocument->ConsumeTextDirectiveUserActivation() ||
       loadState->HasValidUserGestureActivation());
   loadState->SetTriggeringWindowId(aSourceDocument->InnerWindowID());
-  loadState->SetTriggeringStorageAccess(aSourceDocument->UsingStorageAccess());
   loadState->SetTriggeringClassificationFlags(
       aSourceDocument->GetScriptTrackingFlags());
 
@@ -2720,11 +2802,11 @@ WindowProxyHolder BrowsingContext::Window() {
   return WindowProxyHolder(Self());
 }
 
-WindowProxyHolder BrowsingContext::GetFrames(ErrorResult& aError) {
+WindowProxyHolder BrowsingContext::GetFrames(ErrorResult& /*aError*/) {
   return Window();
 }
 
-void BrowsingContext::Close(CallerType aCallerType, ErrorResult& aError) {
+void BrowsingContext::Close(CallerType aCallerType, ErrorResult& /*aError*/) {
   if (mIsDiscarded) {
     return;
   }
@@ -2741,10 +2823,20 @@ void BrowsingContext::Close(CallerType aCallerType, ErrorResult& aError) {
     return;
   }
 
+  if (RefPtr<nsGlobalWindowInner> callerInner =
+          nsContentUtils::IncumbentInnerWindow()) {
+    if (BrowsingContext* callerBC = callerInner->GetBrowsingContext()) {
+      if (NS_FAILED(EnsureSourceSandboxAllowsNavigation(callerBC, true))) {
+        return;
+      }
+    }
+  }
+
   // This is a bit of a hack for webcompat. Content needs to see an updated
   // |window.closed| value as early as possible, so we set this before we
   // actually send the DOMWindowClose event, which happens in the process where
   // the document for this browsing context is loaded.
+  // XXX bug 2074011, close might fail / get canceled but closed stays true.
   MOZ_ALWAYS_SUCCEEDS(SetClosed(true));
 
   if (ContentChild* cc = ContentChild::GetSingleton()) {
@@ -2916,7 +3008,7 @@ std::tuple<bool, bool> BrowsingContext::CanFocusCheck(CallerType aCallerType) {
   return {canFocus, isActive};
 }
 
-void BrowsingContext::Focus(CallerType aCallerType, ErrorResult& aError) {
+void BrowsingContext::Focus(CallerType aCallerType, ErrorResult& /*aError*/) {
   // These checks need to happen before the RequestFrameFocus call, which
   // is why they are done in an untrusted process. If we wanted to enforce
   // these in the parent, we'd need to do the checks there _also_.
@@ -2949,7 +3041,7 @@ bool BrowsingContext::CanBlurCheck(CallerType aCallerType) {
          !Preferences::GetBool("dom.disable_window_flip", true);
 }
 
-void BrowsingContext::Blur(CallerType aCallerType, ErrorResult& aError) {
+void BrowsingContext::Blur(CallerType aCallerType, ErrorResult& /*aError*/) {
   if (!CanBlurCheck(aCallerType)) {
     return;
   }
@@ -2968,7 +3060,7 @@ Nullable<WindowProxyHolder> BrowsingContext::GetWindow() {
   return WindowProxyHolder(this);
 }
 
-Nullable<WindowProxyHolder> BrowsingContext::GetTop(ErrorResult& aError) {
+Nullable<WindowProxyHolder> BrowsingContext::GetTop(ErrorResult& /*aError*/) {
   if (mIsDiscarded) {
     return nullptr;
   }
@@ -2994,7 +3086,8 @@ void BrowsingContext::GetOpener(JSContext* aCx,
 
 // We never throw an error, but the implementation in nsGlobalWindow does and
 // we need to use the same signature.
-Nullable<WindowProxyHolder> BrowsingContext::GetParent(ErrorResult& aError) {
+Nullable<WindowProxyHolder> BrowsingContext::GetParent(
+    ErrorResult& /*aError*/) {
   if (mIsDiscarded) {
     return nullptr;
   }
@@ -3116,6 +3209,11 @@ BrowsingContext::IPCInitializer BrowsingContext::GetIPCInitializer() {
   IPCInitializer init;
   init.mId = Id();
   init.mParentId = mParentWindow ? mParentWindow->Id() : 0;
+  if (RefPtr<BrowsingContext> opener = GetOpener()) {
+    if (WindowContext* openerWindow = opener->GetCurrentWindowContext()) {
+      init.mOpenerInnerWindowId = openerWindow->Id();
+    }
+  }
   init.mWindowless = mWindowless;
   init.mUseRemoteTabs = mUseRemoteTabs;
   init.mUseRemoteSubframes = mUseRemoteSubframes;
@@ -3140,15 +3238,6 @@ already_AddRefed<WindowContext> BrowsingContext::IPCInitializer::GetParent() {
   return parent.forget();
 }
 
-already_AddRefed<BrowsingContext> BrowsingContext::IPCInitializer::GetOpener() {
-  RefPtr<BrowsingContext> opener;
-  if (GetOpenerId() != 0) {
-    opener = BrowsingContext::Get(GetOpenerId());
-    MOZ_RELEASE_ASSERT(opener);
-  }
-  return opener.forget();
-}
-
 void BrowsingContext::StartDelayedAutoplayMediaComponents() {
   if (!mDocShell) {
     return;
@@ -3170,8 +3259,8 @@ nsresult BrowsingContext::ResetGVAutoplayRequestStatus() {
 }
 
 template <typename Callback>
-void BrowsingContext::WalkPresContexts(Callback&& aCallback) {
-  PreOrderWalk([&](BrowsingContext* aContext) {
+static void WalkPresContexts(BrowsingContext* aTop, Callback&& aCallback) {
+  aTop->PreOrderWalk([&](BrowsingContext* aContext) {
     if (nsIDocShell* shell = aContext->GetDocShell()) {
       if (RefPtr pc = shell->GetPresContext()) {
         aCallback(pc.get());
@@ -3180,8 +3269,19 @@ void BrowsingContext::WalkPresContexts(Callback&& aCallback) {
   });
 }
 
+static void MediaFeatureValuesChanged(BrowsingContext* aTop,
+                                      MediaFeatureChangeReason aReason) {
+  WalkPresContexts(aTop, [aReason](nsPresContext* aPc) {
+    aPc->MediaFeatureValuesChanged(
+        {aReason},
+        // We're already iterating through sub documents, so we don't need to
+        // propagate the change again.
+        MediaFeatureChangePropagation::JustThisDocument);
+  });
+}
+
 void BrowsingContext::PresContextAffectingFieldChanged() {
-  WalkPresContexts([&](nsPresContext* aPc) {
+  WalkPresContexts(this, [](nsPresContext* aPc) {
     aPc->RecomputeBrowsingContextDependentData();
   });
 }
@@ -3253,7 +3353,7 @@ void BrowsingContext::ActivenessChanged(bool aIsActive) {
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_SessionStoreEpoch>,
-                             uint32_t aOldValue) {
+                             uint32_t /*aOldValue*/) {
   if (!mCurrentWindowContext) {
     return;
   }
@@ -3283,7 +3383,7 @@ bool BrowsingContext::CanSet(FieldIndex<IDX_ControlsDocumentPiP>, bool,
   const bool setByOwner =
       aSource ? Canonical()->IsOwnedByProcess(aSource->ChildID())
               : IsInProcess();
-  return IsTopContent() && setByOwner;
+  return IsContent() && setByOwner;
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_ControlsDocumentPiP>,
@@ -3329,12 +3429,6 @@ void BrowsingContext::DidSet(FieldIndex<IDX_ControlsDocumentPiP>,
   }
 }
 
-bool BrowsingContext::CanSet(FieldIndex<IDX_ExplicitActive>,
-                             const ExplicitActiveStatus&,
-                             ContentParent* aSource) {
-  return XRE_IsParentProcess() && IsTop() && !aSource;
-}
-
 void BrowsingContext::DidSet(FieldIndex<IDX_ExplicitActive>,
                              ExplicitActiveStatus aOldValue) {
   MOZ_ASSERT(IsTop());
@@ -3355,11 +3449,6 @@ void BrowsingContext::DidSet(FieldIndex<IDX_ExplicitActive>,
   }
 
   ActivenessChanged(isActive);
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_InRDMPane>, const bool&,
-                             ContentParent* aSource) {
-  return XRE_IsParentProcess() && IsTop() && !aSource;
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_InRDMPane>, bool aOldValue) {
@@ -3427,14 +3516,10 @@ void BrowsingContext::DidSet(FieldIndex<IDX_ForceDesktopViewport>,
   PresContextAffectingFieldChanged();
   if (nsIDocShell* shell = GetDocShell()) {
     if (RefPtr ps = shell->GetPresShell()) {
-      ps->MaybeRecreateMobileViewportManager(/* aAfterInitialization= */ true);
+      ps->MaybeRecreateMobileViewportManager(
+          PresShell::MobileViewportManagerUpdate::ManagerTypeMayChange);
     }
   }
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_PageAwakeRequestCount>,
-                             uint32_t aNewValue, ContentParent* aSource) {
-  return IsTop() && XRE_IsParentProcess() && !aSource;
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_PageAwakeRequestCount>,
@@ -3445,13 +3530,8 @@ void BrowsingContext::DidSet(FieldIndex<IDX_PageAwakeRequestCount>,
   Group()->UpdateToplevelsSuspendedIfNeeded();
 }
 
-auto BrowsingContext::CanSet(FieldIndex<IDX_AllowJavascript>, bool aValue,
-                             ContentParent* aSource) -> CanSetResult {
-  return XRE_IsParentProcess() && !aSource ? CanSetResult::Allow
-                                           : CanSetResult::Deny;
-}
-
-void BrowsingContext::DidSet(FieldIndex<IDX_AllowJavascript>, bool aOldValue) {
+void BrowsingContext::DidSet(FieldIndex<IDX_AllowJavascript>,
+                             bool /*aOldValue*/) {
   RecomputeCanExecuteScripts();
 }
 
@@ -3487,23 +3567,13 @@ bool BrowsingContext::InactiveForSuspend() const {
   return !IsActive() && GetPageAwakeRequestCount() == 0;
 }
 
-bool BrowsingContext::CanSet(FieldIndex<IDX_TouchEventsOverrideInternal>,
-                             dom::TouchEventsOverride, ContentParent* aSource) {
-  return XRE_IsParentProcess() && !aSource;
-}
-
 void BrowsingContext::DidSet(FieldIndex<IDX_TouchEventsOverrideInternal>,
                              dom::TouchEventsOverride&& aOldValue) {
   if (GetTouchEventsOverrideInternal() == aOldValue) {
     return;
   }
-  WalkPresContexts([&](nsPresContext* aPc) {
-    aPc->MediaFeatureValuesChanged(
-        {MediaFeatureChangeReason::SystemMetricsChange},
-        // We're already iterating through sub documents, so we don't need to
-        // propagate the change again.
-        MediaFeatureChangePropagation::JustThisDocument);
-  });
+  MediaFeatureValuesChanged(this,
+                            MediaFeatureChangeReason::SystemMetricsChange);
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_EmbedderColorSchemes>,
@@ -3546,14 +3616,16 @@ void BrowsingContext::DidSet(FieldIndex<IDX_PrefersReducedMotionOverride>,
   if (PrefersReducedMotionOverride() == aOldValue) {
     return;
   }
+  MediaFeatureValuesChanged(this, MediaFeatureChangeReason::PreferenceChange);
+}
 
-  WalkPresContexts([&](nsPresContext* aPc) {
-    aPc->MediaFeatureValuesChanged(
-        {MediaFeatureChangeReason::PreferenceChange},
-        // We're already iterating through sub documents, so we don't need to
-        // propagate the change again.
-        MediaFeatureChangePropagation::JustThisDocument);
-  });
+void BrowsingContext::DidSet(FieldIndex<IDX_PrefersContrastOverride>,
+                             dom::PrefersContrastOverride aOldValue) {
+  MOZ_ASSERT(IsTop());
+  if (PrefersContrastOverride() == aOldValue) {
+    return;
+  }
+  MediaFeatureValuesChanged(this, MediaFeatureChangeReason::PreferenceChange);
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_AnimationsPlayBackRateMultiplier>,
@@ -3565,8 +3637,8 @@ void BrowsingContext::DidSet(FieldIndex<IDX_AnimationsPlayBackRateMultiplier>,
   PresContextAffectingFieldChanged();
 }
 
-void BrowsingContext::DidSet(FieldIndex<IDX_LanguageOverride>,
-                             nsCString&& aOldValue) {
+void BrowsingContext::DidSet(FieldIndex<IDX_LanguageOverrideInternal>,
+                             nsCString&& /*aOldValue*/) {
   MOZ_ASSERT(IsTop());
 
   const nsCString& languageOverride = GetLanguageOverride();
@@ -3605,6 +3677,36 @@ void BrowsingContext::DidSet(FieldIndex<IDX_LanguageOverride>,
   });
 }
 
+// The empty string resets the override; anything else must be a structurally
+// valid BCP 47 language tag, which is what Intl.getCanonicalLocales accepts.
+static bool IsValidLanguageOverride(const nsACString& aLanguageOverride) {
+  if (aLanguageOverride.IsEmpty()) {
+    return true;
+  }
+  intl::Locale locale;
+  return intl::LocaleParser::TryParse(aLanguageOverride, locale).isOk();
+}
+
+void BrowsingContext::SetLanguageOverride(const nsACString& aLanguageOverride,
+                                          ErrorResult& aRv) {
+  if (!IsTop()) {
+    aRv.ThrowInvalidModificationError(
+        "languageOverride can only be set on top BrowsingContext");
+    return;
+  }
+  if (!XRE_IsParentProcess()) {
+    aRv.ThrowInvalidModificationError(
+        "languageOverride can only be set from the parent process");
+    return;
+  }
+  if (!IsValidLanguageOverride(aLanguageOverride)) {
+    aRv.ThrowRangeError(
+        "languageOverride must be a structurally valid language tag");
+    return;
+  }
+  SetLanguageOverrideInternal(aLanguageOverride, aRv);
+}
+
 void BrowsingContext::DidSet(FieldIndex<IDX_MediumOverride>,
                              nsString&& aOldValue) {
   MOZ_ASSERT(IsTop());
@@ -3621,17 +3723,9 @@ void BrowsingContext::DidSet(FieldIndex<IDX_DisplayMode>,
   if (GetDisplayMode() == aOldValue) {
     return;
   }
-
-  WalkPresContexts([&](nsPresContext* aPc) {
-    aPc->MediaFeatureValuesChanged(
-        {MediaFeatureChangeReason::DisplayModeChange},
-        // We're already iterating through sub documents, so we don't need
-        // to propagate the change again.
-        //
-        // Images and other resources don't change their display-mode
-        // evaluation, display-mode is a property of the browsing context.
-        MediaFeatureChangePropagation::JustThisDocument);
-  });
+  // Images and other resources don't change their display-mode evaluation,
+  // display-mode is a property of the browsing context.
+  MediaFeatureValuesChanged(this, MediaFeatureChangeReason::DisplayModeChange);
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_Muted>) {
@@ -3645,21 +3739,6 @@ void BrowsingContext::DidSet(FieldIndex<IDX_Muted>) {
       win->RefreshMediaElementsVolume();
     }
   });
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_IsAppTab>, const bool& aValue,
-                             ContentParent* aSource) {
-  return XRE_IsParentProcess() && !aSource && IsTop();
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_HasSiblings>, const bool& aValue,
-                             ContentParent* aSource) {
-  return XRE_IsParentProcess() && !aSource && IsTop();
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_ShouldDelayMediaFromStart>,
-                             const bool& aValue, ContentParent* aSource) {
-  return IsTop();
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_ShouldDelayMediaFromStart>,
@@ -3677,11 +3756,6 @@ void BrowsingContext::DidSet(FieldIndex<IDX_ShouldDelayMediaFromStart>,
   }
 }
 
-bool BrowsingContext::CanSet(FieldIndex<IDX_OverrideDPPX>, const float& aValue,
-                             ContentParent* aSource) {
-  return XRE_IsParentProcess() && !aSource && IsTop();
-}
-
 void BrowsingContext::DidSet(FieldIndex<IDX_OverrideDPPX>, float aOldValue) {
   MOZ_ASSERT(IsTop());
   if (GetOverrideDPPX() == aOldValue) {
@@ -3690,12 +3764,12 @@ void BrowsingContext::DidSet(FieldIndex<IDX_OverrideDPPX>, float aOldValue) {
   PresContextAffectingFieldChanged();
 }
 
-void BrowsingContext::SetCustomUserAgent(const nsAString& aUserAgent,
+void BrowsingContext::SetCustomUserAgent(const nsACString& aUserAgent,
                                          ErrorResult& aRv) {
   Top()->SetUserAgentOverride(aUserAgent, aRv);
 }
 
-nsresult BrowsingContext::SetCustomUserAgent(const nsAString& aUserAgent) {
+nsresult BrowsingContext::SetCustomUserAgent(const nsACString& aUserAgent) {
   return Top()->SetUserAgentOverride(aUserAgent);
 }
 
@@ -3757,14 +3831,8 @@ auto BrowsingContext::LegacyRevertIfNotOwningOrParentProcess(
   return CanSetResult::Allow;
 }
 
-bool BrowsingContext::CanSet(FieldIndex<IDX_IsActiveBrowserWindowInternal>,
-                             const bool& aValue, ContentParent* aSource) {
-  // Should only be set in the parent process.
-  return XRE_IsParentProcess() && !aSource && IsTop();
-}
-
 void BrowsingContext::DidSet(FieldIndex<IDX_IsActiveBrowserWindowInternal>,
-                             bool aOldValue) {
+                             bool /*aOldValue*/) {
   bool isActivateEvent = GetIsActiveBrowserWindowInternal();
   // The browser window containing this context has changed
   // activation state so update window inactive document states
@@ -3798,7 +3866,7 @@ void BrowsingContext::DidSet(FieldIndex<IDX_IsActiveBrowserWindowInternal>,
 
 bool BrowsingContext::CanSet(FieldIndex<IDX_OpenerPolicy>,
                              nsILoadInfo::CrossOriginOpenerPolicy aPolicy,
-                             ContentParent* aSource) {
+                             ContentParent* /*aSource*/) {
   // A potentially cross-origin isolated BC can't change opener policy, nor can
   // a BC become potentially cross-origin isolated. An unchanged policy is
   // always OK.
@@ -3812,26 +3880,15 @@ bool BrowsingContext::CanSet(FieldIndex<IDX_OpenerPolicy>,
 }
 
 auto BrowsingContext::CanSet(FieldIndex<IDX_AllowContentRetargeting>,
-                             const bool& aAllowContentRetargeting,
+                             const bool& /*aAllowContentRetargeting*/,
                              ContentParent* aSource) -> CanSetResult {
   return LegacyRevertIfNotOwningOrParentProcess(aSource);
 }
 
 auto BrowsingContext::CanSet(FieldIndex<IDX_AllowContentRetargetingOnChildren>,
-                             const bool& aAllowContentRetargetingOnChildren,
+                             const bool& /*aAllowContentRetargetingOnChildren*/,
                              ContentParent* aSource) -> CanSetResult {
   return LegacyRevertIfNotOwningOrParentProcess(aSource);
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_FullscreenAllowedByOwner>,
-                             const bool& aAllowed, ContentParent* aSource) {
-  return CheckOnlyEmbedderCanSet(aSource);
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_UseErrorPages>,
-                             const bool& aUseErrorPages,
-                             ContentParent* aSource) {
-  return CheckOnlyEmbedderCanSet(aSource);
 }
 
 TouchEventsOverride BrowsingContext::TouchEventsOverride() const {
@@ -3854,18 +3911,32 @@ bool BrowsingContext::WatchedByDevTools() {
   return Top()->GetWatchedByDevToolsInternal();
 }
 
-// Enforce that the watchedByDevTools BC field can only be set on the top level
-// Browsing Context.
 bool BrowsingContext::CanSet(FieldIndex<IDX_WatchedByDevToolsInternal>,
                              const bool& aWatchedByDevTools,
                              ContentParent* aSource) {
-  return IsTop();
+  // Can only be enabled or disabled from the Parent Process and only on top
+  // level BC. Also can only be enabled when at least one DevTools is currently
+  // active.
+  return XRE_IsParentProcess() && !aSource &&
+         (!aWatchedByDevTools || ChromeUtils::IsDevToolsOpened());
 }
 void BrowsingContext::SetWatchedByDevTools(bool aWatchedByDevTools,
                                            ErrorResult& aRv) {
   if (!IsTop()) {
     aRv.ThrowInvalidModificationError(
         "watchedByDevTools can only be set on top BrowsingContext");
+    return;
+  }
+  // The check is `CanSet` isn't enough to block modifications done from the
+  // parent process
+  if (!XRE_IsParentProcess()) {
+    aRv.ThrowInvalidModificationError(
+        "watchedByDevTools can only be set from the parent process");
+    return;
+  }
+  if (aWatchedByDevTools && !ChromeUtils::IsDevToolsOpened()) {
+    aRv.ThrowInvalidModificationError(
+        "watchedByDevTools can only be set when DevTools are opened");
     return;
   }
   SetWatchedByDevToolsInternal(aWatchedByDevTools, aRv);
@@ -3886,7 +3957,7 @@ void BrowsingContext::SetGeolocationServiceOverride(
   if (aGeolocationOverride.WasPassed()) {
     if (!mGeolocationServiceOverride) {
       mGeolocationServiceOverride = MakeRefPtr<GeolocationService>();
-      mGeolocationServiceOverride->Init();
+      mGeolocationServiceOverride->Init(/* aIsOverride = */ true);
     }
     mGeolocationServiceOverride->Update(aGeolocationOverride.Value());
   } else if (RefPtr<GeolocationService> serviceOverride =
@@ -3899,7 +3970,7 @@ void BrowsingContext::SetGeolocationServiceOverride(
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_TimezoneOverride>,
-                             nsString&& aOldValue) {
+                             nsString&& /*aOldValue*/) {
   MOZ_ASSERT(IsTop());
 
   const nsString& timezoneOverride = GetTimezoneOverride();
@@ -3929,7 +4000,7 @@ void BrowsingContext::DidSet(FieldIndex<IDX_TimezoneOverride>,
 }
 
 auto BrowsingContext::CanSet(FieldIndex<IDX_DefaultLoadFlags>,
-                             const uint32_t& aDefaultLoadFlags,
+                             const uint32_t& /*aDefaultLoadFlags*/,
                              ContentParent* aSource) -> CanSetResult {
   // Bug 1623565 - Are these flags only used by the debugger, which makes it
   // possible that this field can only be settable by the parent process?
@@ -3952,31 +4023,15 @@ void BrowsingContext::DidSet(FieldIndex<IDX_DefaultLoadFlags>) {
   }
 }
 
-bool BrowsingContext::CanSet(FieldIndex<IDX_UseGlobalHistory>,
-                             const bool& aUseGlobalHistory,
-                             ContentParent* aSource) {
-  // Should only be set in the parent process.
-  //  return XRE_IsParentProcess() && !aSource;
-  return true;
-}
-
 auto BrowsingContext::CanSet(FieldIndex<IDX_UserAgentOverride>,
-                             const nsString& aUserAgent, ContentParent* aSource)
-    -> CanSetResult {
-  if (!IsTop()) {
-    return CanSetResult::Deny;
-  }
-
+                             const nsCString& /*aUserAgent*/,
+                             ContentParent* aSource) -> CanSetResult {
   return LegacyRevertIfNotOwningOrParentProcess(aSource);
 }
 
 auto BrowsingContext::CanSet(FieldIndex<IDX_PlatformOverride>,
-                             const nsString& aPlatform, ContentParent* aSource)
-    -> CanSetResult {
-  if (!IsTop()) {
-    return CanSetResult::Deny;
-  }
-
+                             const nsString& /*aPlatform*/,
+                             ContentParent* aSource) -> CanSetResult {
   return LegacyRevertIfNotOwningOrParentProcess(aSource);
 }
 
@@ -3986,23 +4041,6 @@ bool BrowsingContext::CheckOnlyEmbedderCanSet(ContentParent* aSource) {
     return Canonical()->IsEmbeddedInProcess(childId);
   }
   return mEmbeddedByThisProcess;
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_EmbedderInnerWindowId>,
-                             const uint64_t& aValue, ContentParent* aSource) {
-  // If we have a parent window, our embedder inner window ID must match it.
-  if (mParentWindow) {
-    return mParentWindow->Id() == aValue;
-  }
-
-  // For toplevel BrowsingContext instances, this value may only be set by the
-  // parent process, or initialized to `0`.
-  return CheckOnlyEmbedderCanSet(aSource);
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_EmbedderElementType>,
-                             const Maybe<nsString>&, ContentParent* aSource) {
-  return CheckOnlyEmbedderCanSet(aSource);
 }
 
 auto BrowsingContext::CanSet(FieldIndex<IDX_CurrentInnerWindowId>,
@@ -4033,11 +4071,6 @@ auto BrowsingContext::CanSet(FieldIndex<IDX_CurrentInnerWindowId>,
   return CanSetResult::Allow;
 }
 
-bool BrowsingContext::CanSet(FieldIndex<IDX_ParentInitiatedNavigationEpoch>,
-                             const uint64_t& aValue, ContentParent* aSource) {
-  return XRE_IsParentProcess() && !aSource;
-}
-
 void BrowsingContext::DidSet(FieldIndex<IDX_CurrentInnerWindowId>) {
   RefPtr<WindowContext> prevWindowContext = mCurrentWindowContext.forget();
   mCurrentWindowContext = WindowContext::GetById(GetCurrentInnerWindowId());
@@ -4065,13 +4098,17 @@ void BrowsingContext::DidSet(FieldIndex<IDX_CurrentInnerWindowId>) {
         Canonical()->MaybeScheduleSessionStoreUpdate();
         mCurrentWindowContext->Canonical()->DidBecomeCurrentWindowGlobal(true);
       }
+      if (prevWindowContext && mCurrentWindowContext) {
+        Canonical()->MaybeRebindActiveEntry(prevWindowContext->Canonical(),
+                                            mCurrentWindowContext->Canonical());
+      }
     }
     BrowserParent::UpdateFocusFromBrowsingContext();
   }
 }
 
 bool BrowsingContext::CanSet(FieldIndex<IDX_IsPopupSpam>, const bool& aValue,
-                             ContentParent* aSource) {
+                             ContentParent* /*aSource*/) {
   // Ensure that we only mark a browsing context as popup spam once and never
   // unmark it.
   return aValue && !GetIsPopupSpam();
@@ -4081,20 +4118,6 @@ void BrowsingContext::DidSet(FieldIndex<IDX_IsPopupSpam>) {
   if (GetIsPopupSpam()) {
     PopupBlocker::RegisterOpenPopupSpam();
   }
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_MessageManagerGroup>,
-                             const nsString& aMessageManagerGroup,
-                             ContentParent* aSource) {
-  // Should only be set in the parent process on toplevel.
-  return XRE_IsParentProcess() && !aSource && IsTopContent();
-}
-
-bool BrowsingContext::CanSet(
-    FieldIndex<IDX_OrientationLock>,
-    const mozilla::hal::ScreenOrientation& aOrientationLock,
-    ContentParent* aSource) {
-  return IsTop();
 }
 
 bool BrowsingContext::IsLoading() {
@@ -4301,13 +4324,6 @@ void BrowsingContext::DidSet(FieldIndex<IDX_HasSessionHistory>,
   }
 }
 
-bool BrowsingContext::CanSet(
-    FieldIndex<IDX_TargetTopLevelLinkClicksToBlankInternal>,
-    const bool& aTargetTopLevelLinkClicksToBlankInternal,
-    ContentParent* aSource) {
-  return XRE_IsParentProcess() && !aSource && IsTop();
-}
-
 bool BrowsingContext::CanSet(FieldIndex<IDX_BrowserId>, const uint64_t& aValue,
                              ContentParent* aSource) {
   if (XRE_IsParentProcess() && !aSource) {
@@ -4318,36 +4334,18 @@ bool BrowsingContext::CanSet(FieldIndex<IDX_BrowserId>, const uint64_t& aValue,
     return false;
   }
 
-  return GetBrowserId() == 0 && Children().IsEmpty();
+  if (GetBrowserId() != 0 || !Children().IsEmpty()) {
+    return false;
+  }
+  RefPtr<BrowsingContext> existing = GetCurrentTopByBrowserId(aValue);
+  return !existing;
 }
 
 bool BrowsingContext::CanSet(FieldIndex<IDX_PendingInitialization>,
-                             bool aNewValue, ContentParent* aSource) {
+                             bool aNewValue, ContentParent* /*aSource*/) {
   // Can only be cleared from `true` to `false`, and should only ever be set on
   // the toplevel BrowsingContext.
-  return IsTop() && GetPendingInitialization() && !aNewValue;
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_TopLevelCreatedByWebContent>,
-                             const bool& aNewValue, ContentParent* aSource) {
-  // Should only be set after creation in the parent process.
-  return XRE_IsParentProcess() && !aSource && IsTop();
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_HasRestoreData>, bool aNewValue,
-                             ContentParent* aSource) {
-  return IsTop();
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_IsUnderHiddenEmbedderElement>,
-                             const bool& aIsUnderHiddenEmbedderElement,
-                             ContentParent* aSource) {
-  return true;
-}
-
-bool BrowsingContext::CanSet(FieldIndex<IDX_ForceOffline>, bool aNewValue,
-                             ContentParent* aSource) {
-  return XRE_IsParentProcess() && !aSource;
+  return GetPendingInitialization() && !aNewValue;
 }
 
 void BrowsingContext::DidSet(FieldIndex<IDX_IsUnderHiddenEmbedderElement>,
@@ -4519,7 +4517,7 @@ void BrowsingContext::SessionHistoryCommit(
 void BrowsingContext::SetActiveSessionHistoryEntry(
     const Maybe<nsPoint>& aPreviousScrollPos, SessionHistoryInfo* aInfo,
     SessionHistoryInfo* aPreviousActiveEntry, uint32_t aLoadType,
-    uint32_t aUpdatedCacheKey, bool aUpdateLength) {
+    uint32_t aUpdatedCacheKey) {
   if (XRE_IsContentProcess()) {
     // XXX Why we update cache key only in content process case?
     if (aUpdatedCacheKey != 0) {
@@ -4527,19 +4525,17 @@ void BrowsingContext::SetActiveSessionHistoryEntry(
     }
 
     nsID changeID = {};
-    if (aUpdateLength) {
-      RefPtr<ChildSHistory> shistory = Top()->GetChildSessionHistory();
-      if (shistory) {
-        // We try to mimic what will happen in
-        // CanonicalBrowsingContext::SendSetActiveSessionHistoryEntry
-        if (AddSHEntryWouldIncreaseLength(aPreviousActiveEntry)) {
-          changeID = shistory->AddPendingHistoryChange();
-        }
+    RefPtr<ChildSHistory> shistory = Top()->GetChildSessionHistory();
+    if (shistory) {
+      // We try to mimic what will happen in
+      // CanonicalBrowsingContext::SendSetActiveSessionHistoryEntry
+      if (AddSHEntryWouldIncreaseLength(aPreviousActiveEntry)) {
+        changeID = shistory->AddPendingHistoryChange();
       }
     }
     ContentChild::GetSingleton()->SendSetActiveSessionHistoryEntry(
-        this, aPreviousScrollPos, *aInfo, aLoadType, aUpdatedCacheKey,
-        changeID);
+        GetCurrentWindowContext(), aPreviousScrollPos, *aInfo, aLoadType,
+        aUpdatedCacheKey, changeID, aInfo->NewSharedStateRequest());
   } else {
     Canonical()->SetActiveSessionHistoryEntry(
         aPreviousScrollPos, aInfo, aLoadType, aUpdatedCacheKey, nsID());
@@ -4549,8 +4545,8 @@ void BrowsingContext::SetActiveSessionHistoryEntry(
 void BrowsingContext::ReplaceActiveSessionHistoryEntry(
     SessionHistoryInfo* aInfo) {
   if (XRE_IsContentProcess()) {
-    ContentChild::GetSingleton()->SendReplaceActiveSessionHistoryEntry(this,
-                                                                       *aInfo);
+    ContentChild::GetSingleton()->SendReplaceActiveSessionHistoryEntry(
+        GetCurrentWindowContext(), *aInfo, aInfo->NewSharedStateRequest());
   } else {
     Canonical()->ReplaceActiveSessionHistoryEntry(aInfo);
   }
@@ -4664,6 +4660,12 @@ bool BrowsingContext::CheckNavigationRateLimit(CallerType aCallerType) {
                                       "NavigationChangeFloodingPrevented");
     }
 
+    PROFILER_MARKER(
+        "Navigation rate limited", DOM,
+        MarkerOptions(MarkerStack::Capture(),
+                      MarkerInnerWindowId(GetCurrentInnerWindowId())),
+        NavigationRateLimitedMarker, limitCount, throttleSpan);
+
     return false;
   }
 
@@ -4763,7 +4765,8 @@ bool ParamTraits<MaybeDiscarded<BrowsingContext>>::Read(
 }
 
 IMPLEMENT_IPC_SERIALIZER_WITH_FIELDS(BrowsingContext::IPCInitializer, mId,
-                                     mParentId, mWindowless, mUseRemoteTabs,
+                                     mParentId, mOpenerInnerWindowId,
+                                     mWindowless, mUseRemoteTabs,
                                      mUseRemoteSubframes, mCreatedDynamically,
                                      mChildOffset, mOriginAttributes,
                                      mRequestContextId, mSessionHistoryIndex,

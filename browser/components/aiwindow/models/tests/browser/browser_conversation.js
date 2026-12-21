@@ -12,6 +12,105 @@ const { buildConversation, loadPrompt } = ChromeUtils.importESModule(
 const { MODEL_FEATURES, renderPrompt } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs"
 );
+const { ConversationStore } = ChromeUtils.importESModule(
+  "moz-src:///browser/components/aiwindow/ui/modules/ConversationStore.sys.mjs"
+);
+const { EngineProcess } = ChromeUtils.importESModule(
+  "chrome://global/content/ml/EngineProcess.sys.mjs"
+);
+const { MLEngine } = ChromeUtils.importESModule(
+  "moz-src:///toolkit/components/ml/actors/MLEngineParent.sys.mjs"
+);
+
+/**
+ * Uses the real engine because MockEngineManager replaces the engine lifecycle
+ * that idle shutdown goes through.
+ */
+add_task(async function test_conversation_stays_ready_through_idle_shutdown() {
+  // Engines left by earlier runs keep the 2 minute default timeout and would
+  // keep the inference process alive.
+  await EngineProcess.destroyMLEngine();
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.ml.modelCacheTimeout", 1000]],
+  });
+  let requestCount = 0;
+
+  await withServer(
+    {
+      onRequest: () => requestCount++,
+    },
+    async () => {
+      const conversation = await buildConversation(
+        MODEL_FEATURES.TITLE_GENERATION
+      );
+      conversation.addUserMessage("hello");
+      const engine = conversation.engine.engineInstance;
+      await conversation.run();
+      Assert.equal(engine.engineStatus, "ready", "The engine starts ready");
+      Assert.ok(
+        conversation.isReady,
+        "A conversation with a ready engine is ready"
+      );
+
+      await TestUtils.waitForCondition(
+        () => EngineProcess.areAllEnginesTerminated(),
+        "The inference process shuts down the idle engine"
+      );
+      Assert.equal(
+        engine.engineStatus,
+        "suspended",
+        "The engine is suspended after the idle shutdown"
+      );
+      Assert.ok(
+        conversation.isReady,
+        "A conversation whose engine went idle is still ready"
+      );
+
+      const requestsBefore = requestCount;
+      await conversation.run();
+      Assert.equal(
+        requestCount,
+        requestsBefore + 1,
+        "A turn on the idle conversation reaches the model"
+      );
+      Assert.equal(
+        MLEngine.getInstance(engine.engineId)?.engineStatus,
+        "ready",
+        "The turn reopens a ready engine for the suspended one"
+      );
+
+      await TestUtils.waitForCondition(
+        () => EngineProcess.areAllEnginesTerminated(),
+        "The inference process shuts down the reopened engine once idle"
+      );
+      Assert.ok(
+        conversation.isReady,
+        "The conversation is still ready after going idle a second time"
+      );
+      let streamed = "";
+      for await (const chunk of conversation.runWithGenerator({
+        streamOptions: { enabled: true },
+      })) {
+        // The stream's closing chunk carries no text.
+        streamed += chunk.text ?? "";
+      }
+      Assert.equal(
+        streamed,
+        "Hello from mock.",
+        "A streamed turn on the idle conversation gets the model's reply"
+      );
+
+      await engine.terminate();
+      Assert.ok(
+        !conversation.isReady,
+        "A conversation whose engine was terminated is not ready"
+      );
+    }
+  );
+
+  await EngineProcess.destroyMLEngine();
+  await SpecialPowers.popPrefEnv();
+});
 
 add_task(function test_default_conversation_is_usable() {
   const conversation = new Conversation();
@@ -123,5 +222,41 @@ add_task(async function test_load_monitor_prompts_from_v2_remote_settings() {
   const renderedUserData = renderPrompt(userData.prompt, userValues);
   for (const value of Object.values(userValues)) {
     Assert.ok(renderedUserData.includes(value), `User data accepts ${value}`);
+  }
+});
+
+add_task(async function test_save_persists_committed_security_flags() {
+  // Built the same way a tool call builds its conversation.
+  const conversation = await buildConversation(MODEL_FEATURES.AITAB);
+  conversation.addSeenUrls(["https://parent.example/seen"]);
+  conversation.securityProperties.setPrivateData();
+  conversation.securityProperties.setUntrustedInput();
+  conversation.securityProperties.commit();
+
+  try {
+    await conversation.save();
+
+    // Read the row back: an uncommitted flag looks true in memory and
+    // false on disk, so only a round trip tells them apart.
+    const stored = await ConversationStore.findConversationById(
+      conversation.id
+    );
+    Assert.ok(stored, "the conversation is persisted");
+    Assert.equal(stored.feature, "aitab", "its feature is stored");
+    Assert.ok(
+      stored.securityProperties.privateData,
+      "privateData reaches the database as true"
+    );
+    Assert.ok(
+      stored.securityProperties.untrustedInput,
+      "untrustedInput reaches the database as true"
+    );
+    Assert.deepEqual(
+      Array.from(stored.seenUrls),
+      ["https://parent.example/seen"],
+      "seen URLs are stored exactly as they were set"
+    );
+  } finally {
+    await ConversationStore.deleteConversationById(conversation.id);
   }
 });

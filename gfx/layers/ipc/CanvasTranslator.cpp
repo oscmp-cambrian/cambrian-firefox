@@ -243,7 +243,7 @@ ipc::IPCResult CanvasTranslator::RecvAddBuffer(
 
 bool CanvasTranslator::AddBuffer(
     ipc::ReadOnlySharedMemoryHandle&& aBufferHandle) {
-  MOZ_ASSERT(IsInTaskQueue());
+  MOZ_RELEASE_ASSERT(IsInTaskQueue());
   if (mHeader->readerState == State::Failed) {
     // We failed before we got to the pause event.
     return false;
@@ -259,7 +259,7 @@ bool CanvasTranslator::AddBuffer(
     return false;
   }
 
-  MOZ_ASSERT(mDefaultBufferSize != 0);
+  MOZ_RELEASE_ASSERT(mDefaultBufferSize != 0);
 
   // Check and signal the writer when we finish with a buffer, because it
   // might have hit the buffer count limit and be waiting to use our old one.
@@ -370,7 +370,7 @@ void CanvasTranslator::DataSurfaceBufferWillChange(uint32_t aId,
 
 bool CanvasTranslator::SetDataSurfaceBuffer(
     uint32_t aId, ipc::MutableSharedMemoryHandle&& aBufferHandle) {
-  MOZ_ASSERT(IsInTaskQueue());
+  MOZ_RELEASE_ASSERT(IsInTaskQueue());
   if (mHeader->readerState == State::Failed) {
     // We failed before we got to the pause event.
     return false;
@@ -430,7 +430,7 @@ bool CanvasTranslator::SetDataSurfaceBuffer(
 }
 
 void CanvasTranslator::GetDataSurface(uint32_t aId, uint64_t aSurfaceRef) {
-  MOZ_ASSERT(IsInTaskQueue());
+  MOZ_RELEASE_ASSERT(IsInTaskQueue());
 
   ReferencePtr surfaceRef = reinterpret_cast<void*>(aSurfaceRef);
   RefPtr<gfx::DataSourceSurface> dataSurface = LookupDataSurface(surfaceRef);
@@ -522,14 +522,9 @@ already_AddRefed<gfx::SourceSurface> CanvasTranslator::WaitForSurface(
       !mSharedContext->IsContextLost()) {
     surf->mSharedSurface =
         mSharedContext->ExportSharedSurface(mWebglTextureType, surf->mData);
-    if (surf->mSharedSurface) {
+    if (surf->mSharedSurface && surf->mSharedSurface->IsValid()) {
       surf->mSharedSurface->BeginRead();
       *aDesc = surf->mSharedSurface->ToSurfaceDescriptor();
-      if (*aDesc && aDesc->ref().type() ==
-                        SurfaceDescriptor::TSurfaceDescriptorMacIOSurface) {
-        aDesc->ref().get_SurfaceDescriptorMacIOSurface().gpuFence() =
-            surf->mSharedSurface->TakeGpuFence();
-      }
       surf->mSharedSurface->EndRead();
     }
   }
@@ -567,7 +562,7 @@ void CanvasTranslator::NextBuffer() {
 }
 
 void CanvasTranslator::ActorDestroy(ActorDestroyReason why) {
-  MOZ_ASSERT(gfx::CanvasRenderThread::IsInCanvasRenderThread());
+  MOZ_RELEASE_ASSERT(gfx::CanvasRenderThread::IsInCanvasRenderThread());
 
   // Since we might need to access the actor status off the owning IPDL thread,
   // we need to cache it here.
@@ -665,6 +660,8 @@ void CanvasTranslator::BlockCanvas() {
 }
 
 void CanvasTranslator::CheckAndSignalWriter() {
+  uint32_t spinCount = mMaxSpinCount;
+  TimeStamp deadline;
   do {
     switch (mHeader->writerState) {
       case State::Processing:
@@ -677,6 +674,20 @@ void CanvasTranslator::CheckAndSignalWriter() {
         if (mIPDLClosed) {
           return;
         }
+        if (spinCount > 0) {
+          --spinCount;
+          continue;
+        }
+        // The writer only stays in this state for a few instructions, so if it
+        // does not move on in a reasonable time it is misbehaving.
+        if (deadline.IsNull()) {
+          deadline = TimeStamp::Now() + TimeDuration::FromSeconds(1);
+        } else if (TimeStamp::Now() > deadline) {
+          gfxCriticalNote << "CanvasTranslator writer stuck in AboutToWait";
+          Deactivate();
+          return;
+        }
+        PR_Sleep(PR_INTERVAL_NO_WAIT);
         continue;
       case State::Waiting:
         if (mHeader->processedCount >= mHeader->writerWaitCount) {
@@ -761,7 +772,7 @@ bool CanvasTranslator::ReadNextEvent(EventType& aEventType) {
 }
 
 bool CanvasTranslator::TranslateRecording() {
-  MOZ_ASSERT(IsInTaskQueue());
+  MOZ_RELEASE_ASSERT(IsInTaskQueue());
   MOZ_DIAGNOSTIC_ASSERT_IF(mFlushCheckpoint, HasPendingEvent());
 
   if (mHeader->readerState == State::Failed) {
@@ -813,6 +824,12 @@ bool CanvasTranslator::TranslateRecording() {
         mHeader->readerState = State::Failed;
         return false;
       }
+    }
+
+    // Playing the event may have deactivated us, in which case we must stop
+    // before ReadNextEvent overwrites the Failed state.
+    if (mHeader->readerState == State::Failed) {
+      return false;
     }
 
     mHeader->processedCount++;
@@ -871,7 +888,7 @@ void CanvasTranslator::PostCanvasTranslatorEvents(
 }
 
 void CanvasTranslator::HandleCanvasTranslatorEvents() {
-  MOZ_ASSERT(IsInTaskQueue());
+  MOZ_RELEASE_ASSERT(IsInTaskQueue());
 
   UniquePtr<CanvasTranslatorEvent> event;
   {
@@ -932,7 +949,7 @@ void CanvasTranslator::HandleCanvasTranslatorEvents() {
     }
   }
 
-  MOZ_ASSERT(!event);
+  MOZ_RELEASE_ASSERT(!event);
 
   {
     MutexAutoLock lock(mCanvasTranslatorEventsLock);
@@ -1222,7 +1239,8 @@ already_AddRefed<gfx::DrawTarget> CanvasTranslator::CreateFallbackDrawTarget(
 
 already_AddRefed<gfx::DrawTarget> CanvasTranslator::CreateDrawTarget(
     gfx::ReferencePtr aRefPtr, const RemoteTextureOwnerId aTextureOwnerId,
-    const gfx::IntSize& aSize, gfx::SurfaceFormat aFormat) {
+    const gfx::IntSize& aSize, gfx::SurfaceFormat aFormat,
+    bool aPreferAcceleration) {
   if (!aTextureOwnerId.IsValid()) {
 #ifndef FUZZING_SNAPSHOT
     MOZ_DIAGNOSTIC_CRASH("No texture owner set");
@@ -1248,8 +1266,8 @@ already_AddRefed<gfx::DrawTarget> CanvasTranslator::CreateDrawTarget(
     if (EnsureSharedContextWebgl()) {
       mSharedContext->EnterTlsScope();
     }
-    if (RefPtr<gfx::DrawTargetWebgl> webgl =
-            gfx::DrawTargetWebgl::Create(aSize, aFormat, mSharedContext)) {
+    if (RefPtr<gfx::DrawTargetWebgl> webgl = gfx::DrawTargetWebgl::Create(
+            aSize, aFormat, mSharedContext, mContentId, aPreferAcceleration)) {
       webgl->BeginFrame(true);
       dt = webgl.forget().downcast<gfx::DrawTarget>();
       if (dt) {
@@ -1286,7 +1304,7 @@ already_AddRefed<gfx::DrawTarget> CanvasTranslator::CreateDrawTarget(
 
 void CanvasTranslator::NotifyTextureDestruction(
     const RemoteTextureOwnerId aTextureOwnerId) {
-  MOZ_ASSERT(gfx::CanvasRenderThread::IsInCanvasRenderThread());
+  MOZ_RELEASE_ASSERT(gfx::CanvasRenderThread::IsInCanvasRenderThread());
 
   if (mIPDLClosed) {
     return;
@@ -1494,7 +1512,7 @@ bool CanvasTranslator::PushRemoteTexture(
 }
 
 void CanvasTranslator::ClearTextureInfo() {
-  MOZ_ASSERT(mIPDLClosed);
+  MOZ_RELEASE_ASSERT(mIPDLClosed);
 
   DataSurfaceBufferWillChange(0, false);
 
@@ -1556,7 +1574,8 @@ static bool SDIsSupportedRemoteDecoder(const SurfaceDescriptor& sd) {
 
   if (sdrd.videoType() == RemoteDecoderVideoType::Buffer ||
       sdrd.videoType() == RemoteDecoderVideoType::MacIOSurface ||
-      sdrd.videoType() == RemoteDecoderVideoType::D3D10) {
+      sdrd.videoType() == RemoteDecoderVideoType::D3D10 ||
+      sdrd.videoType() == RemoteDecoderVideoType::DMABuf) {
     return true;
   }
 
@@ -1576,8 +1595,8 @@ CanvasTranslator::MaybeRecycleDataSurfaceForSurfaceDescriptor(
   auto& usedDescriptor = mUsedSurfaceDescriptorForSurfaceDescriptor;
 
   if (usedDescriptor.isSome() && usedDescriptor.ref() == aSurfaceDescriptor) {
-    MOZ_ASSERT(usedSurf);
-    MOZ_ASSERT(usedWrapper);
+    MOZ_RELEASE_ASSERT(usedSurf);
+    MOZ_RELEASE_ASSERT(usedWrapper);
 
     auto* bufferTextureHost = aTextureHost->AsBufferTextureHost();
     if (bufferTextureHost) {
@@ -1639,9 +1658,55 @@ CanvasTranslator::MaybeRecycleDataSurfaceForSurfaceDescriptor(
   return do_AddRef(usedWrapper);
 }
 
+#ifdef MOZ_WIDGET_GTK
+already_AddRefed<gfx::SourceSurface>
+CanvasTranslator::GetZeroCopySurfaceFromDMABuf(gfx::DrawTarget* aDT,
+                                               TextureHost* aTextureHost) {
+  if (!aTextureHost) {
+    return nullptr;
+  }
+  // The wrapping texture hosts forward GetTextureHostType(), so it does not
+  // identify the concrete host. Use the descriptor type instead, and only go
+  // through TextureHost virtuals below.
+  const SurfaceDescriptor hostSd = aTextureHost->GetSurfaceDescriptor();
+  if (hostSd.type() != SurfaceDescriptor::TSurfaceDescriptorDMABuf) {
+    return nullptr;
+  }
+  const gfx::IntSize size = aTextureHost->GetSize();
+  if (size.IsEmpty()) {
+    return nullptr;
+  }
+  // The blit emits BGRA-ordered bytes for BGRA destinations (see
+  // GLBlitHelper), matching the rest of the canvas pipeline, so tag the
+  // surface BGRA whatever the source layout was.
+  gfx::SurfaceFormat format;
+  switch (aTextureHost->GetFormat()) {
+    case gfx::SurfaceFormat::B8G8R8A8:
+    case gfx::SurfaceFormat::R8G8B8A8:
+      format = gfx::SurfaceFormat::B8G8R8A8;
+      break;
+    case gfx::SurfaceFormat::B8G8R8X8:
+    case gfx::SurfaceFormat::R8G8B8X8:
+    case gfx::SurfaceFormat::NV12:
+    case gfx::SurfaceFormat::YUV420:
+    case gfx::SurfaceFormat::P010:
+    case gfx::SurfaceFormat::P016:
+      format = gfx::SurfaceFormat::B8G8R8X8;
+      break;
+    default:
+      return nullptr;
+  }
+  if (aDT->GetBackendType() == gfx::BackendType::WEBGL) {
+    return static_cast<gfx::DrawTargetWebgl*>(aDT)->ImportSurfaceDescriptor(
+        hostSd, size, format);
+  }
+  return nullptr;
+}
+#endif
+
 already_AddRefed<gfx::SourceSurface>
 CanvasTranslator::LookupSourceSurfaceFromSurfaceDescriptor(
-    const SurfaceDescriptor& aDesc) {
+    DrawTarget* aDT, const SurfaceDescriptor& aDesc) {
   if (!SDIsSupportedRemoteDecoder(aDesc)) {
     return nullptr;
   }
@@ -1693,7 +1758,7 @@ CanvasTranslator::LookupSourceSurfaceFromSurfaceDescriptor(
 #endif
 
   if (sdrd.videoType() == RemoteDecoderVideoType::MacIOSurface) {
-    MOZ_ASSERT(texture->AsMacIOSurfaceTextureHost());
+    MOZ_RELEASE_ASSERT(texture->AsMacIOSurfaceTextureHost());
 
     RefPtr<gfx::DataSourceSurface> surf =
         MaybeRecycleDataSurfaceForSurfaceDescriptor(texture, sdrd);
@@ -1705,6 +1770,20 @@ CanvasTranslator::LookupSourceSurfaceFromSurfaceDescriptor(
         MaybeRecycleDataSurfaceForSurfaceDescriptor(texture, sdrd);
     return surf.forget();
   }
+
+#ifdef MOZ_WIDGET_GTK
+  if (sdrd.videoType() == RemoteDecoderVideoType::DMABuf) {
+    if (RefPtr<gfx::SourceSurface> surf =
+            GetZeroCopySurfaceFromDMABuf(aDT, texture)) {
+      return surf.forget();
+    }
+    // The zero-copy import can fail for an unsupported layout or a lost shared
+    // context, in which case read the frame back rather than dropping the draw.
+    RefPtr<gfx::DataSourceSurface> surf =
+        MaybeRecycleDataSurfaceForSurfaceDescriptor(texture, sdrd);
+    return surf.forget();
+  }
+#endif
 
   MOZ_ASSERT_UNREACHABLE("unexpected to be called");
   return nullptr;
@@ -1766,12 +1845,6 @@ mozilla::ipc::IPCResult CanvasTranslator::RecvSnapshotExternalCanvas(
               snapshot.mWebgl = webgl;
               snapshot.mDescriptor =
                   snapshot.mSharedSurface->ToSurfaceDescriptor();
-              if (snapshot.mDescriptor &&
-                  snapshot.mDescriptor->type() ==
-                      SurfaceDescriptor::TSurfaceDescriptorMacIOSurface) {
-                snapshot.mDescriptor->get_SurfaceDescriptorMacIOSurface()
-                    .gpuFence() = snapshot.mSharedSurface->TakeGpuFence();
-              }
             }
           }
           if (!snapshot.mDescriptor) {
@@ -1803,7 +1876,7 @@ bool CanvasTranslator::ResolveExternalSnapshot(uint64_t aSyncId,
                                                const IntSize& aSize,
                                                SurfaceFormat aFormat,
                                                DrawTarget* aDT) {
-  MOZ_ASSERT(IsInTaskQueue());
+  MOZ_RELEASE_ASSERT(IsInTaskQueue());
   uint64_t prevSyncId = mLastSyncId;
   if (NS_WARN_IF(aSyncId > mLastSyncId)) {
     // If arriving here, a previous SnapshotExternalCanvas IPDL message never
@@ -1831,23 +1904,21 @@ bool CanvasTranslator::ResolveExternalSnapshot(uint64_t aSyncId,
   mExternalSnapshots.erase(it);
 
   RefPtr<gfx::SourceSurface> resolved;
-  if (snapshot.mSharedSurface) {
+  if (snapshot.mSharedSurface && snapshot.mSharedSurface->IsValid()) {
     snapshot.mSharedSurface->BeginRead();
-  }
-  if (snapshot.mDescriptor) {
-    if (aDT) {
-      resolved =
-          aDT->ImportSurfaceDescriptor(*snapshot.mDescriptor, aSize, aFormat);
+    if (snapshot.mDescriptor) {
+      if (aDT) {
+        resolved =
+            aDT->ImportSurfaceDescriptor(*snapshot.mDescriptor, aSize, aFormat);
+      }
+      if (!resolved && gfx::gfxVars::UseAcceleratedCanvas2D() &&
+          EnsureSharedContextWebgl()) {
+        // If we can't import the surface using the DT, then try using the
+        // global shared context to allow for a readback.
+        resolved = mSharedContext->ImportSurfaceDescriptor(
+            nullptr, *snapshot.mDescriptor, aSize, aFormat);
+      }
     }
-    if (!resolved && gfx::gfxVars::UseAcceleratedCanvas2D() &&
-        EnsureSharedContextWebgl()) {
-      // If we can't import the surface using the DT, then try using the global
-      // shared context to allow for a readback.
-      resolved = mSharedContext->ImportSurfaceDescriptor(*snapshot.mDescriptor,
-                                                         aSize, aFormat);
-    }
-  }
-  if (snapshot.mSharedSurface) {
     snapshot.mSharedSurface->EndRead();
     if (snapshot.mWebgl) {
       snapshot.mWebgl->RecycleSnapshotSharedSurface(snapshot.mSharedSurface);
@@ -1867,7 +1938,7 @@ bool CanvasTranslator::ResolveExternalSnapshot(uint64_t aSyncId,
 already_AddRefed<gfx::GradientStops> CanvasTranslator::GetOrCreateGradientStops(
     gfx::DrawTarget* aDrawTarget, gfx::GradientStop* aRawStops,
     uint32_t aNumStops, gfx::ExtendMode aExtendMode) {
-  MOZ_ASSERT(aDrawTarget);
+  MOZ_RELEASE_ASSERT(aDrawTarget);
   nsTArray<gfx::GradientStop> rawStopArray(aRawStops, aNumStops);
   return gfx::gfxGradientCache::GetOrCreateGradientStops(
       aDrawTarget, rawStopArray, aExtendMode);

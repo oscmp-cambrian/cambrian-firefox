@@ -34,7 +34,7 @@
   <!-- Negative confirmation that we should not save the updated login -->
   <string name="mozac_feature_prompt_dont_update_2">الان نه</string>
   <!-- Positive confirmation that we should save the updated login -->
-  <string name="mozac_feature_prompt_update_confirmation">به‌روزرسانی‌</string>
+  <string name="mozac_feature_prompt_update_confirmation">به‌روزرسانی</string>
   <!-- Error text displayed underneath the password field when it is in an error case -->
   <string name="mozac_feature_prompt_error_empty_password_2">یک گذرواژه وارد کنید</string>
   <!-- Error text displayed underneath the password field when it is in an error case -->
@@ -69,6 +69,12 @@
   <string name="mozac_feature_prompts_before_unload_stay">ماندن</string>
   <!-- Leave button of the dialog shown when a user is leaving a website and there is still data not saved yet, this indicates that the user wants to leave in the website. -->
   <string name="mozac_feature_prompts_before_unload_leave">ترک کردن</string>
+  <!-- Message shown when a site wants to create a passkey for a related domain. %1$s is the requesting site, %2$s is the related domain the passkey is for. -->
+  <string name="webauthn_related_origin_create_message">%1$s می‌خواهد برای %2$s یک کلید عبور بسازد.</string>
+  <!-- Message shown when a site wants to use a passkey from a related domain. %1$s is the requesting site, %2$s is the related domain the passkey is for. -->
+  <string name="webauthn_related_origin_use_message">%1$s می‌خواهد از کلید عبور برای %2$s استفاده کند.</string>
+  <!-- Continue button label for WebAuthn related origin prompt. -->
+  <string name="webauthn_continue">ادامه</string>
   <!-- Title of the month chooser dialog. -->
   <string name="mozac_feature_prompts_set_month">یک ماه انتخاب کنید</string>
   <!-- January (short description), used on the month chooser dialog. -->
@@ -154,6 +160,46 @@
   <string name="mozac_feature_prompts_update_credit_card_prompt_title">تاریخ انقضای کارت به‌روز شود؟</string>
   <!-- Subtitle text displayed under the title of the saved card dialog. %s is the name of the app (for example "Firefox"). -->
   <string name="mozac_feature_prompts_save_credit_card_prompt_body_2">%s شماره کارت شما را رمزگذاری می‌کند. کد امنیتی شما ذخیره نخواهد شد.</string>
+  <!-- Title of dialog to store credit card information in the user's account -->
+  <string name="mozac_feature_prompts_save_payment_method_prompt_title">این روش پرداخت ذخیره شود؟</string>
+  <!-- Title of dialog to update stored credit card information in the user's account -->
+  <string name="mozac_feature_prompts_update_payment_method_prompt_title">این روش پرداخت به‌روز شود؟</string>
+  <!-- Body of the dialog to confirm saving or updating credit card information when the "Save security codes" toggle is on. %s is the name of the app (for example "Firefox"). -->
+  <string name="mozac_feature_prompts_save_payment_method_prompt_body_with_security_code">‏%s شمارهٔ کارت و کد امنیتی شما را رمزگذاری می‌کند تا پرداخت‌های بعدی سریع‌تر انجام شوند.</string>
+  <!-- Body of the dialog to confirm saving or updating credit card information when the "Save security codes" toggle is off. %s is the name of the app (for example "Firefox"). -->
+  <string name="mozac_feature_prompts_save_payment_method_prompt_body_without_security_code">‏%s شمارهٔ کارت شما را رمزگذاری می‌کند تا پرداخت‌های بعدی سریع‌تر انجام شوند.</string>
+  <!-- Label for the masked card security code in a save or update credit card dialog. %s is the masked security code (for example "•••"). -->
+  <string name="mozac_feature_prompts_save_payment_method_security_code">کد امنیتی %s</string>
+  <!-- Content description for the masked card security code in a save or update credit card dialog. Screen readers read it instead of the masked characters. -->
+  <string name="mozac_feature_prompts_save_payment_method_security_code_description">کد امنیتی پنهان است</string>
+  <!-- Label of the toggle in a save or update credit card dialog that controls whether the card security code is saved. -->
+  <string name="mozac_feature_prompts_always_save_security_codes">ذخیرهٔ کدهای امنیتی</string>
+  <!-- Text for the button that closes a save or update credit card dialog without saving. -->
+  <string name="mozac_feature_prompts_save_payment_method_dismiss">رد کردن</string>
+  <!-- Title of the edit credit card screen (also used as the accessibility description for the button that opens this screen). -->
+  <string name="mozac_feature_prompts_edit_credit_card_title">ویرایش کارت</string>
+  <!-- Edit credit card screen - label of the credit card number field -->
+  <string name="mozac_feature_prompts_edit_credit_card_number">شمارهٔ کارت</string>
+  <!-- Edit credit card screen - Error message displayed for the credit card number field -->
+  <string name="mozac_feature_prompts_edit_credit_card_number_error">یک شمارهٔ کارت معتبر وارد کنید</string>
+  <!-- Edit credit card screen - label of the cardholder name field -->
+  <string name="mozac_feature_prompts_edit_credit_card_name">نام روی کارت</string>
+  <!-- Edit credit card screen - label for the credit card expiration date field (month only) -->
+  <string name="mozac_feature_prompts_edit_credit_card_expiry_month">ماه انقضا</string>
+  <!-- Edit credit card screen - format for options in the month dropdown: %1$s is the name of the month (for example "January"), and %2$s is the month number with two digits (for example "01"). The result would be "January (01)". -->
+  <string name="mozac_feature_prompts_edit_credit_card_expiry_month_option">%1$s (%2$s)</string>
+  <!-- Edit credit card screen - label for the credit card expiration date field (year only) -->
+  <string name="mozac_feature_prompts_edit_credit_card_expiry_year">سال انقضا</string>
+  <!-- Edit credit card screen - label for the credit card security code field (CVV is the common short form in English and stands for Card Verification Value) -->
+  <string name="mozac_feature_prompts_edit_credit_card_security_code">CVV (اختیاری)</string>
+  <!-- Edit credit card screen - Error message for a security code that does not meet the 3-digit length requirement. -->
+  <string name="mozac_feature_prompts_edit_credit_card_security_code_length_error">کد امنیتی باید ۳ رقمی باشد</string>
+  <!-- Edit credit card screen - Error message for a security code that does not meet the 4-digit length requirement (used for American Express cards only). -->
+  <string name="mozac_feature_prompts_edit_credit_card_security_code_amex_error">کد امنیتی American Express چهار رقمی است</string>
+  <!-- Edit credit card screen - Error message for the security code field when the entered code is too short. -->
+  <string name="mozac_feature_prompts_edit_credit_card_security_code_error">یک کد امنیتی ۳ یا ۴ رقمی وارد کنید</string>
+  <!-- Edit credit card screen - Accessibility description of the button that clears the security code field -->
+  <string name="mozac_feature_prompts_edit_credit_card_security_code_clear">پاک کردن کد امنیتی</string>
   <!--
     Address Autofill
 
@@ -166,6 +212,10 @@
   <string name="mozac_feature_prompts_collapse_address_content_description_2">جمع‌کردن نشانی‌های ذخیره‌شده</string>
   <!-- Text for the manage addresses button. -->
   <string name="mozac_feature_prompts_manage_address">مدیریت نشانی‌ها</string>
+  <!-- Text for the title of a save address dialog. -->
+  <string name="mozac_feature_prompts_save_address_prompt_title">نشانی ذخیره شود؟</string>
+  <!-- Text for the title of an update address dialog, shown when the address adds information to an already saved address. -->
+  <string name="mozac_feature_prompts_update_address_prompt_title">نشانی به‌روز شود؟</string>
   <!--
     Federated Credential Management prompts
 
@@ -184,4 +234,12 @@
   <string name="mozac_feature_prompts_identity_credentials_continue">ادامه</string>
   <!-- Text for the cancel button of the Identity Credential dialogs. -->
   <string name="mozac_feature_prompts_identity_credentials_cancel">انصراف</string>
+  <!--
+    Email Mask Autofill
+
+    Text for the email mask prompt to allow users to fill an email input field in a sign up form with an email mask.
+  -->
+  <string name="mozac_feature_relay_chip_text">استفاده از پوشش رایانامه</string>
+  <!-- Informational text for the contextual feature recommendation (CFR) enabling the email mask aliases. The %s is the name of the service, "Firefox Relay". -->
+  <string name="mozac_feature_relay_email_masks_cfr">جدید! پوشش‌های رایانامهٔ %s اکنون روی تلفن همراه هم در دسترس‌اند.</string>
 </resources>

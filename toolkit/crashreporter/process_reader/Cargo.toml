@@ -10,11 +10,11 @@ license = "MPL-2.0"
 [dependencies]
 goblin = { version = "0.9", features = ["elf32", "elf64", "pe32", "pe64"] }
 log = "0.4"
-memoffset = "0.9"
 thiserror = "2"
 
 [target."cfg(any(target_os = \"linux\", target_os = \"android\"))".dependencies]
 libc = "0.2"
+process-backend = { git = "https://github.com/rust-minidump/minidump-writer.git", rev = "d5ec275ce1276947f09f205a581fe2b3cf90178f", features = ["postcard", "unix_stream"] }
 scroll = "0.12"
 
 [target."cfg(target_os = \"windows\")".dependencies]
@@ -26,4 +26,4 @@ windows-sys = { version = "0.61", features = [
 mozilla-central-workspace-hack = { version = "0.1", optional = true }
 
 [target."cfg(target_os = \"macos\")".dependencies]
-mach2 = { version = "0.4" }
+mach2 = { version = "0.6" }

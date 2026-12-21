@@ -2,18 +2,20 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { html } from "chrome://global/content/vendor/lit.all.mjs";
+import { html, nothing } from "chrome://global/content/vendor/lit.all.mjs";
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
 import { installClientErrorListeners } from "chrome://browser/content/aiwindow/modules/ClientErrorTelemetry.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+import { isSmartPageURL } from "chrome://browser/content/aiwindow/modules/TrustedInternalURLs.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/smartwindow-prompts.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/smartwindow-promo.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/smartwindow-topsites.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+import { RESUME_SECTION_EMPTY_REASON } from "chrome://browser/content/aiwindow/components/smartwindow-resume-section.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/kit-mention.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/smartwindow-history-menu.mjs";
 
 const { XPCOMUtils } = ChromeUtils.importESModule(
@@ -22,8 +24,12 @@ const { XPCOMUtils } = ChromeUtils.importESModule(
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  AuthProvider:
+    "moz-src:///browser/components/aiwindow/models/AuthProvider.sys.mjs",
   Chat: "moz-src:///browser/components/aiwindow/models/Chat.sys.mjs",
   GET_PAGE_CONTENT:
+    "moz-src:///browser/components/aiwindow/models/Tools.sys.mjs",
+  MAX_TAB_GROUP_MEMBERS:
     "moz-src:///browser/components/aiwindow/models/Tools.sys.mjs",
   MODEL_FEATURES: "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   openAIEngine:
@@ -58,19 +64,21 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///browser/components/aiwindow/models/ConversationSuggestions.sys.mjs",
   generateConversationStartersSidebar:
     "moz-src:///browser/components/aiwindow/models/ConversationSuggestions.sys.mjs",
-  generateResumeActivityConversationStarters:
-    "moz-src:///browser/components/aiwindow/models/ConversationSuggestions.sys.mjs",
-  constructConversationToResumeActivity:
-    "moz-src:///browser/components/aiwindow/models/ConversationSuggestions.sys.mjs",
+  JourneyManager:
+    "moz-src:///browser/components/aiwindow/models/memories/journeys/JourneyManager.sys.mjs",
   MemoriesManager:
     "moz-src:///browser/components/aiwindow/models/memories/MemoriesManager.sys.mjs",
-  getAllModelsData:
+  AUTO_MODEL_CHOICE_ID:
     "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
-  refreshModelsDataCache:
+  getAllModelsData:
     "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   getCurrentModelChoiceId:
     "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   getCurrentModelName:
+    "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
+  isAutoModelEnabled:
+    "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
+  MODELS_DATA_CHANGED_TOPIC:
     "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   ToolUI: "moz-src:///browser/components/aiwindow/ui/modules/ToolUI.sys.mjs",
   AgentUI: "moz-src:///browser/components/aiwindow/ui/modules/AgentUI.sys.mjs",
@@ -83,23 +91,32 @@ ChromeUtils.defineESModuleGetters(lazy, {
   UI_UPDATE_TYPES:
     "moz-src:///browser/components/aiwindow/ui/modules/ToolUI.sys.mjs",
   UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
+  CONTEXT_MENTION_TYPE:
+    "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs",
+  getContextMentionKey:
+    "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs",
+  parseTabGroupMentionId:
+    "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs",
   SmartWindowTelemetry:
     "moz-src:///browser/components/aiwindow/ui/modules/SmartWindowTelemetry.sys.mjs",
-  isResumeActivityMemoryDismissed:
-    "moz-src:///browser/components/aiwindow/ui/modules/ResumeActivityDismissals.sys.mjs",
-  dismissResumeActivityMemory:
-    "moz-src:///browser/components/aiwindow/ui/modules/ResumeActivityDismissals.sys.mjs",
+  ResumeActivity:
+    "moz-src:///browser/components/aiwindow/ui/modules/ResumeActivity.sys.mjs",
+  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
+  isTabGroupMember: "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs",
+  tabManagementService:
+    "moz-src:///browser/components/aiwindow/ui/modules/TabManagementService.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "log", function () {
   return console.createInstance({
-    prefix: "ChatStore",
-    maxLogLevelPref: "browser.smartwindow.chatStore.loglevel",
+    logModule: "AIWindow",
+    maxLogLevelPref: "browser.smartwindow.aiWindow.logLevel",
   });
 });
 
 /**
- * @import { SmartbarAction } from "chrome://browser/content/aiwindow/components/input-cta/input-cta.mjs"
+ * @import { SmartbarAction } from "chrome://browser/content/aiwindow/components/input-cta.mjs"
+ * @import { TabGroupColor } from "chrome://browser/content/tabbrowser/tabgroup.mjs"
  */
 
 /**
@@ -138,7 +155,23 @@ ChromeUtils.defineLazyGetter(lazy, "log", function () {
  */
 
 /**
- * @typedef {"button" | "enter" | "follow-up" | "resume" | "retry" | "shortcuts" | "starter" | "suggestion"} ChatSubmitType
+ * @typedef {"button" | "enter" | "follow-up" | "menu" | "resume" | "retry" | "shortcuts" | "starter" | "suggestion" | "toolbar"} ChatSubmitType
+ */
+
+/**
+ * Request context for telemetry about the first displayed response content.
+ *
+ * @typedef {{
+ *   turnIndex: number,
+ *   contextMessageCount: number,
+ *   contextLength: number,
+ *   conversationId: string,
+ *   requestId: string,
+ *   messageSeq: number,
+ *   startedAt: number,
+ *   location: string,
+ *   model: string
+ * }} PendingResponseContext
  */
 
 const MODE = {
@@ -161,8 +194,6 @@ const PREF_MEMORIES_HAS_SEEN_MEMORIES =
   "browser.smartwindow.memories.hasSeenMemories";
 const PREF_MODEL_CHOICE = "browser.smartwindow.firstrun.modelChoice";
 const PREF_CUSTOM_ENDPOINT = "browser.smartwindow.customEndpoint";
-// TODO Bug 2053495: remove with mistral release pref
-const PREF_MISTRAL_RELEASE = "browser.smartwindow.mistralRelease";
 const TAB_FAVICON_CHAT =
   "chrome://browser/content/aiwindow/assets/ask-icon.svg";
 const PREF_CHAT_INTERACTION_COUNT = "browser.smartwindow.chat.interactionCount";
@@ -171,6 +202,9 @@ const PREF_HIDE_TOP_SITES = "browser.smartwindow.hideTopSites";
 const PREF_TOPSITES_FEED_ENABLED =
   "browser.newtabpage.activity-stream.feeds.topsites";
 const PREF_AGENT_ENABLED = "browser.smartwindow.agent.enabled";
+const PREF_RESUME_CARDS = "browser.smartwindow.resumeCards.enabled";
+const NIMBUS_FEATURE_SMART_WINDOW = "smartWindow";
+const NIMBUS_VARIABLE_RESUME_ACTIVITY = "resumeActivity";
 const MAX_INTERACTION_COUNT = 1000;
 const HISTORY_MENU_MAX_RECENT_CHATS = 6;
 
@@ -188,9 +222,20 @@ const MAX_TOP_SITES = 8;
 const MAX_PILL_COUNT = 6;
 // Show 3 undismissed candidates from the larger generated pool.
 const MAX_RESUME_PILLS_DISPLAYED = 3;
+// Show up to 4 cards from the generated pool.
+const MAX_RESUME_CARDS_DISPLAYED = 4;
+// Avoid flashing skeletons for fast journey lookups.
+const RESUME_CARDS_LOADING_DELAY_MS = 200;
+const RESUME_CARD_SNOOZE_DURATION_MS = 24 * 60 * 60 * 1000;
 // TEMP: English-only workaround. Remove once resume headlines support
 // localization - see Bug 2066263.
 const RESUME_HEADLINE_PREFIX_RE = /^\s*pick\s+up\b[\s:;,.—-]*/iu;
+
+function formatResumeTabGroupLabel(headline) {
+  const stripped =
+    headline.replace(RESUME_HEADLINE_PREFIX_RE, "").trim() || headline.trim();
+  return stripped.charAt(0).toUpperCase() + stripped.slice(1);
+}
 
 // 1-6 are MLPA spec codes; 7 is set locally for Fastly-blocked 406s.
 const ERROR_TELEMETRY_NAME_BY_CODE = {
@@ -244,6 +289,10 @@ export class AIWindow extends MozLitElement {
     availableModels: { type: Object, state: true },
     selectedModelId: { type: String, state: true },
     topSites: { type: Array, state: true },
+    resumeCards: { type: Array, state: true },
+    resumeCardsEmptyReason: { type: String, state: true },
+    resumeCardsLoading: { type: Boolean, state: true },
+    resumeSectionHidden: { type: Boolean, state: true },
     startersResolved: { type: Boolean, state: true },
     recentChats: { type: Array, state: true },
   };
@@ -256,6 +305,21 @@ export class AIWindow extends MozLitElement {
   #memoriesToggled = null;
   #visibilityChangeHandler;
   #abortController = null;
+
+  /**
+   * Context for a response awaiting its first displayed character, allowing
+   * that character to be associated with the request telemetry.
+   *
+   * @type {PendingResponseContext | null}
+   */
+  #pendingFirstCharacterContext = null;
+
+  /**
+   * Request awaiting its first visible action-log entry.
+   *
+   * @type {PendingResponseContext | null}
+   */
+  #pendingFirstActionLogContext = null;
 
   #starters = [];
   #starterPromptsAbortController = null;
@@ -285,6 +349,16 @@ export class AIWindow extends MozLitElement {
       this.memoriesConversationPref ||
       this.memoriesHistoryPref ||
       this.#hasMemories
+    );
+  }
+
+  // Falls back to the pref when there is no enrollment, which includes the
+  // window or two before the enrollment store finishes loading at startup.
+  get #resumeActivityEnabled() {
+    return (
+      lazy.NimbusFeatures[NIMBUS_FEATURE_SMART_WINDOW].getVariable(
+        NIMBUS_VARIABLE_RESUME_ACTIVITY
+      ) ?? true
     );
   }
 
@@ -476,17 +550,13 @@ export class AIWindow extends MozLitElement {
       PREF_AGENT_ENABLED,
       false
     );
-    // TODO Bug 2053495: remove with mistral release pref
     XPCOMUtils.defineLazyPreferenceGetter(
       this,
-      "mistralReleasePref",
-      PREF_MISTRAL_RELEASE,
+      "resumeCardsPref",
+      PREF_RESUME_CARDS,
       false,
-      () => this.#onMistralReleasePrefChanged()
+      () => this.requestUpdate()
     );
-    // defineLazyPreferenceGetter registers its pref observer on first read, so
-    // touch the value here to arm the onUpdate callback above.
-    void this.mistralReleasePref;
 
     this.userPrompt = "";
     this.#browser = null;
@@ -499,6 +569,10 @@ export class AIWindow extends MozLitElement {
     this.mode = this.#detectModeFromContext();
     this.showStarters = false;
     this.topSites = [];
+    this.resumeCards = [];
+    this.resumeCardsEmptyReason = null;
+    this.resumeCardsLoading = false;
+    this.resumeSectionHidden = lazy.ResumeActivity.isSectionHiddenForSession();
     this.startersResolved = false;
     this.recentChats = [];
     this.showFooter = this.mode === MODE.FULLPAGE;
@@ -643,7 +717,11 @@ export class AIWindow extends MozLitElement {
     );
     Services.prefs.addObserver(
       PREF_CUSTOM_ENDPOINT,
-      this.#onCustomEndpointPrefChanged
+      this.#onAvailableModelsChanged
+    );
+    Services.obs.addObserver(
+      this.#onAvailableModelsChanged,
+      lazy.MODELS_DATA_CHANGED_TOPIC
     );
 
     // AboutNewTab populates its Top Sites store asynchronously, so on a fresh
@@ -697,6 +775,11 @@ export class AIWindow extends MozLitElement {
    */
   get conversation() {
     return this.#conversation;
+  }
+
+  /** Whether the next message sent from this chat would use memories. */
+  get memoriesEnabled() {
+    return this.#memoriesToggled ?? this.#memoriesIconShown;
   }
 
   #registerSwapDocShellsListener(win) {
@@ -805,6 +888,18 @@ export class AIWindow extends MozLitElement {
     }
   }
 
+  // Show the suggestions above the input when the Smartbar is at the bottom
+  // of the window, so the list is not cut off. The Smartbar is at the bottom
+  // in sidebar mode, and in fullpage mode after a chat starts.
+  #updateSmartbarSuggestionsPosition() {
+    const isAtBottom =
+      this.mode === MODE.SIDEBAR || this.classList.contains("chat-active");
+    this.#smartbar?.setAttribute(
+      "suggestions-position",
+      isAtBottom ? "top" : "bottom"
+    );
+  }
+
   #setupWindowModeObserver() {
     this.#windowModeObserver = (subject, topic) => {
       if (topic === "ai-window-state-changed") {
@@ -849,6 +944,8 @@ export class AIWindow extends MozLitElement {
 
     this.#abortController?.abort();
     this.#abortController = null;
+    this.#pendingFirstCharacterContext = null;
+    this.#pendingFirstActionLogContext = null;
 
     // Clean up visibility change handler
     if (this.#visibilityChangeHandler) {
@@ -882,7 +979,11 @@ export class AIWindow extends MozLitElement {
     );
     Services.prefs.removeObserver(
       PREF_CUSTOM_ENDPOINT,
-      this.#onCustomEndpointPrefChanged
+      this.#onAvailableModelsChanged
+    );
+    Services.obs.removeObserver(
+      this.#onAvailableModelsChanged,
+      lazy.MODELS_DATA_CHANGED_TOPIC
     );
 
     // Clean up Top Sites store observer
@@ -969,16 +1070,23 @@ export class AIWindow extends MozLitElement {
    * Loads all available models.
    */
   async #loadAvailableModels() {
-    const allModels = await lazy.getAllModelsData();
+    const {
+      0: customModel,
+      [lazy.AUTO_MODEL_CHOICE_ID]: autoModel,
+      ...presetModels
+    } = await lazy.getAllModelsData();
 
-    // Only show custom model option if a custom endpoint has been configured
-    if (lazy.openAIEngine.hasCustomEndpoint()) {
-      this.availableModels = allModels;
-      return;
-    }
-    const { 0: _unusedCustom, ...presetModels } = allModels;
-    void _unusedCustom;
-    this.availableModels = presetModels;
+    this.availableModels = {
+      // Only show custom model option if a custom endpoint has been configured
+      ...(lazy.openAIEngine.hasCustomEndpoint() && { 0: customModel }),
+      // Without its Remote Settings routing record, Auto would send requests
+      // with the generic model.
+      ...(((lazy.isAutoModelEnabled() && autoModel.inferenceModel) ||
+        lazy.getCurrentModelChoiceId() === lazy.AUTO_MODEL_CHOICE_ID) && {
+        [lazy.AUTO_MODEL_CHOICE_ID]: autoModel,
+      }),
+      ...presetModels,
+    };
   }
 
   /**
@@ -1014,8 +1122,9 @@ export class AIWindow extends MozLitElement {
     });
   };
 
-  #onCustomEndpointPrefChanged = async () => {
+  #onAvailableModelsChanged = async () => {
     await this.#loadAvailableModels();
+    this.#dropUnavailableAutoOverride();
     const defaultModelChoiceId = lazy.getCurrentModelChoiceId();
     if (
       !this.#hasModelChoiceOverride &&
@@ -1027,22 +1136,22 @@ export class AIWindow extends MozLitElement {
     this.#updateSmartbarModels(this.#smartbar);
   };
 
-  // TODO Bug 2053495: remove with mistral release pref.
-  #onMistralReleasePrefChanged = async () => {
-    await lazy.refreshModelsDataCache();
-    await this.#loadAvailableModels();
-    // The model backing a choice can change across the flip, so re-resolve the
-    // current choice's model to keep selectedModelId valid; otherwise the select
-    // can't find the selected model and renders in a stale/blank state.
-    const defaultModelChoiceId = lazy.getCurrentModelChoiceId();
+  /**
+   * Ignores a tab's Auto override while Auto isn't offered, so the tab uses
+   * the default model.
+   */
+  #dropUnavailableAutoOverride() {
     if (
-      !this.#hasModelChoiceOverride &&
-      this.availableModels[defaultModelChoiceId]
+      !this.#hasModelChoiceOverride ||
+      this.#selectedModelChoiceId !== lazy.AUTO_MODEL_CHOICE_ID ||
+      !this.availableModels ||
+      lazy.AUTO_MODEL_CHOICE_ID in this.availableModels
     ) {
-      await this.#switchModel(defaultModelChoiceId, { isTabOverride: false });
+      return;
     }
-    this.#updateSmartbarModels(this.#smartbar);
-  };
+    this.#hasModelChoiceOverride = false;
+    this.#setModelChoice(lazy.getCurrentModelChoiceId());
+  }
 
   /**
    * Sets the selected model choice.
@@ -1067,7 +1176,9 @@ export class AIWindow extends MozLitElement {
     // next send, so pass the freshly-selected model explicitly here.
     if (this.#conversation?.messages.length) {
       await this.#conversation.loadSystemPrompt({
-        model: this.selectedModelId,
+        model:
+          this.availableModels?.[modelChoiceId]?.inferenceModel ??
+          this.selectedModelId,
       });
     }
 
@@ -1087,6 +1198,7 @@ export class AIWindow extends MozLitElement {
   restoreModelChoiceOverride(modelChoiceId) {
     this.#hasModelChoiceOverride = modelChoiceId !== null;
     this.#setModelChoice(modelChoiceId ?? lazy.getCurrentModelChoiceId());
+    this.#dropUnavailableAutoOverride();
     this.#updateSmartbarModels(this.#smartbar);
   }
 
@@ -1144,6 +1256,13 @@ export class AIWindow extends MozLitElement {
       this.#visibilityChangeHandler = () => {
         if (!doc.hidden && !this.#smartbar) {
           this.#getOrCreateSmartbar(doc);
+        }
+        // A preloaded tab's constructor can run before another tab's
+        // "Hide for now" click, capturing a stale value; re-read it once
+        // the tab is actually shown to the user.
+        if (!doc.hidden) {
+          this.resumeSectionHidden =
+            lazy.ResumeActivity.isSectionHiddenForSession();
         }
       };
       doc.addEventListener("visibilitychange", this.#visibilityChangeHandler, {
@@ -1265,6 +1384,7 @@ export class AIWindow extends MozLitElement {
     if (
       selectedTab !== this.#getCurrentTab() ||
       !this.isConnected ||
+      this.isGenerating ||
       this.#conversation?.messageCount
     ) {
       return;
@@ -1275,6 +1395,13 @@ export class AIWindow extends MozLitElement {
     // (preventing the pending inference promise chain from keeping the
     // window alive).
     this.#starterPromptsAbortController?.abort();
+    this.resumeCardsLoading = false;
+    if (this.#isSmartPageSidebar) {
+      this.#conversation.transientStarters = [];
+      this.#renderStarterPrompts([]);
+      return;
+    }
+
     const abortController = new AbortController();
     this.#starterPromptsAbortController = abortController;
 
@@ -1283,6 +1410,12 @@ export class AIWindow extends MozLitElement {
     }
 
     let starters = [];
+    // Cards render separately from the pills row, so once the pill fallback
+    // is gone (Bug 2077652), this path no longer needs to wait for resume
+    // content to merge into `starters` below - it can render as soon as
+    // `starters` is ready.
+    const rendersCardsIndependently =
+      this.mode === MODE.FULLPAGE && this.resumeCardsPref;
     try {
       const gBrowser = window.browsingContext?.topChromeWindow.gBrowser;
       const tabCount = gBrowser?.tabs.length || 0;
@@ -1318,7 +1451,7 @@ export class AIWindow extends MozLitElement {
               2,
               memoriesEnabled,
               this.conversationId,
-              this.#starterPromptsAbortController.signal
+              abortController.signal
             )
             .catch(e => {
               lazy.log.error(
@@ -1331,8 +1464,11 @@ export class AIWindow extends MozLitElement {
       }
 
       let resumeStartersPromise = null;
+      let resumeCardsPromise = null;
       const shouldLoadResumeStarters =
-        this.mode === MODE.FULLPAGE && this.#canLoadResumeStarters;
+        this.mode === MODE.FULLPAGE &&
+        this.#canLoadResumeStarters &&
+        this.#resumeActivityEnabled;
 
       if (shouldLoadResumeStarters) {
         this.#canLoadResumeStarters = false;
@@ -1341,16 +1477,24 @@ export class AIWindow extends MozLitElement {
         await this.#refreshHasMemories();
 
         if (this.#resumeActivityMemoriesEnabled) {
-          resumeStartersPromise =
-            lazy.generateResumeActivityConversationStarters();
+          const resumeActivitiesPromise =
+            lazy.JourneyManager.suggestJourneysToResume();
 
-          // Reveal all slots together once merged below - showing static
-          // starters early would risk a pill's text swapping later.
-          this.#renderStarterPrompts(
-            Array(MAX_PILL_COUNT).fill({ type: "skeleton" }),
-            true,
-            false
-          );
+          if (this.resumeCardsPref) {
+            resumeCardsPromise = this.#loadResumeCards(
+              resumeActivitiesPromise,
+              abortController.signal
+            );
+          } else {
+            resumeStartersPromise = resumeActivitiesPromise;
+            // Reveal all slots together once merged below - showing static
+            // starters early would risk a pill's text swapping later.
+            this.#renderStarterPrompts(
+              Array(MAX_PILL_COUNT).fill({ type: "skeleton" }),
+              true,
+              false
+            );
+          }
         }
       }
 
@@ -1363,6 +1507,13 @@ export class AIWindow extends MozLitElement {
           lazy.log.error("[Prompts] Failed to load initial starters:", e);
           return [];
         });
+
+      // Cards render separately, so static starters don't need to wait.
+      // TODO Bug 2077652: remove the pill fallback and final render.
+      if (rendersCardsIndependently && !abortController.signal.aborted) {
+        this.#conversation.transientStarters = starters;
+        this.#renderStarterPrompts(starters);
+      }
 
       if (this.mode === MODE.SIDEBAR && gBrowser) {
         if (sidebarStartersPromise) {
@@ -1389,47 +1540,128 @@ export class AIWindow extends MozLitElement {
         if (sidebarStarters?.length) {
           starters = sidebarStarters;
         }
+      } else if (resumeCardsPromise) {
+        await resumeCardsPromise;
       } else if (resumeStartersPromise) {
-        const resumeStarters = this.#resumeActivitiesToStarterPrompts(
-          await resumeStartersPromise
-        ).slice(0, MAX_RESUME_PILLS_DISPLAYED);
+        const rawResumeActivities = await resumeStartersPromise;
 
-        if (selectedTab === this.#getCurrentTab()) {
+        if (abortController.signal.aborted) {
+          this.resumeCardsLoading = false;
+          return;
+        }
+
+        const resumeActivities =
+          this.#applyResumeActivities(rawResumeActivities);
+        this.resumeCardsLoading = false;
+
+        // The temporary pref replaces resume pills with cards.
+        if (!this.resumeCardsPref && selectedTab === this.#getCurrentTab()) {
+          const resumeStarters = this.#resumeActivitiesToStarterPrompts(
+            resumeActivities
+          ).slice(0, MAX_RESUME_PILLS_DISPLAYED);
           starters = [...resumeStarters, ...starters].slice(0, MAX_PILL_COUNT);
         }
       }
     } catch (e) {
       lazy.log.error("[Prompts] Failed to load initial starters:", e);
+      this.resumeCardsLoading = false;
     }
 
-    this.#starterPromptsAbortController = null;
-    if (!abortController.signal.aborted) {
+    if (this.#starterPromptsAbortController === abortController) {
+      this.#starterPromptsAbortController = null;
+    }
+    if (!rendersCardsIndependently && !abortController.signal.aborted) {
       this.#conversation.transientStarters = starters;
       this.#renderStarterPrompts(starters);
     }
   }
 
-  #resumeActivitiesToStarterPrompts(resumeActivities) {
-    return resumeActivities.flatMap(({ memory, content }) => {
-      if (
-        !content.headline.trim() ||
-        lazy.isResumeActivityMemoryDismissed(memory.id)
-      ) {
-        return [];
+  async #loadResumeCards(resumeActivitiesPromise, signal) {
+    const loadingTimer = setTimeout(() => {
+      if (!signal.aborted) {
+        this.resumeCardsLoading = true;
       }
+    }, RESUME_CARDS_LOADING_DELAY_MS);
 
-      return [
-        {
-          text: content.headline,
-          type: "resume",
-          previewIcons: content.previewTabs.map(({ url }) => ({
-            iconSrc: `page-icon:${url}`,
-          })),
-          memory,
-          content,
-        },
-      ];
-    });
+    try {
+      const resumeActivities = await resumeActivitiesPromise;
+      if (!signal.aborted) {
+        this.#applyResumeActivities(resumeActivities);
+      }
+    } catch (e) {
+      if (!signal.aborted) {
+        lazy.log.error("[Prompts] Failed to load resume cards:", e);
+      }
+    } finally {
+      clearTimeout(loadingTimer);
+      if (!signal.aborted) {
+        this.resumeCardsLoading = false;
+      }
+    }
+  }
+
+  #hasValidHeadline({ content }) {
+    return !!content.headline.trim();
+  }
+
+  /**
+   * Updates resume cards and empty state from valid, undismissed activities.
+   * Real cards clear any previous empty-state hide.
+   *
+   * @param {Array<object>} rawResumeActivities - Unfiltered resume activities
+   * @returns {Array<object>} The valid, undismissed resume activities
+   */
+  #applyResumeActivities(rawResumeActivities) {
+    const validResumeActivities = rawResumeActivities.filter(activity =>
+      this.#hasValidHeadline(activity)
+    );
+    const resumeActivities = validResumeActivities.filter(
+      ({ memory }) => !lazy.ResumeActivity.isMemoryDismissed(memory.id)
+    );
+
+    if (!validResumeActivities.length) {
+      this.resumeCardsEmptyReason = RESUME_SECTION_EMPTY_REASON.NO_SUGGESTIONS;
+    } else if (!resumeActivities.length) {
+      this.resumeCardsEmptyReason = RESUME_SECTION_EMPTY_REASON.ALL_DISMISSED;
+    } else {
+      this.resumeCardsEmptyReason = null;
+    }
+
+    // TODO Bug 2077652: this is already the permanent path; drop the pill
+    // fallback in the caller once cards ship for real (see the other
+    // Bug 2077652 TODO there, on the early starters render).
+    this.resumeCards = resumeActivities
+      .slice(0, MAX_RESUME_CARDS_DISPLAYED)
+      .map((card, rank) => ({ ...card, rank }));
+    if (this.resumeCards.length) {
+      lazy.ResumeActivity.clearSectionHiddenForSession();
+      this.resumeSectionHidden = false;
+    }
+
+    return resumeActivities;
+  }
+
+  #resumeActivitiesToStarterPrompts(resumeActivities) {
+    return resumeActivities.map(({ memory, content }) => ({
+      text: content.headline,
+      type: "resume",
+      previewIcons: content.previewTabs.map(({ url }) => ({
+        iconSrc: `page-icon:${url}`,
+      })),
+      memory,
+      content,
+    }));
+  }
+
+  get #isSmartPageSidebar() {
+    if (this.mode !== MODE.SIDEBAR) {
+      return false;
+    }
+
+    const currentURL = URL.parse(
+      this.#getCurrentTab()?.linkedBrowser.currentURI.spec ?? ""
+    );
+    return isSmartPageURL(currentURL);
   }
 
   /**
@@ -1451,7 +1683,9 @@ export class AIWindow extends MozLitElement {
       return;
     }
 
-    this.#starters = this.#conversation?.messages?.length ? [] : starters;
+    const skipConvoStarters =
+      this.#conversation?.messages?.length || this.#isSmartPageSidebar;
+    this.#starters = skipConvoStarters ? [] : starters;
     this.showStarters = !!this.#starters.length;
 
     // Gate Top Sites on starter resolution so the prompts row and Top Sites
@@ -1549,6 +1783,137 @@ export class AIWindow extends MozLitElement {
   };
 
   /**
+   * Returns the shared values the resume section records with its Glean
+   * events. Resume cards only show on the fullpage new tab before a chat
+   * starts, thus location === "fullpage" and message_seq === 0.
+   * They're still read here so an unexpected value shows up as a bug.
+   *
+   * Passing a function instead of an object keeps the section from
+   * re-rendering on every ai-window render.
+   *
+   * @returns {{chat_id: string, location: string, message_seq: number}}
+   */
+  #getResumeTelemetryContext = () => ({
+    chat_id: this.conversationId,
+    location: this.mode,
+    message_seq: this.#conversation?.messageCount ?? 0,
+  });
+
+  /**
+   * Hides the resume section for the rest of the browser session.
+   *
+   * @private
+   */
+  #handleResumeSectionHide = () => {
+    lazy.ResumeActivity.hideSectionForSession();
+    this.resumeSectionHidden = true;
+  };
+
+  /**
+   * Handles a resume card's "More" menu selection.
+   *
+   * @param {CustomEvent} event - The menu-item-selected event
+   * @private
+   */
+  #handleResumeCardMenuItemSelected = event => {
+    const { journeyId, itemId } = event.detail;
+    switch (itemId) {
+      case "open_tabs":
+        this.#handleResumeCardOpenTabs(journeyId).catch(e =>
+          lazy.log.error("[ResumeCard] Failed to open tabs:", e)
+        );
+        break;
+
+      case "snooze":
+        this.#snoozeResumeCard(journeyId).catch(e =>
+          lazy.log.error("[ResumeCard] Failed to snooze:", e)
+        );
+        break;
+    }
+  };
+
+  /**
+   * Handles a resume card's close button by permanently dismissing the card.
+   *
+   * @param {CustomEvent} event - The dismiss event
+   * @private
+   */
+  #handleResumeCardDismiss = event => {
+    this.#dismissResumeCard(event.detail.journeyId).catch(e =>
+      lazy.log.error("[ResumeCard] Failed to dismiss:", e)
+    );
+  };
+
+  /**
+   * Snoozes a resume card for 24 hours.
+   *
+   * @param {string} journeyId - The resume card's journey/memory id
+   */
+  async #snoozeResumeCard(journeyId) {
+    const card = this.resumeCards.find(({ memory }) => memory.id === journeyId);
+    if (!card) {
+      return;
+    }
+
+    const snoozed = await lazy.JourneyManager.dismissUntil(
+      card,
+      Date.now() + RESUME_CARD_SNOOZE_DURATION_MS
+    );
+    if (!snoozed) {
+      throw new Error(`No stored journey found for ${journeyId}`);
+    }
+    this.#removeResumeCard(journeyId);
+  }
+
+  /**
+   * Permanently dismisses a resume card.
+   *
+   * @param {string} journeyId - The resume card's journey/memory id
+   */
+  async #dismissResumeCard(journeyId) {
+    const card = this.resumeCards.find(({ memory }) => memory.id === journeyId);
+    if (!card) {
+      return;
+    }
+
+    const dismissed = await lazy.JourneyManager.dismiss(card);
+    if (!dismissed) {
+      throw new Error(`No stored journey found for ${journeyId}`);
+    }
+    this.#removeResumeCard(journeyId);
+  }
+
+  #removeResumeCard(journeyId) {
+    this.resumeCards = this.resumeCards.filter(
+      ({ memory }) => memory.id !== journeyId
+    );
+    if (!this.resumeCards.length) {
+      this.resumeCardsEmptyReason = RESUME_SECTION_EMPTY_REASON.ALL_DISMISSED;
+    }
+  }
+
+  /**
+   * Opens a resume card's preview tabs as a group without the current
+   * Smart Window tab, or switches to the preview tab if there's only one.
+   *
+   * @param {string} journeyId - The resume card's journey/memory id
+   */
+  async #handleResumeCardOpenTabs(journeyId) {
+    const card = this.resumeCards.find(({ memory }) => memory.id === journeyId);
+    const previewTabs = card?.content.previewTabs;
+    const win = this.#topChromeWindow;
+    if (!previewTabs?.length || !win) {
+      return;
+    }
+
+    await lazy.ToolUI.openOrGroupTabs({
+      tabs: previewTabs,
+      window: win,
+      label: formatResumeTabGroupLabel(card.content.headline),
+    });
+  }
+
+  /**
    * Helper method to get or create the smartbar element
    *
    * @param {Document} doc - The document
@@ -1573,7 +1938,7 @@ export class AIWindow extends MozLitElement {
         "smartbar-initialized",
         () => {
           this.#resolveSmartbarReady();
-          this.#setupSmartbarFocus(smartbar);
+          smartbar.focus();
           this.#observeSmartbarHeight();
           this.#updateSmartbarModels(smartbar);
         },
@@ -1585,12 +1950,6 @@ export class AIWindow extends MozLitElement {
       smartbarWrapper.appendChild(smartbar);
       this.renderRoot.querySelector("#smartbar-slot").append(smartbarWrapper);
 
-      // Always show the list of suggestions above input in sidebar mode and
-      // below when in fullpage mode.
-      smartbar.setAttribute(
-        "suggestions-position",
-        this.mode === MODE.SIDEBAR ? "top" : "bottom"
-      );
       smartbar.isSidebarMode = this.mode == MODE.SIDEBAR;
 
       smartbar.addEventListener("input", this.#handleSmartbarInput);
@@ -1604,6 +1963,7 @@ export class AIWindow extends MozLitElement {
       );
     }
     this.#smartbar = smartbar;
+    this.#updateSmartbarSuggestionsPosition();
     this.#memoriesButton = smartbar.querySelector("memories-icon-button");
     this.syncSmartbarMemoriesStateFromConversation();
 
@@ -1648,28 +2008,6 @@ export class AIWindow extends MozLitElement {
       },
     });
   };
-
-  #setupSmartbarFocus(smartbar) {
-    let hasAutoFocused = false;
-    let isMouseClick = false;
-
-    smartbar.addEventListener("mousedown", () => {
-      isMouseClick = true;
-      smartbar.toggleAttribute("suppress-focus-border", true);
-    });
-
-    smartbar.inputField.addEventListener("focus", () => {
-      if (!hasAutoFocused) {
-        smartbar.toggleAttribute("suppress-focus-border", true);
-        hasAutoFocused = true;
-      } else if (!isMouseClick) {
-        smartbar.removeAttribute("suppress-focus-border");
-      }
-      isMouseClick = false;
-    });
-
-    smartbar.focus();
-  }
 
   #observeSmartbarHeight() {
     const updateSmartbarHeight = () => {
@@ -1730,16 +2068,12 @@ export class AIWindow extends MozLitElement {
     }
     this.#abortController.abort();
     this.isGenerating = false;
-    const lastAssistant = this.#conversation?.messages
-      ?.filter(
-        m => m.role == lazy.MESSAGE_ROLE.ASSISTANT && m?.content?.type == "text"
-      )
-      .at(-1);
+    const messageToMarkComplete = this.#conversation?.getCurrentReplyMessage();
     this.#dispatchMessageToChatContent({
       role: "assistant-message-complete",
-      content: { id: lastAssistant?.id },
+      content: { id: messageToMarkComplete?.id },
       historyResults: this.#conversation?.getHistoryResultsSnapshot() ?? [],
-      citations: lastAssistant?.citations ?? [],
+      citations: messageToMarkComplete?.citations ?? [],
     });
   };
 
@@ -1780,6 +2114,12 @@ export class AIWindow extends MozLitElement {
         ? this.#calculateCurrentMentions(contextMentions)
         : null;
     this.#smartbar.clearSmartbarInput();
+    // clearSmartbarInput() doesn't fire an input event, so explicitly clear the
+    // persisted draft to prevent committed text from reappearing on navigation.
+    this.#dispatchChromeEvent(
+      "ai-window:smartbar-input",
+      this.#getAIWindowEventOptions(lazy.EMPTY_SMARTBAR_INPUT_STATE, true)
+    );
 
     if (action === ACTION.CHAT) {
       if (
@@ -1793,11 +2133,12 @@ export class AIWindow extends MozLitElement {
         })
       ) {
         // This command renders the monitor chat UI, so switch to the chat
-        // layout as if communication has started
-        if (
-          this.mode === MODE.FULLPAGE &&
-          !this.classList.contains("chat-active")
-        ) {
+        // layout as if communication has started. This must run in every mode
+        // (matching the regular chat path in #generatePrompt), not just
+        // fullpage: in the sidebar it is what applies chat-active and lets
+        // #updateBrowserTabbable put the chat browser hosting the card back in
+        // the tab order, so keyboard users can reach the task-creation form.
+        if (!this.classList.contains("chat-active")) {
           this.#initActiveChatlayout();
         }
         return;
@@ -1810,7 +2151,7 @@ export class AIWindow extends MozLitElement {
       }
       this.submitChatMessage({
         text: value,
-        contextMentions: mergedMentions,
+        contextMentions: this.#withTabGroupMembers(mergedMentions),
         contextPageUrl,
         detectedIntent,
         submitType,
@@ -1853,36 +2194,148 @@ export class AIWindow extends MozLitElement {
 
   /**
    * Merges "+" button chip mentions with inline "@" mentions, deduplicating
-   * by URL, and returns the combined list plus the full set of URLs.
+   * by mention key and returns the combined list as well as the
+   * mentioned URLs.
    *
    * @param {ContextWebsite[]} contextMentions - Chip mentions from the smartbar
    * @returns {{mergedMentions: ContextWebsite[], allUrls: Set<string>, inlineMentions: Array}}
    */
   #calculateCurrentMentions(contextMentions) {
-    const contextUrls = new Set();
+    const seenKeys = new Set();
+    const allUrls = new Set();
     for (const mention of contextMentions) {
+      const key = lazy.getContextMentionKey(mention);
+      if (key) {
+        seenKeys.add(key);
+      }
       if (mention.url) {
-        contextUrls.add(mention.url);
+        allUrls.add(mention.url);
       }
     }
 
     const inlineMentions = this.#getInlineMentions();
     const atMentions = [];
     for (const mention of inlineMentions) {
-      if (mention.id && !contextUrls.has(mention.id)) {
-        atMentions.push({
-          type: mention.type,
-          url: mention.id,
-          label: mention.label,
-          iconSrc: lazy.UrlbarShared.getIconForUrl(mention.id),
-        });
-        contextUrls.add(mention.id);
+      if (!mention.id || seenKeys.has(mention.id)) {
+        continue;
       }
+      seenKeys.add(mention.id);
+
+      const groupId = lazy.parseTabGroupMentionId(mention.id);
+      if (groupId) {
+        atMentions.push({
+          type: lazy.CONTEXT_MENTION_TYPE.TAB_GROUP,
+          groupId,
+          label: mention.label,
+          color: this.#getTabGroupColor(groupId),
+        });
+        continue;
+      }
+
+      atMentions.push({
+        type: mention.type,
+        url: mention.id,
+        label: mention.label,
+        iconSrc: lazy.UrlbarShared.getIconForUrl(mention.id),
+      });
+      allUrls.add(mention.id);
     }
 
     const mergedMentions = [...contextMentions, ...atMentions];
 
-    return { mergedMentions, allUrls: contextUrls, inlineMentions };
+    return { mergedMentions, allUrls, inlineMentions };
+  }
+
+  /**
+   * Expands the mentioned tab groups and records the members as seen.
+   *
+   * @param {ContextWebsite[]} mentions
+   * @returns {ContextWebsite[]} The mentions with members appended.
+   */
+  #withTabGroupMembers(mentions) {
+    const tabGroupMembers = this.#expandTabGroupMentions(mentions);
+    if (tabGroupMembers.length) {
+      this.#conversation?.addSeenUrls(tabGroupMembers.map(({ url }) => url));
+    }
+    return [...mentions, ...tabGroupMembers];
+  }
+
+  /**
+   * @param {ContextWebsite[]} mentions
+   * @returns {ContextWebsite[]} The members of the mentioned tab group.
+   */
+  #expandTabGroupMentions(mentions) {
+    const seen = new Set(mentions.map(lazy.getContextMentionKey));
+    const tabGroupMembers = [];
+    for (const mention of mentions) {
+      if (mention.type != lazy.CONTEXT_MENTION_TYPE.TAB_GROUP) {
+        continue;
+      }
+      const tabsRemaining = lazy.MAX_TAB_GROUP_MEMBERS - tabGroupMembers.length;
+      if (!tabsRemaining) {
+        break;
+      }
+      for (const tabGroupMember of this.#getTabGroupMembers(
+        mention.groupId,
+        tabsRemaining
+      )) {
+        const key = lazy.getContextMentionKey(tabGroupMember);
+        if (!seen.has(key)) {
+          seen.add(key);
+          tabGroupMembers.push(tabGroupMember);
+        }
+      }
+    }
+    return tabGroupMembers;
+  }
+
+  /**
+   * Get tab groups of the current window.
+   *
+   * @param {string} groupId
+   * @returns {MozTabbrowserTabGroup|undefined} The open tab group
+   */
+  #getTabGroup(groupId) {
+    return this.#topChromeWindow.gBrowser.tabGroups.find(
+      group => group.id === groupId
+    );
+  }
+
+  /**
+   * @param {string} groupId
+   * @returns {TabGroupColor|undefined} Color of the open tab group
+   */
+  #getTabGroupColor(groupId) {
+    return this.#getTabGroup(groupId)?.color;
+  }
+
+  /**
+   * @param {string} groupId
+   * @param {number} limit - Max number of members to return
+   * @returns {ContextWebsite[]} The members of the tab group the model may see.
+   */
+  #getTabGroupMembers(groupId, limit) {
+    const group = this.#getTabGroup(groupId);
+    const visibleGroup =
+      group &&
+      lazy.tabManagementService.getTabGroupById({
+        groupId,
+        window: this.#topChromeWindow,
+      });
+    if (!visibleGroup) {
+      return [];
+    }
+    const tabGroupLabels = new Map(
+      group.tabs.map(tab => [tab.linkedBrowser?.currentURI?.spec, tab.label])
+    );
+    return visibleGroup.tabs.slice(0, limit).map(({ url }) => ({
+      type: lazy.CONTEXT_MENTION_TYPE.TAB,
+      url,
+      label: tabGroupLabels.get(url) || url,
+      iconSrc: lazy.UrlbarShared.getIconForUrl(url),
+      groupId: visibleGroup.id,
+      groupLabel: visibleGroup.label,
+    }));
   }
 
   /**
@@ -1916,6 +2369,12 @@ export class AIWindow extends MozLitElement {
    *   the conversation's existing system prompt instead of reloading it.
    * @param {object} [options.assistantToolUIData] - Tool UI attached to the
    *   assistant message so it renders alongside the streamed response.
+   * @param {string} [options.aitabSource] - Where an AI Tab page was requested
+   *   from (tab_list, tab_group or fxms), for telemetry.
+   * @param {boolean} [options.untrustedInput=false] - Whether `text` includes
+   *   untrusted content, e.g. text selected on a web page.
+   * @param {boolean} [options.privateData=false] - Whether `text` includes
+   *   private data, e.g. content from the user's tabs.
    */
   submitChatMessage({
     text,
@@ -1928,6 +2387,9 @@ export class AIWindow extends MozLitElement {
     skipPromptGeneration = false,
     skipSystemPromptRefresh = false,
     assistantToolUIData,
+    aitabSource = null,
+    untrustedInput = false,
+    privateData = false,
   }) {
     const trimmed = String(text ?? "").trim();
     if (!trimmed) {
@@ -1950,11 +2412,20 @@ export class AIWindow extends MozLitElement {
       message_seq: this.conversationMessageCount,
       model: this.modelName,
       submit_type: submitType,
-      tabs: contextMentions.length,
+      tabs: contextMentions.filter(member => !lazy.isTabGroupMember(member))
+        .length,
+      auth_provider: lazy.AuthProvider.currentProviderName ?? undefined,
     });
 
     if (this.#conversation) {
       this.#conversation.lastSubmitType = submitType;
+      this.#conversation.aitabSource = aitabSource;
+      if (untrustedInput) {
+        this.#conversation.securityProperties.setUntrustedInput();
+      }
+      if (privateData) {
+        this.#conversation.securityProperties.setPrivateData();
+      }
     }
 
     this.#recordChatInteraction();
@@ -1965,10 +2436,6 @@ export class AIWindow extends MozLitElement {
       skipSystemPromptRefresh,
       assistantToolUIData,
     });
-    this.#dispatchChromeEvent(
-      "ai-window:smartbar-input",
-      this.#getAIWindowEventOptions(lazy.EMPTY_SMARTBAR_INPUT_STATE, true)
-    );
   }
 
   #handleMemoriesToggle = async event => {
@@ -2037,6 +2504,28 @@ export class AIWindow extends MozLitElement {
   }
 
   /**
+   * Handles a resume card's click (whether on the card itself or its
+   * Resume button): resumes the chat conversation the card belongs to and
+   * attaches an open-tabs confirmation card built from its preview tabs.
+   *
+   * @param {CustomEvent} event - The resume event
+   * @private
+   */
+  #handleResumeCardResume = event => {
+    const { journeyId } = event.detail;
+    const card = this.resumeCards.find(({ memory }) => memory.id === journeyId);
+    if (!card) {
+      return;
+    }
+
+    this.#handleResumePromptSelected({
+      memory: card.memory,
+      content: card.content,
+      text: card.content.headline,
+    });
+  };
+
+  /**
    * Dismisses the memory for the session and removes its pill from this tab.
    *
    * @param {CustomEvent} event - The prompt-dismissed event
@@ -2044,7 +2533,7 @@ export class AIWindow extends MozLitElement {
    */
   #handlePromptDismissed = event => {
     const { memory } = event.detail;
-    lazy.dismissResumeActivityMemory(memory.id);
+    lazy.ResumeActivity.dismissMemory(memory.id);
 
     const remaining = this.#conversation.transientStarters.filter(
       starter => starter.memory?.id !== memory.id
@@ -2070,17 +2559,23 @@ export class AIWindow extends MozLitElement {
   async #generateResumeActivityConversation(resumePrompt) {
     const conversationAtClick = this.#conversation;
     let conversation = null;
+    // Only the memory-driven builder composes a bespoke system prompt that has
+    // to survive the request; the plain fallback leaves the system prompt to
+    // #fetchAIResponse, which builds it for the model it resolves.
+    let hasBespokeSystemPrompt = false;
     this.#isGeneratingResumeActivityConversation = true;
     try {
       if (this.#resumeActivityMemoriesEnabled) {
         try {
-          conversation = await lazy.constructConversationToResumeActivity(
-            {
-              memory: resumePrompt.memory,
-              content: resumePrompt.content,
-            },
-            conversationAtClick?.id
-          );
+          conversation =
+            await lazy.JourneyManager.constructConversationToResumeJourney(
+              {
+                memory: resumePrompt.memory,
+                content: resumePrompt.content,
+              },
+              conversationAtClick?.id
+            );
+          hasBespokeSystemPrompt = !!conversation;
         } catch (e) {
           lazy.log.error(
             "[Prompts] Failed to create resume-activity conversation:",
@@ -2123,13 +2618,8 @@ export class AIWindow extends MozLitElement {
         checked: false,
       })
     );
-    const strippedHeadline =
-      resumePrompt.text.replace(RESUME_HEADLINE_PREFIX_RE, "").trim() ||
-      resumePrompt.text.trim();
-
-    // The conversation was built with its own bespoke system prompt and its
-    // user turn already appended, so the request only needs real-time context
-    // injected before it goes out.
+    // The conversation was built with its user turn already appended, so the
+    // request only needs real-time context injected before it goes out.
     const userMessage = conversation.messages.at(-1);
     await conversation.injectRealTimeContext(userMessage, {});
     this.openConversation(conversation);
@@ -2137,16 +2627,14 @@ export class AIWindow extends MozLitElement {
       text: userMessage?.content?.body ?? resumePrompt.content.headline,
       submitType: "resume",
       skipPromptGeneration: true,
-      skipSystemPromptRefresh: true,
+      skipSystemPromptRefresh: hasBespokeSystemPrompt,
       assistantToolUIData: {
         uiType: "tab-group-confirmation",
         toolCallId: `resume-activity-${resumePrompt.memory.id}`,
         isResumeActivity: true,
         properties: {
           actionType: "open_tabs",
-          tabGroupLabel:
-            strippedHeadline.charAt(0).toUpperCase() +
-            strippedHeadline.slice(1),
+          tabGroupLabel: formatResumeTabGroupLabel(resumePrompt.text),
           tabs,
         },
       },
@@ -2158,6 +2646,10 @@ export class AIWindow extends MozLitElement {
    * no memory content in the system prompt - used when memories are
    * toggled off, or as a fallback if the memory-driven builder fails.
    *
+   * The engine is left for #fetchAIResponse to build, so the system prompt
+   * loaded here is a placeholder that keeps the system message ahead of the
+   * user turn; #fetchAIResponse rewrites it for the model it resolves.
+   *
    * @param {object} resumePrompt
    * @param {string} [conversationId] - Id to reuse for the new conversation,
    *   so telemetry keeps the chat_id of the conversation the pill was clicked
@@ -2165,16 +2657,10 @@ export class AIWindow extends MozLitElement {
    * @returns {Promise<ChatConversation>}
    */
   async #buildPlainResumeConversation(resumePrompt, conversationId) {
-    const { engine, parameters } = await lazy.buildEngineForFeature(
-      lazy.MODEL_FEATURES.CHAT,
-      { flowId: null, modelChoiceIdOverride: this.#selectedModelChoiceId }
-    );
     const conversation = new lazy.ChatConversation({
       ...(conversationId ? { id: conversationId } : {}),
       title: resumePrompt.content.headline,
     });
-    conversation.engine = engine;
-    conversation.parameters = parameters;
     await conversation.loadSystemPrompt();
     conversation.addUserMessage(resumePrompt.content.headline);
     conversation.securityProperties.setPrivateData();
@@ -2241,10 +2727,11 @@ export class AIWindow extends MozLitElement {
     const { pageUrl: contextPageUrl, contextWebsites } =
       this.#smartbar.getCurrentContextData();
 
+    const mentions = contextMentionsOverride ?? contextWebsites;
     const submitType = starter ? "starter" : "follow-up";
     this.submitChatMessage({
       text,
-      contextMentions: contextMentionsOverride ?? contextWebsites,
+      contextMentions: this.#withTabGroupMembers(mentions),
       contextPageUrl,
       submitType,
     });
@@ -2267,7 +2754,7 @@ export class AIWindow extends MozLitElement {
    */
   #createUserRoleOpts(contextMentions) {
     return new lazy.UserRoleOpts({
-      memoriesEnabled: this.#memoriesToggled ?? this.#memoriesIconShown,
+      memoriesEnabled: this.memoriesEnabled,
       memoriesFlagSource:
         this.#memoriesToggled == null
           ? lazy.MEMORIES_FLAG_SOURCE.GLOBAL
@@ -2341,6 +2828,7 @@ export class AIWindow extends MozLitElement {
   #resetConversationState() {
     this.classList.remove("chat-active");
     this.#updateBrowserTabbable();
+    this.#updateSmartbarSuggestionsPosition();
     this.#hostBrowser?.setAttribute(
       "data-conversation-id",
       this.#conversation.id
@@ -2352,6 +2840,7 @@ export class AIWindow extends MozLitElement {
     if (isActive) {
       this.classList.add("chat-active");
       this.#updateBrowserTabbable();
+      this.#updateSmartbarSuggestionsPosition();
       this.#smartbar?.suppressStartQuery({ permanent: true });
       this.#smartbar?.view.close();
       if (this.#smartbar?.inputField) {
@@ -2362,6 +2851,7 @@ export class AIWindow extends MozLitElement {
 
     this.classList.remove("chat-active");
     this.#updateBrowserTabbable();
+    this.#updateSmartbarSuggestionsPosition();
     this.#smartbar?.unsuppressStartQuery();
     if (this.#smartbar?.inputField) {
       this.#smartbar.inputField.showPlaceholderAnimation =
@@ -2434,6 +2924,8 @@ export class AIWindow extends MozLitElement {
     this.#setBrowserContainerActiveState(true);
 
     this.#abortController?.abort();
+    this.#pendingFirstCharacterContext = null;
+    this.#pendingFirstActionLogContext = null;
     this.#abortController = new AbortController();
     const { signal } = this.#abortController;
     const stopWatchingTabClose =
@@ -2442,6 +2934,8 @@ export class AIWindow extends MozLitElement {
     this.isGenerating = true;
 
     const requestStart = ChromeUtils.now();
+    let assistantMessage;
+    let turnContext;
     let firstTokenTime = null;
     const onUpdate = (_e, message) => {
       if (message.role !== lazy.MESSAGE_ROLE.ASSISTANT) {
@@ -2461,7 +2955,7 @@ export class AIWindow extends MozLitElement {
       // Kicked off before the engine and prompt work, which it has no data
       // dependency on, so a cold or expired token doesn't add a round-trip
       // between the user hitting send and the request going out.
-      const fxAccountTokenPromise = lazy.openAIEngine.getFxAccountToken();
+      const tokenPromise = lazy.AuthProvider.getToken();
 
       const { engine, parameters } = await lazy.buildEngineForFeature(
         lazy.MODEL_FEATURES.CHAT,
@@ -2490,26 +2984,66 @@ export class AIWindow extends MozLitElement {
           skipUserDispatch
         );
 
-        conversation.addAssistantMessage("text", "");
+        assistantMessage = conversation.addAssistantMessage("text", "");
 
         this.#sendModelRequestTelemetryEvent();
       } else if (ensureAssistantResponse) {
         // The user turn is already in the conversation, so generatePrompt is
         // skipped; add the empty assistant message receiveResponse streams into.
-        const assistantMessage = conversation.addAssistantMessage("text", "");
+        assistantMessage = conversation.addAssistantMessage("text", "");
         if (assistantToolUIData) {
           assistantMessage.toolUIData = assistantToolUIData;
         }
         this.#sendModelRequestTelemetryEvent();
       }
 
-      await lazy.Chat.fetchWithHistory({
+      if (assistantMessage && !isRetry && !signal.aborted) {
+        const { messageCount } = this.#getConversationLastMessageAndCount(
+          lazy.MESSAGE_ROLE.ASSISTANT,
+          conversation
+        );
+        const context = conversation.compactChatCompletions();
+
+        this.#pendingFirstCharacterContext = {
+          turnIndex: assistantMessage.turnIndex,
+          contextMessageCount: context.length,
+          contextLength: JSON.stringify(context).length,
+          conversationId: conversation.id,
+          requestId: assistantMessage.parentMessageId,
+          messageSeq: messageCount,
+          startedAt: requestStart,
+          location: this.mode === MODE.FULLPAGE ? "home" : MODE.SIDEBAR,
+          model: engine.model,
+        };
+        this.#pendingFirstActionLogContext = this.#pendingFirstCharacterContext;
+        turnContext = this.#pendingFirstCharacterContext;
+      }
+
+      const turnResult = await lazy.Chat.fetchWithHistory({
         conversation,
         browsingContext,
         mode: this.mode,
         signal,
-        fxAccountTokenPromise,
+        tokenPromise,
       });
+
+      if (turnResult && turnContext && !signal.aborted) {
+        Glean.smartWindow.timeToTurnComplete.record({
+          location: turnContext.location,
+          chat_id: turnContext.conversationId,
+          message_seq: turnContext.messageSeq,
+          request_id: turnContext.requestId,
+          model: turnContext.model,
+          turn_index: turnContext.turnIndex,
+          context_message_count: turnContext.contextMessageCount,
+          context_length: turnContext.contextLength,
+          duration: Math.round(ChromeUtils.now() - turnContext.startedAt),
+          tool_call_count: turnResult.toolCallCount,
+          ...(turnResult.outputTokens !== null && {
+            output_tokens: turnResult.outputTokens,
+          }),
+        });
+      }
 
       ChromeUtils.addProfilerMarker(
         "SmartWindow",
@@ -2578,6 +3112,7 @@ export class AIWindow extends MozLitElement {
       );
     }
     if (changedProps.has("availableModels")) {
+      this.#dropUnavailableAutoOverride();
       this.#setModelChoice(this.#selectedModelChoiceId);
       if (this.#smartbar) {
         this.#updateSmartbarModels(this.#smartbar);
@@ -2640,19 +3175,82 @@ export class AIWindow extends MozLitElement {
     return { duration, latency };
   }
 
-  get modelName() {
-    return lazy.getCurrentModelName();
+  /**
+   * Records the time from request start to the first rendered response character.
+   *
+   * @param {{conversationId: string, messageId: string}} detail
+   */
+  onFirstCharacterDisplayed({ conversationId, messageId }) {
+    const pending = this.#pendingFirstCharacterContext;
+    if (!pending || pending.conversationId !== conversationId) {
+      return;
+    }
+
+    const message = this.#getMessageById(messageId);
+    if (
+      message?.role !== lazy.MESSAGE_ROLE.ASSISTANT ||
+      message.turnIndex !== pending.turnIndex
+    ) {
+      return;
+    }
+
+    this.#pendingFirstCharacterContext = null;
+    Glean.smartWindow.timeToFirstCharacter.record({
+      location: pending.location,
+      chat_id: pending.conversationId,
+      message_seq: pending.messageSeq,
+      request_id: pending.requestId,
+      model: pending.model,
+      turn_index: pending.turnIndex,
+      context_message_count: pending.contextMessageCount,
+      context_length: pending.contextLength,
+      latency: Math.round(ChromeUtils.now() - pending.startedAt),
+    });
   }
 
-  #getConversationLastMessageAndCount(role) {
-    if (!this.#conversation) {
+  /**
+   * Records request latency when its first action-log entry becomes visible.
+   *
+   * @param {{conversationId: string, turnIndex: number}} detail
+   * @returns {void}
+   */
+  onFirstActionLogDisplayed({ conversationId, turnIndex }) {
+    const pending = this.#pendingFirstActionLogContext;
+    if (
+      !pending ||
+      pending.conversationId !== conversationId ||
+      pending.turnIndex !== turnIndex
+    ) {
+      return;
+    }
+
+    this.#pendingFirstActionLogContext = null;
+    Glean.smartWindow.timeToFirstActionLog.record({
+      location: pending.location,
+      chat_id: pending.conversationId,
+      message_seq: pending.messageSeq,
+      request_id: pending.requestId,
+      model: pending.model,
+      turn_index: pending.turnIndex,
+      context_message_count: pending.contextMessageCount,
+      context_length: pending.contextLength,
+      latency: Math.round(ChromeUtils.now() - pending.startedAt),
+    });
+  }
+
+  get modelName() {
+    return this.selectedModelId;
+  }
+
+  #getConversationLastMessageAndCount(role, conversation = this.#conversation) {
+    if (!conversation) {
       return { lastMessage: null, messageCount: 0 };
     }
 
     let lastMessage = null;
     let messageCount = 0;
     let countAtLastMatch = 0;
-    for (const message of this.#conversation.messages.slice(1)) {
+    for (const message of conversation.messages.slice(1)) {
       if (message.content?.type === "text") {
         messageCount++;
       }
@@ -2689,6 +3287,7 @@ export class AIWindow extends MozLitElement {
       http_status: httpStatus,
       model: this.modelName,
       is_retry: isRetry,
+      auth_provider: lazy.AuthProvider.currentProviderName ?? undefined,
     });
   }
 
@@ -2818,7 +3417,8 @@ export class AIWindow extends MozLitElement {
     if (newMessage.role === "tool") {
       const cfg = lazy.getActionLogConfigForTool(
         newMessage.content?.name,
-        newMessage.content?.body
+        newMessage.content?.body,
+        newMessage.content?.args
       );
       if (!cfg.show) {
         return null;
@@ -2834,10 +3434,21 @@ export class AIWindow extends MozLitElement {
           newMessage.content?.args,
           cfg.link
         ),
+        modelName: this.#getAutoModelName(newMessage),
       };
+    } else if (newMessage.role === "assistant") {
+      // Auto model replies show the picked model even without tool calls.
+      newMessage.modelName = this.#getAutoModelName(newMessage);
     }
 
     return actor.dispatchMessageToChatContent(newMessage);
+  }
+
+  // Only the auto model shows the model it picked.
+  #getAutoModelName(message) {
+    return message.params?.modelChoiceId === lazy.AUTO_MODEL_CHOICE_ID
+      ? message.params.modelDisplayName
+      : null;
   }
 
   #maybeSetMemoriesCalloutData(newMessage) {
@@ -2973,6 +3584,7 @@ export class AIWindow extends MozLitElement {
   #swapConversation(conversation) {
     this.#removeConversationListeners();
     this.#conversation = conversation;
+    this.requestUpdate();
     this.#attachConversationListeners();
     this.syncSmartbarMemoriesStateFromConversation();
     this.#kitMention?.reset();
@@ -3207,10 +3819,13 @@ export class AIWindow extends MozLitElement {
   }
 
   showSearchingIndicator(isSearching, searchQuery) {
+    this.#showLoadingIndicator({ isSearching, searchQuery });
+  }
+
+  #showLoadingIndicator(state) {
     this.#dispatchMessageToChatContent({
       role: "loading",
-      isSearching,
-      searchQuery,
+      ...state,
       convId: this.conversationId,
       content: { body: "" },
     });
@@ -3412,12 +4027,17 @@ export class AIWindow extends MozLitElement {
   }
 
   #getUserMessageForAssistantId(assistantMessageId) {
-    const assistantMsg = this.#getMessageById(assistantMessageId);
-    if (!assistantMsg?.parentMessageId) {
+    const { messages } = this.#conversation;
+    const index = messages.findIndex(m => m.id === assistantMessageId);
+    if (index === -1) {
       return null;
     }
 
-    return this.#getMessageById(assistantMsg.parentMessageId) ?? null;
+    return (
+      messages.findLast(
+        (m, i) => i < index && m.role === lazy.MESSAGE_ROLE.USER
+      ) ?? null
+    );
   }
 
   #retryAfterError() {
@@ -3520,12 +4140,16 @@ export class AIWindow extends MozLitElement {
     if (!this.showFooter) {
       return "";
     }
-    if (this.promoMessage) {
-      return html`<smartwindow-promo
-        .message=${this.promoMessage}
-      ></smartwindow-promo>`;
-    }
     return html`<smartwindow-footer></smartwindow-footer>`;
+  }
+
+  #promoTemplate() {
+    if (!this.promoMessage) {
+      return "";
+    }
+    return html`<smartwindow-promo
+      .message=${this.promoMessage}
+    ></smartwindow-promo>`;
   }
 
   render() {
@@ -3567,6 +4191,19 @@ export class AIWindow extends MozLitElement {
           `
         : ""}
       <div id="browser-container"></div>
+      ${this.#isSmartPageSidebar &&
+      !this.isGenerating &&
+      !this.#conversation?.messageCount
+        ? html`
+            <div class="smartpage-chat-message">
+              <img
+                src="chrome://browser/content/aiwindow/assets/smart-window.svg"
+                alt=""
+              />
+              <p data-l10n-id="smartwindow-aitab-empty-chat-message"></p>
+            </div>
+          `
+        : nothing}
       ${this.mode === MODE.SIDEBAR
         ? html`
             ${this.showStarters
@@ -3602,6 +4239,26 @@ export class AIWindow extends MozLitElement {
                     @SmartWindowTopSites:site-selected=${this
                       .#handleTopSiteSelected}
                   ></smartwindow-topsites>
+                `
+              : ""}
+            ${this.#promoTemplate()}
+            ${this.resumeCardsPref &&
+            (this.resumeCards.length || !this.resumeSectionHidden)
+              ? html`
+                  <smartwindow-resume-section
+                    .cards=${this.resumeCards}
+                    .emptyReason=${this.resumeCardsEmptyReason}
+                    .loading=${this.resumeCardsLoading}
+                    .getTelemetryContext=${this.#getResumeTelemetryContext}
+                    @smartwindow-resume-card:resume=${this
+                      .#handleResumeCardResume}
+                    @smartwindow-resume-card:menu-item-selected=${this
+                      .#handleResumeCardMenuItemSelected}
+                    @smartwindow-resume-card:dismiss=${this
+                      .#handleResumeCardDismiss}
+                    @smartwindow-resume-section:hide=${this
+                      .#handleResumeSectionHide}
+                  ></smartwindow-resume-section>
                 `
               : ""}
           `}

@@ -12,14 +12,15 @@ Run from a full source checkout, or use the bundled `tests/` directory:
 ```sh
 python3 cambrian/tests/host_overrides_browser.py \
   --firefox /path/to/native/app/firefox \
-  --socket-process on --report /tmp/host-overrides-socket.json
-python3 cambrian/tests/host_overrides_browser.py \
-  --firefox /path/to/native/app/firefox \
-  --socket-process off --report /tmp/host-overrides-parent.json
+  --socket-process parent --report /tmp/host-overrides-parent.json
 ```
 
+Firefox 162 removed the separate socket process. Use the default parent path.
+The legacy on/off options require the old API and are only for 157 comparisons.
+A missing API must never count as a successful legacy mode check.
+
 From an extracted bundle, use `python3 tests/host_overrides_browser.py
---firefox ./app/firefox --socket-process on --report /tmp/overrides.json`.
+--firefox ./app/firefox --socket-process parent --report /tmp/overrides.json`.
 Use the native executable, since the portable launcher intentionally rejects
 profile arguments. The default mapping is `dev-test.invalid=127.0.0.2`; the
 harness edits it during the test. Exit 0 and `passed:true` mean every assertion
@@ -41,6 +42,11 @@ insecure configuration must demonstrate actual TLS session resumption, followed
 by rejection after switching to normal mode. Each negative TLS check requires a
 new server-side handshake error. Mapping changes/removal, a live proxy control,
 and the normal/insecure/ordinary toolbar indicators are also checked.
+
+On Firefox 162 the harness also reads a cacheable response, changes the
+destination through the manager, and checks the selected tab’s configured
+address and cache guidance. A cache-only fetch must still return the old
+server’s address. A reload must return the new server’s address.
 
 ## Manual fixture
 
@@ -77,15 +83,24 @@ export CARGO_HOME="$HOME/.mozbuild/cargo"
 ./cambrian/build.sh -j4
 ./mach xpcshell-test netwerk/test/unit/test_host_overrides_pref.js
 ./mach gtest 'HostOverride.*'
+./mach mochitest --headless browser/base/content/test/browser-menubar/browser_hostOverrides.js
+python3 cambrian/tests/manager_profile.py --firefox "$MOZ_OBJDIR/dist/bin/firefox"
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_session_resumption.js
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_ssl_session_cache_pbm_exit.js
 ```
+
+The manager browser test covers edits, cancellation, duplicates, reset,
+stale drafts and selected-tab warnings. The profile test applies an edit
+through the manager and restarts Firefox with that profile and a separate
+profile. Expect `192.0.2.10` twice and an empty unrelated mapping. Both
+Marionette scripts set `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` only on the
+disposable browser process. Never run them with a personal profile.
 
 Required checks are performed by the agent/CI: the DNS test covers matching,
 updates/removal, malformed config, address-family rejection, and suppression of
 non-address records. GTests cover immutable socket snapshots, session namespaces,
 private origin attributes, and peer/snapshot/current authorization mismatches.
-Existing TLS regressions and both real-browser matrices are required because
+Existing TLS regressions and the real-browser matrix are required because
 this change affects certificate exceptions and resumed sessions. Record command
 exit status, test summaries, source revision and JSON/log evidence. An optional
 human/owner GUI check can confirm label layout and interactive navigation; it is
@@ -98,5 +113,5 @@ root, then `node cambrian/tests/test_node_tooling.cjs`. The test walks a
 synthetic directory through every installed modern glob in that lockfile. It
 checks discovery and exclusion after a dependency update. Pass a tooling
 directory as an argument to check its independent install, for example
-`node cambrian/tests/test_node_tooling.cjs browser/components/storybook` after
+`node cambrian/tests/test_node_tooling.cjs browser/components/aboutwelcome` after
 running `npm ci` there.

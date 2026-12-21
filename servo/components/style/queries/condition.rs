@@ -22,6 +22,8 @@ use crate::properties_and_values::value::{
 use crate::stylesheets::container_rule::AttrReferenceSet;
 use crate::stylesheets::{CssRuleType, CustomMediaEvaluator, Origin, UrlExtraData};
 use crate::stylist::Stylist;
+use crate::substitution;
+use crate::substitution::AttrTaint;
 use crate::values::{AtomString, DashedIdent, computed};
 use crate::{error_reporting::ContextualParseError, parser::Parse, parser::ParserContext};
 use cssparser::{
@@ -29,6 +31,7 @@ use cssparser::{
 };
 use selectors::kleene_value::KleeneValue;
 use servo_arc::Arc;
+use std::borrow::Cow;
 use std::fmt::{self, Write};
 use style_traits::{CssWriter, ParseError, ParsingMode, StyleParseErrorKind, ToCss};
 
@@ -405,11 +408,7 @@ impl StyleFeaturePlain {
             if let Ok(keyword) = input.try_parse(|i| CSSWideKeyword::parse(i)) {
                 StyleFeatureValue::Keyword(keyword)
             } else {
-                let value = custom_properties::SpecifiedValue::parse(
-                    input,
-                    Some(&context.namespaces.prefixes),
-                    context.url_data,
-                )?;
+                let value = custom_properties::SpecifiedValue::parse(context, input)?;
                 // `!important` is allowed (but ignored) after the value.
                 let _ = input.try_parse(parse_important);
                 StyleFeatureValue::Value(Some(Arc::new(value)))
@@ -434,17 +433,17 @@ impl StyleFeaturePlain {
             Some(ctx.inherited_custom_properties().clone()),
             None,
         );
-        let custom_properties::SubstitutionResult { css, attr_taint } =
-            match custom_properties::substitute(
-                value,
-                &substitution_functions,
-                stylist,
-                ctx,
-                attribute_tracker,
-            ) {
-                Ok(sub) => sub,
-                Err(_) => return current_value.is_none(),
-            };
+        let substitution::SubstitutionResult { css, attr_taint } = match substitution::substitute(
+            value,
+            /* property_id */ None,
+            &substitution_functions,
+            stylist,
+            ctx,
+            attribute_tracker,
+        ) {
+            Ok(sub) => sub,
+            Err(_) => return current_value.is_none(),
+        };
         if registration.is_universal() {
             return match current_value {
                 Some(v) => v.as_universal().is_some_and(|v| v.css == css),
@@ -455,11 +454,11 @@ impl StyleFeaturePlain {
         let computed = SpecifiedRegisteredValue::compute(
             &mut parser,
             registration,
-            None,
             &value.url_data,
             ctx,
             AllowComputationallyDependent::Yes,
             attr_taint,
+            /* property_id */ None,
         )
         .ok();
         computed.as_ref() == current_value
@@ -496,7 +495,13 @@ impl StyleFeaturePlain {
                         current_value,
                     )
                 } else {
-                    custom_properties::compute_variable_value(v, registration, ctx).as_ref()
+                    custom_properties::compute_variable_value(
+                        v,
+                        registration,
+                        ctx,
+                        /* property_id */ None,
+                    )
+                    .as_ref()
                         == current_value
                 }
             },
@@ -510,6 +515,7 @@ impl StyleFeaturePlain {
                                 initial,
                                 registration,
                                 ctx,
+                                /* property_id */ None,
                             );
                             v.as_ref() == current_value
                         } else {
@@ -863,11 +869,24 @@ impl QueryCondition {
             .stylist
             .expect("container query should provide a Stylist");
 
+        // TODO(Bug 2087381) - Need to propagate the stylesheet's namespaces through here
+        // in order to support namespaced `attr()` functions in container query conditions.
+        let mut parser_context = ParserContext::new(
+            Origin::Author,
+            url_data,
+            Some(CssRuleType::Container),
+            ParsingMode::DEFAULT,
+            QuirksMode::NoQuirks,
+            /* namespaces = */ Default::default(),
+            /* error_reporter = */ None,
+            /* use_counters = */ None,
+            AttrTaint::default(),
+        );
+
         // Parse the text as a custom-property value to identify references.
         let value = match custom_properties::SpecifiedValue::parse(
+            &parser_context,
             &mut Parser::new(css_text),
-            None, // TODO: what Namespaces should we pass here?
-            url_data,
         ) {
             Ok(val) => val,
             Err(_) => return KleeneValue::Unknown,
@@ -883,31 +902,20 @@ impl QueryCondition {
             Some(context.inherited_custom_properties().clone()),
             None,
         );
-        let custom_properties::SubstitutionResult { css, attr_taint } =
-            match custom_properties::substitute(
-                &value,
-                &substitution_functions,
-                stylist,
-                context,
-                attribute_tracker,
-            ) {
-                Ok(sub) => sub,
-                Err(_) => return KleeneValue::Unknown,
-            };
+        let substitution::SubstitutionResult { css, attr_taint } = match substitution::substitute(
+            &value,
+            /* property_id */ None,
+            &substitution_functions,
+            stylist,
+            context,
+            attribute_tracker,
+        ) {
+            Ok(sub) => sub,
+            Err(_) => return KleeneValue::Unknown,
+        };
+        parser_context.attr_tainted_regions = Cow::Owned(attr_taint);
 
         // Re-parse the result as a query-condition, and evaluate it.
-        let parser_context = ParserContext::new(
-            Origin::Author,
-            url_data,
-            Some(CssRuleType::Container),
-            ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
-            /* namespaces = */ Default::default(),
-            /* error_reporter = */ None,
-            /* use_counters = */ None,
-            attr_taint,
-        );
-
         match Self::parse(
             &parser_context,
             &mut Parser::new(&css),

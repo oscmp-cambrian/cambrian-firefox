@@ -8,10 +8,11 @@ use crate::{
     internal::{
         oauth::{AccessTokenInfo, RefreshToken},
         profile::Profile,
+        scopes,
         state_persistence::state_to_json,
         CachedResponse, Config, OAuthFlow, PersistedState,
     },
-    DeviceCapability, FxaRustAuthState, LocalDevice, Result, ScopedKey,
+    DeviceCapability, FxaState, LocalDevice, Result, ScopedKey,
 };
 
 /// Stores and manages the current state of the FxA client
@@ -47,6 +48,11 @@ impl StateManager {
 
     pub fn session_token(&self) -> Option<&str> {
         self.persisted_state.session_token.as_deref()
+    }
+
+    #[cfg(test)] // only used in tests for now.
+    pub fn last_refresh_token_scopes(&self) -> &HashSet<String> {
+        &self.persisted_state.last_refresh_token_scopes
     }
 
     /// Get our device capabilities
@@ -200,6 +206,7 @@ impl StateManager {
     pub fn disconnect(&mut self) {
         self.persisted_state.current_device_id = None;
         self.persisted_state.refresh_token = None;
+        self.persisted_state.last_refresh_token_scopes = HashSet::new();
         self.persisted_state.scoped_keys = HashMap::new();
         self.persisted_state.last_handled_command = None;
         self.persisted_state.commands_data = HashMap::new();
@@ -221,24 +228,44 @@ impl StateManager {
     ///   * `current_device_id`
     ///   * `device_capabilities`
     ///   * `last_handled_command`
+    ///
+    /// Unfortunately it's not clear any of these fields must have been set for an account to move
+    /// to the Connected state, otherwise we could have used that instead of logged_out_from_auth_issues
+    /// to differentiate Disconnected from AuthIssues.
     pub fn on_auth_issues(&mut self) {
-        self.persisted_state.refresh_token = None;
         self.persisted_state.scoped_keys = HashMap::new();
         self.persisted_state.commands_data = HashMap::new();
         self.persisted_state.access_token_cache = HashMap::new();
         self.persisted_state.server_local_device_info = None;
         self.persisted_state.session_token = None;
+        let refresh_token = std::mem::take(&mut self.persisted_state.refresh_token);
+        self.persisted_state.last_refresh_token_scopes =
+            refresh_token.map(|t| t.scopes).unwrap_or_default();
         self.persisted_state.logged_out_from_auth_issues = true;
         self.flow_store.clear();
     }
 
-    pub fn get_auth_state(&self) -> FxaRustAuthState {
-        if self.persisted_state.refresh_token.is_some() {
-            FxaRustAuthState::Connected
-        } else if self.persisted_state.logged_out_from_auth_issues {
-            FxaRustAuthState::AuthIssues
-        } else {
-            FxaRustAuthState::Disconnected
+    pub fn get_initial_state(&self) -> FxaState {
+        match &self.persisted_state.refresh_token {
+            Some(refresh_token) => {
+                // Bug 2092420 - may have a refresh token even though we are in an AuthIssues state,
+                // and partially recovered because the token was actually OK. But we threw away the
+                // sync key in that case, so we need to roll back to AuthIssues again to recover it.
+                if refresh_token.scopes.contains(scopes::OLD_SYNC)
+                    && self.get_scoped_key(scopes::OLD_SYNC).is_none()
+                {
+                    FxaState::AuthIssues
+                } else {
+                    FxaState::Connected
+                }
+            }
+            None => {
+                if self.persisted_state.logged_out_from_auth_issues {
+                    FxaState::AuthIssues
+                } else {
+                    FxaState::Disconnected
+                }
+            }
         }
     }
 
@@ -251,6 +278,7 @@ impl StateManager {
         self.persisted_state.refresh_token = Some(refresh_token);
         self.persisted_state.access_token_cache.clear();
         self.persisted_state.server_local_device_info = None;
+        self.persisted_state.logged_out_from_auth_issues = false;
     }
 
     /// Update the refresh token only

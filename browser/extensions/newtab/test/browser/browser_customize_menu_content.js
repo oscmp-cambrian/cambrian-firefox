@@ -60,6 +60,7 @@ add_setup(async function () {
 test_newtab({
   async before({ pushPrefs }) {
     await pushPrefs(
+      ["browser.newtabpage.activity-stream.feeds.discoverystreamfeed", true],
       ["browser.newtabpage.activity-stream.feeds.topsites", false],
       ["browser.newtabpage.activity-stream.feeds.section.topstories", false]
     );
@@ -94,13 +95,12 @@ test_newtab({
     );
     customizeButton.click();
 
-    let defaultPos = "matrix(1, 0, 0, 1, 0, 0)";
     await ContentTaskUtils.waitForCondition(
       () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform === defaultPos,
-      "Customize Menu should be visible on screen"
+        content.document
+          .querySelector(".customize-menu")
+          .classList.contains("customize-animate-enter-done"),
+      "Customize Menu should have finished opening"
     );
 
     // Test that clicking the shortcuts toggle will make the section
@@ -155,12 +155,6 @@ test_newtab({
 
 test_newtab({
   async before({ pushPrefs }) {
-    // @nova-cleanup(remove-pref): Remove novaEnabled detection
-    const novaEnabled = Services.prefs.getBoolPref(
-      "browser.newtabpage.activity-stream.nova.enabled",
-      false
-    );
-
     // WeatherFeed calls fetchWeatherReport() on the merino client instance.
     // The old "fetch" method no longer exists on the client.
     sinon.stub(WeatherFeed.prototype, "MerinoClient").returns({
@@ -168,41 +162,24 @@ test_newtab({
       fetchHourlyForecasts: () => Promise.resolve([]),
     });
 
-    const prefs = [
+    await pushPrefs(
       ["browser.newtabpage.activity-stream.system.showWeather", true],
       ["browser.newtabpage.activity-stream.widgets.system.enabled", true],
+      ["browser.newtabpage.activity-stream.widgets.enabled", true],
       [
         "browser.newtabpage.activity-stream.widgets.system.weather.enabled",
         true,
       ],
       ["browser.newtabpage.activity-stream.widgets.weather.enabled", false],
-      ["browser.newtabpage.activity-stream.widgets.weather.size", "small"],
-    ];
-
-    // @nova-cleanup(remove-conditional): Remove this block; showWeather is a classic-only pref
-    if (!novaEnabled) {
-      prefs.push(["browser.newtabpage.activity-stream.showWeather", false]);
-    }
-
-    await pushPrefs(...prefs);
+      ["browser.newtabpage.activity-stream.widgets.weather.size", "small"]
+    );
   },
   test: async function test_render_customizeMenuWeather() {
-    // @nova-cleanup(remove-pref): Remove novaEnabled detection
-    const novaEnabled = Services.prefs.getBoolPref(
-      "browser.newtabpage.activity-stream.nova.enabled",
-      false
-    );
+    const WEATHER_PREF =
+      "browser.newtabpage.activity-stream.widgets.weather.enabled";
 
-    // @nova-cleanup(remove-conditional): Remove novaEnabled check; always use widgets.weather.enabled
-    const WEATHER_PREF = novaEnabled
-      ? "browser.newtabpage.activity-stream.widgets.weather.enabled"
-      : "browser.newtabpage.activity-stream.showWeather";
-
-    // @nova-cleanup(remove-conditional): Remove novaEnabled check; always use .weather-widget
     function getWeatherWidget() {
-      return novaEnabled
-        ? content.document.querySelector(".weather-widget")
-        : content.document.querySelector(".weather");
+      return content.document.querySelector(".weather-widget");
     }
 
     await ContentTaskUtils.waitForCondition(
@@ -218,42 +195,36 @@ test_newtab({
     );
     customizeButton.click();
 
-    let defaultPos = "matrix(1, 0, 0, 1, 0, 0)";
     await ContentTaskUtils.waitForCondition(
       () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform === defaultPos,
-      "Customize Menu should be visible on screen"
+        content.document
+          .querySelector(".customize-menu")
+          .classList.contains("customize-animate-enter-done"),
+      "Customize Menu should have finished opening"
     );
 
-    // @nova-cleanup(remove-conditional): Remove novaEnabled guard; always open the widgets sub-panel
-    if (novaEnabled) {
-      await ContentTaskUtils.waitForCondition(
-        () =>
-          content.document.querySelector(
-            "#widgets-management-panel moz-box-button"
-          ),
-        "Widgets management button should be present"
-      );
-      Cu.waiveXrays(
+    await ContentTaskUtils.waitForCondition(
+      () =>
         content.document.querySelector(
           "#widgets-management-panel moz-box-button"
-        )
-      ).click();
-    }
+        ),
+      "Widgets management button should be present"
+    );
+    Cu.waiveXrays(
+      content.document.querySelector("#widgets-management-panel moz-box-button")
+    ).click();
 
     // Wait for the weather toggle to be present in the DOM (it is unmounted
     // until the sub-panel opens).
     await ContentTaskUtils.waitForCondition(
-      () => content.document.querySelector("#weather-section moz-toggle"),
+      () => content.document.querySelector("#weather-toggle"),
       "Weather section toggle should be present"
     );
 
     // We waive XRay wrappers because we want to call the click()
     // method defined on the toggle from this context.
     let weatherSwitch = Cu.waiveXrays(
-      content.document.querySelector("#weather-section moz-toggle")
+      content.document.querySelector("#weather-toggle")
     );
     Assert.ok(
       !Services.prefs.getBoolPref(WEATHER_PREF),
@@ -272,10 +243,6 @@ test_newtab({
   },
   async after() {
     sinon.restore();
-    // @nova-cleanup(remove-conditional): Remove; showWeather is a classic-only pref
-    Services.prefs.clearUserPref(
-      "browser.newtabpage.activity-stream.showWeather"
-    );
     Services.prefs.clearUserPref(
       "browser.newtabpage.activity-stream.system.showWeather"
     );
@@ -301,13 +268,12 @@ test_newtab({
     );
     customizeButton.click();
 
-    let defaultPos = "matrix(1, 0, 0, 1, 0, 0)";
     await ContentTaskUtils.waitForCondition(
       () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform === defaultPos,
-      "Customize Menu should be visible on screen"
+        content.document
+          .querySelector(".customize-menu")
+          .classList.contains("customize-animate-enter-done"),
+      "Customize Menu should have finished opening"
     );
 
     await ContentTaskUtils.waitForCondition(
@@ -329,11 +295,8 @@ test_newtab({
     let closeButton = content.document.querySelector("#close-button");
     closeButton.click();
     await ContentTaskUtils.waitForCondition(
-      () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform !== defaultPos,
-      "Customize Menu should not be visible anymore"
+      () => !content.document.querySelector(".customize-menu").open,
+      "Customize Menu should have closed"
     );
 
     await ContentTaskUtils.waitForCondition(
@@ -361,41 +324,79 @@ test_newtab({
     customizeButton.click();
     await ContentTaskUtils.waitForCondition(
       () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform === defaultPos,
-      "Customize Menu should be visible on screen now"
+        content.document
+          .querySelector(".customize-menu")
+          .classList.contains("customize-animate-enter-done"),
+      "Customize Menu should have finished opening again"
     );
 
     // Test closing with esc key.
     EventUtils.synthesizeKey("VK_ESCAPE", {}, content);
     await ContentTaskUtils.waitForCondition(
-      () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform !== defaultPos,
-      "Customize Menu should not be visible anymore"
+      () => !content.document.querySelector(".customize-menu").open,
+      "Customize Menu should have closed"
     );
 
     // Reopen the customize menu
     customizeButton.click();
     await ContentTaskUtils.waitForCondition(
       () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform === defaultPos,
-      "Customize Menu should be visible on screen now"
+        content.document
+          .querySelector(".customize-menu")
+          .classList.contains("customize-animate-enter-done"),
+      "Customize Menu should have finished opening again"
     );
 
     // Test closing with external click. With the dialog element, clicking outside
     // the panel content fires on the dialog element itself, so we click it directly.
     content.document.querySelector(".customize-menu").click();
     await ContentTaskUtils.waitForCondition(
-      () =>
-        content.getComputedStyle(
-          content.document.querySelector(".customize-menu")
-        ).transform !== defaultPos,
-      "Customize Menu should not be visible anymore"
+      () => !content.document.querySelector(".customize-menu").open,
+      "Customize Menu should have closed"
     );
+  },
+});
+
+test_newtab({
+  async before({ pushPrefs }) {
+    // The transition this test is about is only declared under
+    // (prefers-reduced-motion: no-preference).
+    await pushPrefs(["ui.prefersReducedMotion", 0]);
+  },
+  test: async function test_focus_customizeMenuOnEnter() {
+    let dialog = content.document.querySelector(".customize-menu");
+    let closeButton = content.document.querySelector("#close-button");
+
+    // Drive the panel the way CustomizeMenu does, but with no style flush
+    // during the enter phase: react-transition-group resolves style once with
+    // only customize-animate-enter applied, then adds the class that makes the
+    // panel visible, and onEntered focuses the close button. Transitioning
+    // visibility on the way in makes that first resolution the transition's
+    // first sample, which still computes hidden, and focus() on a hidden
+    // subtree is a silent no-op.
+    for (let visibleClass of [
+      "customize-animate-enter-active",
+      "customize-animate-enter-done",
+    ]) {
+      dialog.showModal();
+      dialog.classList.add("customize-animate-enter");
+      dialog.getBoundingClientRect();
+      dialog.classList.add(visibleClass);
+      closeButton.focus();
+
+      Assert.equal(
+        content.getComputedStyle(dialog).visibility,
+        "visible",
+        `Panel is visible as soon as ${visibleClass} is applied`
+      );
+      Assert.equal(
+        content.document.activeElement.id,
+        "close-button",
+        `Close button is focusable with ${visibleClass} applied`
+      );
+
+      dialog.classList.remove("customize-animate-enter", visibleClass);
+      dialog.close();
+    }
   },
 });

@@ -10,7 +10,8 @@ module.exports = [
   "InstallTrigger",
   "containerName",
   "containerQuery",
-  "fullScreen",
+  "hand",
+  "hapticActuators",
   "mozInputSource",
   "mozOrientation",
   "mozPressure",
@@ -20,4 +21,5 @@ module.exports = [
   "onmozfullscreenerror",
   "onmozorientationchange",
   "onreadystatechange",
+  "pose",
 ];

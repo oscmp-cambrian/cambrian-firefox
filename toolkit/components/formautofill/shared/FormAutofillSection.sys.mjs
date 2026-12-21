@@ -6,9 +6,10 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AutofillDataTypes: "resource://gre/modules/shared/AutofillDataTypes.sys.mjs",
   AutofillTelemetry: "resource://gre/modules/shared/AutofillTelemetry.sys.mjs",
+  CreditCardRecord: "resource://gre/modules/shared/CreditCardRecord.sys.mjs",
   FormAutofillUtils: "resource://gre/modules/shared/FormAutofillUtils.sys.mjs",
   FormAutofill: "resource://autofill/FormAutofill.sys.mjs",
-  OSKeyStore: "resource://gre/modules/OSKeyStore.sys.mjs",
+  formAutofillStorage: "resource://autofill/FormAutofillStorage.sys.mjs",
 });
 
 class FormSection {
@@ -344,8 +345,13 @@ export class FormAutofillSection {
     };
 
     for (const detail of this.fieldDetails) {
-      // Do not save security code.
-      if (detail.fieldName == "cc-csc") {
+      // The security code is historically never captured. The CVV prefs let it
+      // be saved along with the card, the same way shouldAutofillField() gates
+      // autofilling it.
+      if (
+        detail.fieldName == "cc-csc" &&
+        !lazy.FormAutofill.isAutofillCreditCardCVVEnabled
+      ) {
         continue;
       }
       const { filledValue } = formFilledData.get(detail.elementId) ?? {};
@@ -682,9 +688,12 @@ export class FormAutofillCreditCardSection extends FormAutofillSection {
     }
 
     // Never reveal the security code in the preview. The real value is still
-    // used when filling.
+    // used when filling. A record that only says it has one gives no length,
+    // so the preview shows the common one.
     if (profile["cc-csc"]) {
       profile["cc-csc"] = "*".repeat(profile["cc-csc"].toString().length);
+    } else if (lazy.CreditCardRecord.hasSecurityCode(profile)) {
+      profile["cc-csc"] = "***";
     }
 
     return true;
@@ -699,44 +708,55 @@ export class FormAutofillCreditCardSection extends FormAutofillSection {
    * @override
    */
   async prepareFillingProfile(profile) {
-    // Prompt the OS login dialog to get the decrypted credit card number.
-    if (profile["cc-number-encrypted"]) {
-      const promptMessage = lazy.FormAutofillUtils.reauthOSPromptMessage(
-        "autofill-use-payment-method-os-prompt-macos",
-        "autofill-use-payment-method-os-prompt-windows",
-        "autofill-use-payment-method-os-prompt-other"
+    const promptMessage = lazy.FormAutofillUtils.reauthOSPromptMessage(
+      "autofill-use-payment-method-os-prompt-macos",
+      "autofill-use-payment-method-os-prompt-windows",
+      "autofill-use-payment-method-os-prompt-other"
+    );
+
+    let secrets;
+    try {
+      secrets = await this.getDecryptedFields(
+        profile,
+        lazy.CreditCardRecord.SECRET_FIELDS,
+        promptMessage
       );
-      let decrypted;
-      let result;
-      try {
-        decrypted = await this.getDecryptedString(
-          profile["cc-number-encrypted"],
-          promptMessage
-        );
-        result = decrypted ? "success" : "fail_user_canceled";
-      } catch (ex) {
-        result = "fail_error";
-      } finally {
-        Glean.formautofill.promptShownOsReauth.record({
-          trigger: "autofill",
-          result,
-        });
-      }
-      if (!decrypted) {
-        // Early return if the decrypted is empty or undefined
-        return false;
-      }
-      profile["cc-number"] = decrypted;
+    } catch (ex) {
+      Glean.formautofill.promptShownOsReauth.record({
+        trigger: "autofill",
+        result:
+          ex.result == Cr.NS_ERROR_ABORT ? "fail_user_canceled" : "fail_error",
+      });
+      return false;
     }
+
+    // Null means the store holds nothing for the field, so there is nothing to
+    // put in place of what the profile holds.
+    if (secrets["cc-csc"] !== null) {
+      profile["cc-csc"] = secrets["cc-csc"];
+    }
+
+    const decrypted = secrets["cc-number"];
+    if (decrypted === null) {
+      return true;
+    }
+
+    Glean.formautofill.promptShownOsReauth.record({
+      trigger: "autofill",
+      result: "success",
+    });
+    profile["cc-number"] = decrypted;
     return true;
   }
 
-  async getDecryptedString(cipherText, reauth) {
+  async getDecryptedFields(record, fields, reauth) {
     if (!lazy.FormAutofillUtils.getOSAuthEnabled()) {
       this.log.debug("Reauth is disabled");
       reauth = false;
     }
-    return await lazy.OSKeyStore.decrypt(cipherText, "formautofill_cc", reauth);
+    return lazy.formAutofillStorage.creditCards.decryptFields(record, fields, {
+      reauth,
+    });
   }
 }
 

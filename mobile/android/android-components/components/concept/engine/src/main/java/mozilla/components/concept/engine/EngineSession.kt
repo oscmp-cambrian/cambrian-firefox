@@ -154,6 +154,26 @@ abstract class EngineSession(private val delegate: Observable<Observer> = Observ
         fun onWindowRequest(windowRequest: WindowRequest) = Unit
 
         /**
+         * The engine asks for a picture-in-picture window to be opened for the video this session is playing.
+         *
+         * Exactly one observer is expected to take ownership of [session]: the one adding it to the browser state.
+         * Other observers must not keep or close it.
+         *
+         * @param session the session cloning the video, ready to be rendered in the picture-in-picture window. The
+         *   observer taking ownership must close it if it is not shown.
+         */
+        fun onEnterPictureInPicture(session: EngineSession) = Unit
+
+        /**
+         * The engine is done with a [requestPictureInPicture] call, whether the window is showing the video by then or
+         * the request was ignored or failed.
+         */
+        fun onPictureInPictureRequestFinished() = Unit
+
+        /** The picture-in-picture window opened for this session should be closed. */
+        fun onExitPictureInPicture() = Unit
+
+        /**
          * Based on the webpage current state the toolbar should be expanded to it's full height previously specified in
          * [EngineView.setDynamicToolbarMaxHeight].
          */
@@ -258,12 +278,15 @@ abstract class EngineSession(private val delegate: Observable<Observer> = Observ
          * @param appIntent The Android Intent that was requested. web content (as opposed to via the browser chrome).
          * @param fallbackUrl the fallback URL if launch failed or denied by user.
          * @param appName the target application name.
+         * @param sourceUrl The URL of the page the launch was requested from, or null when the launch was not requested
+         *   from a page.
          */
         fun onLaunchIntentRequest(
             url: String,
             appIntent: Intent?,
             fallbackUrl: String?,
             appName: String?,
+            sourceUrl: String?,
         ) = Unit
 
         /**
@@ -554,7 +577,7 @@ abstract class EngineSession(private val delegate: Observable<Observer> = Observ
                     cookiePolicy = ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS,
                     strictSocialTrackingProtection = false,
                     cookiePurging = true,
-                    bounceTrackingProtectionMode = BounceTrackingProtectionMode.ENABLED_STANDBY,
+                    bounceTrackingProtectionMode = BounceTrackingProtectionMode.ENABLED_DRY_RUN,
                     allowListBaselineTrackingProtection = true,
                     allowListConvenienceTrackingProtection = true,
                     fingerprintingProtection = false,
@@ -586,7 +609,7 @@ abstract class EngineSession(private val delegate: Observable<Observer> = Observ
                 strictSocialTrackingProtection: Boolean? = null,
                 cookiePurging: Boolean = false,
                 bounceTrackingProtectionMode: BounceTrackingProtectionMode =
-                    BounceTrackingProtectionMode.ENABLED_STANDBY,
+                    BounceTrackingProtectionMode.ENABLED_DRY_RUN,
                 allowListBaselineTrackingProtection: Boolean = true,
                 allowListConvenienceTrackingProtection: Boolean = false,
                 fingerprintingProtection: Boolean? = null,
@@ -828,6 +851,20 @@ abstract class EngineSession(private val delegate: Observable<Observer> = Observ
      * A typical implementation would have the same flow that feeds into [EngineSession.Observer.onExternalResource].
      */
     abstract fun requestPdfToDownload()
+
+    /**
+     * When the current tab is a PDF, this will return the [Response] of the currently displayed PDF.
+     *
+     * When the current tab is a regular page, this will generate a PDF of the page and that will be the [Response].
+     *
+     * @param onResult Callback invoked with a [Response] carrying the PDF bytes.
+     * @param onException Callback invoked when the engine cannot supply the bytes, so that the caller can fall back to
+     *   downloading them from the URL.
+     */
+    open fun requestPdfToShare(
+        onResult: (Response) -> Unit,
+        onException: (Throwable) -> Unit,
+    ) = onException(UnsupportedOperationException("Sharing PDF bytes is not supported by this engine"))
 
     /**
      * Requests the [EngineSession] to print the current session's contents.
@@ -1073,6 +1110,20 @@ abstract class EngineSession(private val delegate: Observable<Observer> = Observ
      * @param enabled True if the activity is in picture-in-picture mode.
      */
     open fun onPipModeChanged(enabled: Boolean) = Unit
+
+    /**
+     * Asks the engine for a picture-in-picture window for the video this session last started playing. Answered
+     * asynchronously through [Observer.onEnterPictureInPicture], and silently ignored if no video is playing. The
+     * engine reports that it is done with the request through [Observer.onPictureInPictureRequestFinished].
+     */
+    open fun requestPictureInPicture() = Unit
+
+    /**
+     * Tells the engine that the picture-in-picture window showing this session's video has been closed by the
+     * application, so that the state held for the video can be released. Must be called when the application tears the
+     * window down itself.
+     */
+    open fun exitPictureInPicture() = Unit
 
     /**
      * Gets the page text content of this session.

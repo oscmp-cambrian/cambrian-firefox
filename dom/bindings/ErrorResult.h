@@ -200,6 +200,11 @@ class TErrorResult {
 
   explicit TErrorResult(nsresult aRv) : TErrorResult() { AssignErrorCode(aRv); }
 
+  // Not to be implemented, to make sure people always pass this by
+  // reference, not by value.
+  TErrorResult(const TErrorResult&) = delete;
+  void operator=(const TErrorResult&) = delete;
+
   operator ErrorResult&();
   operator const ErrorResult&() const;
   operator OOMReporter&();
@@ -223,7 +228,13 @@ class TErrorResult {
   // Use SuppressException when you want to suppress any exception that might be
   // on the TErrorResult.  After this call, the TErrorResult will be back a "no
   // exception thrown" state.
-  void SuppressException();
+  void SuppressException() {
+    WouldReportJSException();
+    MaybeClearUnionData();
+    // We don't use AssignErrorCode, because we want to override existing error
+    // states, which AssignErrorCode is not allowed to do.
+    mResult = NS_OK;
+  }
 
   // Use StealNSResult() when you want to safely convert the TErrorResult to
   // an nsresult that you will then return to a caller.  This will
@@ -232,10 +243,7 @@ class TErrorResult {
     nsresult rv = ErrorCode();
     SuppressException();
     // Don't propagate out our internal error codes that have special meaning.
-    if (rv == NS_ERROR_INTERNAL_ERRORRESULT_TYPEERROR ||
-        rv == NS_ERROR_INTERNAL_ERRORRESULT_RANGEERROR ||
-        rv == NS_ERROR_INTERNAL_ERRORRESULT_JS_EXCEPTION ||
-        rv == NS_ERROR_INTERNAL_ERRORRESULT_DOMEXCEPTION) {
+    if (NS_ERROR_GET_MODULE(rv) == NS_ERROR_MODULE_ERRORRESULT) {
       // What to pick here?
       return NS_ERROR_DOM_INVALID_STATE_ERR;
     }
@@ -429,7 +437,7 @@ class TErrorResult {
   // Throw() here because people can easily pass success codes to
   // this.  This operator is deprecated and ideally shouldn't be used.
   void operator=(nsresult rv) {
-    ClearUnionData();
+    MaybeClearUnionData();
     AssignErrorCode(rv);
   }
 
@@ -572,6 +580,17 @@ class TErrorResult {
   // touching the union anymore.
   void ClearUnionData();
 
+  // The union only holds data when mResult is one of our internal failure
+  // codes, so a success result has nothing to clear.
+  MOZ_ALWAYS_INLINE void MaybeClearUnionData() {
+    AssertInOwningThread();
+    if (Failed()) {
+      ClearUnionData();
+    } else {
+      MOZ_ASSERT(mUnionState == HasNothing);
+    }
+  }
+
   // Methods for setting various specific kinds of pending exceptions.  See
   // documentation of MaybeSetPendingException for the "context" argument.
   void SetPendingExceptionWithMessage(JSContext* cx, const char* context);
@@ -655,11 +674,6 @@ class TErrorResult {
   // The thread that created this TErrorResult
   NS_DECL_OWNINGTHREAD;
 #endif
-
-  // Not to be implemented, to make sure people always pass this by
-  // reference, not by value.
-  TErrorResult(const TErrorResult&) = delete;
-  void operator=(const TErrorResult&) = delete;
 } JS_HAZ_ROOTED;
 
 struct JustAssertCleanupPolicy {

@@ -7,6 +7,7 @@
 #endif
 
 #include "BrowserChild.h"
+#include "ChildProfilerController.h"
 #include "ContentChild.h"
 #include "GMPServiceChild.h"
 #include "GeckoProfiler.h"
@@ -31,6 +32,9 @@
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/PerfStats.h"
 #include "mozilla/Preferences.h"
+#ifdef MOZ_WIDGET_ANDROID
+#  include "mozilla/ProcInfoChild.h"
+#endif
 #include "mozilla/ProcessHangMonitorIPC.h"
 #include "mozilla/RemoteLazyInputStreamChild.h"
 #include "mozilla/RemoteMediaManagerChild.h"
@@ -76,7 +80,6 @@
 #include "mozilla/dom/Navigation.h"
 #include "mozilla/dom/NavigationHistoryEntry.h"
 #include "mozilla/dom/PSessionStorageObserverChild.h"
-#include "mozilla/dom/PolicyContainer.h"
 #include "mozilla/dom/PostMessageEvent.h"
 #include "mozilla/dom/PushNotifier.h"
 #include "mozilla/dom/RemoteWorkerDebuggerManagerChild.h"
@@ -113,12 +116,8 @@
 #include "mozilla/layers/CompositorManagerChild.h"
 #include "mozilla/layers/ContentProcessController.h"
 #include "mozilla/layers/ImageBridgeChild.h"
-#include "nsNSSComponent.h"
-#include "nsXPLookAndFeel.h"
-#ifdef NS_PRINTING
-#  include "mozilla/layout/RemotePrintJobChild.h"
-#endif
-#include "ChildProfilerController.h"
+#include "mozilla/layers/LayerTreeLog.h"
+#include "mozilla/layout/RemotePrintJobChild.h"
 #include "mozilla/loader/ScriptCacheActors.h"
 #include "mozilla/media/MediaChild.h"
 #include "mozilla/net/CaptivePortalService.h"
@@ -142,10 +141,12 @@
 #include "nsISimpleEnumerator.h"
 #include "nsIStringBundle.h"
 #include "nsIURIMutator.h"
+#include "nsNSSComponent.h"
 #include "nsOpenWindowInfo.h"
 #include "nsQueryObject.h"
 #include "nsRefreshDriver.h"
 #include "nsSandboxFlags.h"
+#include "nsXPLookAndFeel.h"
 
 #if defined(MOZ_SANDBOX)
 #  if defined(XP_WIN)
@@ -242,6 +243,7 @@
 
 #ifdef XP_WIN
 #  include <process.h>
+#  include <windows.h>
 #  define getpid _getpid
 #  include "mozilla/WinDllServices.h"
 #endif
@@ -326,50 +328,40 @@ using namespace mozilla::widget;
 using mozilla::loader::PScriptCacheChild;
 
 namespace geckoprofiler::markers {
-struct ProcessPriorityChange {
-  static constexpr Span<const char> MarkerTypeName() {
-    return MakeStringSpan("ProcessPriorityChange");
-  }
-  static void StreamJSONMarkerData(baseprofiler::SpliceableJSONWriter& aWriter,
-                                   const ProfilerString8View& aPreviousPriority,
-                                   const ProfilerString8View& aNewPriority) {
-    aWriter.StringProperty("Before", aPreviousPriority);
-    aWriter.StringProperty("After", aNewPriority);
-  }
-  static MarkerSchema MarkerTypeDisplay() {
-    using MS = MarkerSchema;
-    MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyFormat("Before", MS::Format::String);
-    schema.AddKeyFormat("After", MS::Format::String);
-    schema.AddStaticLabelValue("Note",
-                               "This is a notification of the priority change "
-                               "that was done by the parent process");
-    schema.SetAllLabels(
-        "priority: {marker.data.Before} -> {marker.data.After}");
-    return schema;
-  }
+struct ProcessPriorityChange : public BaseMarkerType<ProcessPriorityChange> {
+  static constexpr const char* Name = "ProcessPriorityChange";
+  using MS = MarkerSchema;
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"Before", MS::InputType::CString, nullptr,
+       MS::Format::UniqueString},  // TODO: Use enum encoding
+      {"After", MS::InputType::CString, nullptr,
+       MS::Format::UniqueString},  // TODO: Use enum encoding
+  };
+  static constexpr const char* AllLabels =
+      "priority: {marker.data.Before} -> {marker.data.After}";
+  static constexpr const char* Description =
+      "This is a notification of the priority change "
+      "that was done by the parent process";
 };
 
-struct ProcessPriority {
-  static constexpr Span<const char> MarkerTypeName() {
-    return MakeStringSpan("ProcessPriority");
-  }
-  static void StreamJSONMarkerData(baseprofiler::SpliceableJSONWriter& aWriter,
-                                   const ProfilerString8View& aPriority,
-                                   const ProfilingState& aProfilingState) {
-    aWriter.StringProperty("Priority", aPriority);
-    aWriter.StringProperty("Marker cause",
-                           ProfilerString8View::WrapNullTerminatedString(
-                               ProfilingStateToString(aProfilingState)));
-  }
-  static MarkerSchema MarkerTypeDisplay() {
-    using MS = MarkerSchema;
-    MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyFormat("Priority", MS::Format::String);
-    schema.AddKeyFormat("Marker cause", MS::Format::String);
-    schema.SetAllLabels("priority: {marker.data.Priority}");
-    return schema;
-  }
+struct ProcessPriority : public BaseMarkerType<ProcessPriority> {
+  static constexpr const char* Name = "ProcessPriority";
+  using MS = MarkerSchema;
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"Priority", MS::InputType::CString, nullptr,
+       MS::Format::UniqueString},  // TODO: Use enum encoding
+      {"Marker cause", MS::InputType::CString, nullptr,
+       MS::Format::UniqueString},  // TODO: Use enum encoding
+  };
+  static constexpr const char* AllLabels = "priority: {marker.data.Priority}";
 };
 }  // namespace geckoprofiler::markers
 
@@ -629,7 +621,8 @@ ContentChild::ContentChild()
                         mozilla::MarkerThreadId::MainThread(), ProcessPriority,
                         ProfilerString8View::WrapNullTerminatedString(
                             ProcessPriorityToString(selfPtr->mProcessPriority)),
-                        aProfilingState);
+                        ProfilerString8View::WrapNullTerminatedString(
+                            ProfilingStateToString(aProfilingState)));
       },
       self);
 
@@ -1202,8 +1195,8 @@ nsresult ContentChild::ProvideWindowCommon(
       aOpenWindowInfo->GetIsForPrinting(),
       aOpenWindowInfo->GetIsForWindowDotPrint(),
       aOpenWindowInfo->GetIsTopLevelCreatedByWebContent(), aURI, features,
-      aModifiers, triggeringPrincipal, policyContainer, referrerInfo,
-      aOpenWindowInfo->GetOriginAttributes(),
+      aModifiers, WrapNotNull(triggeringPrincipal), policyContainer,
+      referrerInfo, aOpenWindowInfo->GetOriginAttributes(),
       aLoadState ? aLoadState->HasValidUserGestureActivation() : false,
       aLoadState ? aLoadState->GetTextDirectiveUserActivation() : false,
       std::move(resolve), std::move(reject));
@@ -1461,14 +1454,13 @@ mozilla::ipc::IPCResult ContentChild::RecvRequestMemoryReport(
 
 mozilla::ipc::IPCResult ContentChild::RecvDecodeImage(
     NotNull<nsIURI*> aURI, const ImageIntSize& aSize, const bool& aStretch,
-    const ColorScheme& aColorScheme, DecodeImageResolver&& aResolver) {
+    const ColorScheme& aColorScheme, NotNull<nsIPrincipal*> aPrincipal,
+    DecodeImageResolver&& aResolver) {
   // We're about to decode a potentially untrusted image.
   MaybeBecomeUntrusted();
 
   auto size = aSize.ToUnknownSize();
-  // TODO(Bug 1999930): Investigate using  a content-principal for
-  // moz-remote-image: requests
-  image::FetchDecodedImage(aURI, size, nsContentUtils::GetSystemPrincipal())
+  image::FetchDecodedImage(aURI, size, aPrincipal)
       ->Then(
           GetCurrentSerialEventTarget(), __func__,
           [size, aStretch, aColorScheme,
@@ -1570,6 +1562,14 @@ mozilla::ipc::IPCResult ContentChild::RecvInitProfiler(
   return IPC_OK();
 }
 
+#ifdef MOZ_WIDGET_ANDROID
+mozilla::ipc::IPCResult ContentChild::RecvInitProcInfo(
+    Endpoint<PProcInfoChild>&& aEndpoint) {
+  ProcInfoChild::Create(std::move(aEndpoint));
+  return IPC_OK();
+}
+#endif
+
 mozilla::ipc::IPCResult ContentChild::RecvGMPsChanged(
     nsTArray<GMPCapabilityData>&& capabilities) {
   GeckoMediaPluginServiceChild::UpdateGMPCapabilities(std::move(capabilities));
@@ -1609,6 +1609,8 @@ mozilla::ipc::IPCResult ContentChild::RecvInitRendering(
     Endpoint<PRemoteMediaManagerChild>&& aVideoManager,
     nsTArray<uint32_t>&& namespaces) {
   MOZ_ASSERT(namespaces.Length() == 4);
+  LAYERTREE_LOG("Initializing rendering, compositor manager namespace {}",
+                namespaces[0]);
   const uint32_t compositorManagerNamespace = namespaces[0];
   const uint32_t compositorBridgeNamespace = namespaces[1];
   const uint32_t imageBridgeNamespace = namespaces[2];
@@ -1658,6 +1660,8 @@ mozilla::ipc::IPCResult ContentChild::RecvReinitRendering(
     Endpoint<PRemoteMediaManagerChild>&& aVideoManager,
     nsTArray<uint32_t>&& namespaces) {
   MOZ_ASSERT(namespaces.Length() == 4);
+  LAYERTREE_LOG("Reinitializing rendering, compositor manager namespace {}",
+                namespaces[0]);
   const uint32_t compositorManagerNamespace = namespaces[0];
   const uint32_t compositorBridgeNamespace = namespaces[1];
   const uint32_t imageBridgeNamespace = namespaces[2];
@@ -1706,6 +1710,7 @@ mozilla::ipc::IPCResult ContentChild::RecvReinitRendering(
 }
 
 mozilla::ipc::IPCResult ContentChild::RecvReinitRenderingForDeviceReset() {
+  LAYERTREE_LOG("Reinitializing rendering for device reset");
   gfxPlatform::GetPlatform()->CompositorUpdated();
 
   nsTArray<RefPtr<BrowserChild>> tabs = BrowserChild::GetAll();
@@ -1936,10 +1941,6 @@ mozilla::ipc::IPCResult ContentChild::RecvConstructBrowser(
 
   RefPtr<nsOpenWindowInfo> openWindowInfo = new nsOpenWindowInfo();
   openWindowInfo->mPrincipalToInheritForAboutBlank = aWindowInit.principal();
-  // XXX We should consider moving this to CreateAboutBlankDocumentViewer (bug
-  // 2004943)
-  openWindowInfo->mPolicyContainerToInheritForAboutBlank =
-      new PolicyContainer();
 
   nsresult rv = browserChild->Init(
       /* aOpener */ nullptr, windowChild, openWindowInfo);
@@ -2062,17 +2063,8 @@ mozilla::ipc::IPCResult ContentChild::RecvNetworkLinkTypeChange(
   return IPC_OK();
 }
 
-mozilla::ipc::IPCResult ContentChild::RecvSocketProcessCrashed() {
-  nsIOService::IncreaseSocketProcessCrashCount();
-  return IPC_OK();
-}
-
 PRemotePrintJobChild* ContentChild::AllocPRemotePrintJobChild() {
-#ifdef NS_PRINTING
   return new RemotePrintJobChild();
-#else
-  return nullptr;
-#endif
 }
 
 media::PMediaChild* ContentChild::AllocPMediaChild() {
@@ -2840,9 +2832,11 @@ mozilla::ipc::IPCResult ContentChild::RecvInitBlobURLs(
     nsTArray<BlobURLRegistrationData>&& aRegistrations) {
   for (uint32_t i = 0; i < aRegistrations.Length(); ++i) {
     BlobURLRegistrationData& registration = aRegistrations[i];
-    BlobURLProtocolHandler::AddDataEntryChild(registration.url(),
-                                              registration.principal(),
-                                              registration.partitionKey());
+    if (NS_FAILED(BlobURLProtocolHandler::AddDataEntryChild(
+            registration.url(), registration.principal(),
+            registration.partitionKey()))) {
+      return IPC_FAIL(this, "Conflicting Blob URL principal");
+    }
     // If we have received an already-revoked blobURL, we have to keep it alive
     // for a while (see BlobURLProtocolHandler) in order to support pending
     // operations such as navigation, download and so on.
@@ -2905,6 +2899,19 @@ mozilla::ipc::IPCResult ContentChild::RecvNotifyProcessPriorityChanged(
   }
 
   ConfigureThreadPerformanceHints(aPriority);
+
+#ifdef XP_WIN
+  bool raiseMainThreadPriority =
+      aPriority >= hal::PROCESS_PRIORITY_FOREGROUND &&
+      StaticPrefs::
+          dom_ipc_processPriorityManager_foregroundRaisesMainThreadPriority();
+  if (raiseMainThreadPriority != mMainThreadPriorityRaised &&
+      ::SetThreadPriority(::GetCurrentThread(),
+                          raiseMainThreadPriority ? THREAD_PRIORITY_ABOVE_NORMAL
+                                                  : THREAD_PRIORITY_NORMAL)) {
+    mMainThreadPriorityRaised = raiseMainThreadPriority;
+  }
+#endif
 
   mProcessPriority = aPriority;
 
@@ -3183,7 +3190,8 @@ void ContentChild::ShutdownInternal() {
         CrashReporter::Annotation::ProfilerChildShutdownPhase,
         isProfiling ? "Profiling - SendShutdownProfile (sending)"
                     : "Not profiling - SendShutdownProfile (sending)");
-    if (const size_t len = shutdownProfileAndAdditionalInformation.SizeOf();
+    if (const size_t len =
+            shutdownProfileAndAdditionalInformation.InlineIPCSize();
         len >= size_t(IPC::Channel::kMaximumMessageSize)) {
       shutdownProfileAndAdditionalInformation.mProfile = nsPrintfCString(
           "*Profile from pid %u bigger (%zu) than IPC max (%zu)",
@@ -3238,24 +3246,6 @@ mozilla::ipc::IPCResult ContentChild::RecvUpdateWindow(
   return IPC_FAIL_NO_REASON(this);
 }
 
-PContentPermissionRequestChild*
-ContentChild::AllocPContentPermissionRequestChild(
-    Span<const PermissionRequest> aRequests, nsIPrincipal* aPrincipal,
-    nsIPrincipal* aTopLevelPrincipal, const bool& aIsHandlingUserInput,
-    const bool& aMaybeUnsafePermissionDelegate, const TabId& aTabId,
-    const bool& aIgnoreAllowSitePermission) {
-  MOZ_CRASH("unused");
-  return nullptr;
-}
-
-bool ContentChild::DeallocPContentPermissionRequestChild(
-    PContentPermissionRequestChild* actor) {
-  nsContentPermissionUtils::NotifyRemoveContentPermissionRequestChild(actor);
-  auto child = static_cast<RemotePermissionRequest*>(actor);
-  child->IPDLRelease();
-  return true;
-}
-
 already_AddRefed<PWebBrowserPersistDocumentChild>
 ContentChild::AllocPWebBrowserPersistDocumentChild(
     PBrowserChild* aBrowser, const MaybeDiscarded<BrowsingContext>& aContext) {
@@ -3287,7 +3277,10 @@ mozilla::ipc::IPCResult ContentChild::RecvPWebBrowserPersistDocumentConstructor(
 mozilla::ipc::IPCResult ContentChild::RecvBlobURLRegistration(
     const nsCString& aURI, nsIPrincipal* aPrincipal,
     const nsCString& aPartitionKey) {
-  BlobURLProtocolHandler::AddDataEntryChild(aURI, aPrincipal, aPartitionKey);
+  if (NS_FAILED(BlobURLProtocolHandler::AddDataEntryChild(aURI, aPrincipal,
+                                                          aPartitionKey))) {
+    return IPC_FAIL(this, "Conflicting Blob URL principal");
+  }
   return IPC_OK();
 }
 
@@ -3365,7 +3358,7 @@ void ContentChild::FatalErrorIfNotUsingGPUProcess(const char* const aErrorMsg,
 }
 
 PURLClassifierChild* ContentChild::AllocPURLClassifierChild(
-    nsIPrincipal* aPrincipal, bool* aSuccess) {
+    NotNull<nsIPrincipal*> aPrincipal, bool* aSuccess) {
   *aSuccess = true;
   return new URLClassifierChild();
 }
@@ -3526,6 +3519,13 @@ mozilla::ipc::IPCResult ContentChild::RecvCrossProcessRedirect(
   if (NS_FAILED(rv)) {
     MOZ_DIAGNOSTIC_CRASH("LoadInfoArgsToLoadInfo failed");
     return IPC_OK();
+  }
+
+  // The parent process has already validated this PrincipalToInherit.
+  if (nsCOMPtr<nsIPrincipal> principalToInherit =
+          loadInfo->PrincipalToInherit()) {
+    MOZ_ALWAYS_SUCCEEDS(
+        loadInfo->SetTrustedPrincipalToInherit(principalToInherit));
   }
 
   nsCOMPtr<nsIChannel> newChannel;
@@ -4688,15 +4688,65 @@ mozilla::ipc::IPCResult ContentChild::RecvStopLoad(
 }
 
 mozilla::ipc::IPCResult ContentChild::RecvDeactivateDocuments(
-    const MaybeDiscarded<BrowsingContext>& aContext) {
+    const MaybeDiscarded<BrowsingContext>& aContext,
+    const Maybe<SessionHistoryInfo>& aPageSwapTargetInfo,
+    const NavigationType& aNavigationType, const bool aForUnload) {
   if (aContext.IsNullOrDiscarded()) {
     return IPC_OK();
   }
   BrowsingContext* browsingContext = aContext.get();
   MOZ_DIAGNOSTIC_ASSERT(browsingContext->IsTopContent());
+  MOZ_DIAGNOSTIC_ASSERT(browsingContext->IsInProcess() || !aPageSwapTargetInfo);
 
-  browsingContext->DeactivateDocuments();
+  browsingContext->DeactivateDocuments(aPageSwapTargetInfo.ptrOr(nullptr),
+                                       aNavigationType, aForUnload);
 
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult
+ContentChild::RecvBeginOutboundCrossDocumentViewTransition(
+    const MaybeDiscarded<BrowsingContext>& aContext,
+    const Maybe<SessionHistoryInfo>& aPageSwapTargetInfo,
+    const NavigationType& aNavigationType, const TabId& aSnapshotTargetTab,
+    BeginOutboundCrossDocumentViewTransitionResolver&& aResolver) {
+  if (aContext.IsNullOrDiscarded()) {
+    aResolver(false);
+    return IPC_OK();
+  }
+  BrowsingContext* browsingContext = aContext.get();
+  // Both top-level and subframe navigations can drive an outbound
+  // cross-document view transition.
+  MOZ_DIAGNOSTIC_ASSERT(browsingContext->IsContent());
+  RefPtr<nsDocShell> docShell =
+      nsDocShell::Cast(browsingContext->GetDocShell());
+  if (!docShell) {
+    aResolver(false);
+    return IPC_OK();
+  }
+
+  docShell->BeginDeferredOutboundCrossDocumentViewTransition(
+      aPageSwapTargetInfo.ptrOr(nullptr), aNavigationType,
+      uint64_t(aSnapshotTargetTab),
+      [resolver = std::move(aResolver)](bool aCaptured) {
+        resolver(aCaptured);
+      });
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult ContentChild::RecvFirePageSwap(
+    const MaybeDiscarded<BrowsingContext>& aContext,
+    const Maybe<SessionHistoryInfo>& aPageSwapTargetInfo,
+    const NavigationType& aNavigationType) {
+  if (aContext.IsNullOrDiscarded()) {
+    return IPC_OK();
+  }
+  if (RefPtr<nsDocShell> docShell =
+          nsDocShell::Cast(aContext.get()->GetDocShell())) {
+    docShell->FirePageSwapWithoutTransition(aPageSwapTargetInfo.ptrOr(nullptr),
+                                            aNavigationType);
+  }
   return IPC_OK();
 }
 
@@ -4704,16 +4754,17 @@ mozilla::ipc::IPCResult ContentChild::RecvDeactivateDocuments(
 // Perform steps 7 and 9 for the BFCache case.
 mozilla::ipc::IPCResult ContentChild::RecvReactivateDocuments(
     const MaybeDiscarded<BrowsingContext>& aContext,
-    const Maybe<SessionHistoryInfo>& aReactivatedEntry,
-    const nsTArray<SessionHistoryInfo>& aNewSHEs,
+    nsTArray<NavigationReactivationData>&& aReactivationData,
     const Maybe<PreviousSessionHistoryInfo>& aPreviousEntryForActivation) {
   if (aContext.IsNullOrDiscarded()) {
     return IPC_OK();
   }
   RefPtr browsingContext = aContext.get();
   MOZ_DIAGNOSTIC_ASSERT(browsingContext->IsTopContent());
+  MOZ_DIAGNOSTIC_ASSERT(browsingContext->IsInProcess() ||
+                        !aPreviousEntryForActivation);
 
-  browsingContext->ReactivateDocuments(aReactivatedEntry, aNewSHEs,
+  browsingContext->ReactivateDocuments(aReactivationData,
                                        aPreviousEntryForActivation);
 
   return IPC_OK();
@@ -5159,11 +5210,6 @@ bool StartOpenBSDSandbox(GeckoProcessType type, ipc::SandboxingKind kind) {
     case GeckoProcessType_GPU:
       OpenBSDFindPledgeUnveilFilePath("pledge.gpu", pledgeFile);
       OpenBSDFindPledgeUnveilFilePath("unveil.gpu", unveilFile);
-      break;
-
-    case GeckoProcessType_Socket:
-      OpenBSDFindPledgeUnveilFilePath("pledge.socket", pledgeFile);
-      OpenBSDFindPledgeUnveilFilePath("unveil.socket", unveilFile);
       break;
 
     case GeckoProcessType_RDD:

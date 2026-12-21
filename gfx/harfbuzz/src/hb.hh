@@ -29,6 +29,12 @@
 #ifndef HB_HH
 #define HB_HH
 
+/* Avoid a libstdc++ runtime dependency in unoptimized builds. */
+#undef _GLIBCXX_ASSERTIONS
+#ifndef _GLIBCXX_NO_ASSERTIONS
+#define _GLIBCXX_NO_ASSERTIONS
+#endif
+
 #ifndef HB_NO_PRAGMA_GCC_DIAGNOSTIC
 #ifdef _MSC_VER
 #pragma warning( disable: 4068 ) /* Unknown pragma */
@@ -160,7 +166,6 @@
 
 
 #include "hb-config.hh"
-#include "hb-limits.hh"
 
 
 /*
@@ -385,6 +390,13 @@
 #  define HB_NODISCARD
 #endif
 
+/* Like HB_NODISCARD but can be used on structs */
+#if __cplusplus >= 201703L
+#  define HB_NODISCARD_STRUCT [[nodiscard]]
+#else
+#  define HB_NODISCARD_STRUCT
+#endif
+
 #ifdef _WIN32
    /* We need Windows Vista for both Uniscribe backend and for
     * MemoryBarrier.  We don't support compiling on Windows XP,
@@ -557,6 +569,7 @@ extern "C" void  hb_free_impl(void *ptr);
 /* Headers we include for everyone.  Keep topologically sorted by dependency.
  * They express dependency amongst themselves, but no other file should include
  * them directly.*/
+#include "hb-limits.hh"
 #include "hb-cplusplus.hh"
 #include "hb-meta.hh"
 #include "hb-mutex.hh"

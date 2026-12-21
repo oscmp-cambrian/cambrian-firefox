@@ -8,6 +8,14 @@ task-defaults:
             .*-qr/.*: 2400
             default: 1800
     suite: raptor
+    dependencies:
+        by-app:
+            firefox:
+                by-test-platform:
+                    macosx(1500|2700)-aarch64(-vms)?-shippable/.*:
+                        build: build-macosx64-aarch64-shippable/opt
+                    default: {}
+            default: {}
     run-on-projects:
         by-test-platform:
             linux.*shippable.*: [mozilla-central]
@@ -15,12 +23,11 @@ task-defaults:
     limit-platforms:
         by-app:
             chrome:
-                - .*64.*shippable.*
+                - (?!macosx1500).*64.*shippable.*
             safari:
-                - .*macosx.*shippable.*
+                - macosx2700.*shippable.*
             safari-tp:
-                - macosx1400.*
-                - macosx1500(?!.*nightlyasrelease).*
+                - macosx2700.*
             custom-car:
                 - macosx1500.*shippable.*
                 - linux.*-64.*shippable.*
@@ -63,7 +70,7 @@ task-defaults:
                             - win64-minidump-stackwalk
                             - win64-fix-stacks
                         macosx.*-aarch64.*:
-                            - macosx-arm64-custom-car
+                            - macosx64-aarch64-custom-car
                             - macosx64-aarch64-minidump-stackwalk
                             - macosx64-aarch64-fix-stacks
                         default: []
@@ -102,18 +109,13 @@ browsertime-tp6:
         limit-platforms:
             by-app:
                 chrome:
-                    - .*shippable.*
-                safari:
-                    - .*macos.*shippable.*
+                    - (?!macosx1500).*shippable.*
                 custom-car:
                     - macosx1500.*shippable.*
                     - linux.*shippable.*
                     - windows.*-64.*shippable.*
                 default: []
-        max-run-time:
-            by-subtest:
-                imgur: 4800
-                default: 4000
+        max-run-time: 4000
         mozharness:
             extra-options:
                 by-test-platform:
@@ -127,34 +129,15 @@ browsertime-tp6:
                         - --conditioned-profile=settled
                         - --extra-profiler-run
         run-on-projects:
-            by-subtest:
-                netflix:
-                    by-app:
-                        firefox:
-                            by-test-platform:
-                                linux.*shippable.*: [trunk]
-                                windows.*-64.*shippable.*: [trunk]
-                                macosx1470.*shippable.*: [trunk]
-                                default: []
+            by-app:
+                firefox:
+                    by-test-platform:
+                        .*64(?!.*nightlyasrelease).*shippable.*: [autoland]
                         default: []
-                twitch:
-                    by-app:
-                        firefox:
-                            by-test-platform:
-                                windows11-64-24h2.*shippable.*: []
-                                ^(?!windows11-64-24h2).*64(?!.*nightlyasrelease).*shippable.*: [trunk]
-                                default: []
-                        default: []
-                default:
-                    by-app:
-                        firefox:
-                            by-test-platform:
-                                .*64(?!.*nightlyasrelease).*shippable.*: [trunk]
-                                default: []
-                        default: []
+                default: []
         treeherder-symbol: Btime(tp6)
     raptor:
-        apps: [firefox, chrome, custom-car]
+        apps: [firefox]
         test: tp6
         run-visual-metrics: true
         subtests:
@@ -162,23 +145,11 @@ browsertime-tp6:
             - ebay
             - espn
             - expedia
-            - [facebook, fb]
             - [google-docs, gdocs]
-            - [google-mail, gmail]
             - [google-search, gsearch]
             - imdb
-            - imgur
-            - linkedin
             - microsoft
-            - netflix
-            - nytimes
-            - office
-            - outlook
-            - paypal
-            - pinterest
             - reddit
-            - tumblr
-            - twitch
             - wikia
             - youtube
     tier:
@@ -197,7 +168,6 @@ browsertime-responsiveness:
         run-visual-metrics: true
         subtests:
             - cnn-nav
-            - [facebook-nav, fbnav]
             - [reddit-billgates-ama, rdt-ama]
             - [reddit-billgates-post-1, rdt-post-1]
             - [reddit-billgates-post-2, rdt-post-2]
@@ -217,23 +187,13 @@ browsertime-responsiveness:
         by-app:
             firefox:
                 by-test-platform:
-                    .*64(?!.*nightlyasrelease).*shippable.*: [trunk]
+                    .*64(?!.*nightlyasrelease).*shippable.*: [autoland]
                     default: []
             default: []
 
 browsertime-tp6-essential:
     <<: *tp6-defaults
     <<: &tp6-essential-defaults
-        limit-platforms:
-            by-app:
-                chrome:
-                    - linux.*shippable.*
-                    - windows.*shippable.*
-                    - macosx1470.*shippable.*
-                custom-car:
-                    - linux.*shippable.*
-                    - windows.*-64.*shippable.*
-                default: []
         mozharness:
             extra-options:
                 by-test-platform:
@@ -248,28 +208,22 @@ browsertime-tp6-essential:
                         - --conditioned-profile=settled
                         - --extra-profiler-run
         raptor:
-            apps: [firefox, chrome, custom-car]
+            apps: [firefox]
             test: tp6
-            run-visual-metrics:
-                by-test-platform:
-                    macosx1400.*shippable.*: false
-                    # Bug 1845014 Resolve osx 1300 vismet permafails
-                    default: true
+            run-visual-metrics: true
             subtests:
                 - amazon
                 - [bing-search, bing]
                 - cnn
                 - fandom
                 - [google-slides, gslides]
-                - instagram
                 - twitter
                 - wikipedia
-                - yahoo-mail
         run-on-projects:
             by-app:
                 firefox:
                     by-test-platform:
-                        .*64(?!.*nightlyasrelease).*shippable.*: [trunk]
+                        .*64(?!.*nightlyasrelease).*shippable.*: [autoland]
                         default: []
                 default: []
         tier:
@@ -293,15 +247,13 @@ browsertime-tp6-bytecode:
             - cnn
             - fandom
             - [google-slides, gslides]
-            - instagram
             - twitter
             - wikipedia
-            - yahoo-mail
     run-on-projects:
         by-app:
             firefox:
                 by-test-platform:
-                    .*64(?!.*nightlyasrelease).*shippable.*: [trunk]
+                    .*64(?!.*nightlyasrelease).*shippable.*: [autoland]
                     default: []
             default: []
     mozharness:
@@ -328,18 +280,15 @@ browsertime-tp7:
         limit-platforms:
             by-app:
                 chrome:
-                    - .*shippable.*
+                    - (?!macosx1500).*shippable.*
                 safari:
-                    - .*macos.*shippable.*
+                    - macosx2700.*shippable.*
                 custom-car:
                     - macosx1500.*shippable.*
                     - linux.*shippable.*
                     - windows.*-64.*shippable.*
                 default: []
-        max-run-time:
-            by-subtest:
-                imgur: 4800
-                default: 4000
+        max-run-time: 4000
         mozharness:
             extra-options:
                 by-test-platform:
@@ -374,100 +323,122 @@ browsertime-tp7:
 
 browsertime-benchmark:
     description: Raptor (browsertime) Benchmark tests
+    limit-platforms:
+        by-app:
+            chrome:
+                by-subtest:
+                    media-capabilities:
+                        - .*64.*shippable.*
+                    (assorted-dom|matrix-react-bench|stylebench|unity-webgl|webaudio):
+                        - (?!macosx1500).*64.*shippable.*
+                    default:
+                        - .*64.*shippable.*
+            firefox:
+                by-subtest:
+                    # Bug 2087634 - Hangs on macosx1500 in any browser; chrome is excluded above
+                    unity-webgl:
+                        - (?!macosx1500).*
+                    default: []
+            safari:
+                - macosx2700.*shippable.*
+            safari-tp:
+                - macosx2700.*
+            custom-car:
+                - macosx1500.*shippable.*
+                - linux.*-64.*shippable.*
+                - windows.*-64.*shippable.*
+            default: []
     raptor:
-        apps: [firefox, chrome, safari, safari-tp, custom-car]
+        apps:
+            by-test-platform:
+                macosx2700.*: [safari, safari-tp]
+                default: [firefox, chrome, safari, safari-tp, custom-car]
         subtests:
-            by-variant:
-                no-nova:
-                    - [speedometer3, sp3]
-                default:
-                    by-test-platform:
-                        (macosx1400|macosx1500).*shippable.*:
-                            by-app:
-                                safari-tp:
-                                    - [speedometer3, sp3]
-                                    - [jetstream3, js3]
-                                safari:
-                                    - [jetstream3, js3]
-                                    - [speedometer2, sp2]
-                                    - [speedometer3, sp3]
-                                    - [motionmark-1-3, mm-1.3]
-                                    - [motionmark-htmlsuite-1-3, mm-h-1.3]
-                                default:
-                                    - [jetstream3, js3]
-                                    - [speedometer2, sp2]
-                                    - [speedometer3, sp3]
-                                    - [speedometer-experimental, sp-exp]
-                                    - [motionmark-1-3, mm-1.3]
-                                    - [motionmark-htmlsuite-1-3, mm-h-1.3]
-                        windows11-64-.*-hw-ref.*:
-                            by-app:
-                                safari: []
-                                safari-tp: []
-                                default:
-                                    - [speedometer3, sp3]
-                                    - [speedometer-experimental, sp-exp]
+            by-test-platform:
+                macosx2700.*shippable.*:
+                    by-app:
+                        safari-tp:
+                            - [speedometer3, sp3]
+                            - [jetstream3, js3]
+                        safari:
+                            - [jetstream3, js3]
+                            - [speedometer2, sp2]
+                            - [speedometer3, sp3]
+                            - [motionmark-1-3, mm-1.3]
+                            - [motionmark-htmlsuite-1-3, mm-h-1.3]
                         default:
-                            by-app:
-                                firefox:
-                                    - [assorted-dom, dom]
-                                    - [jetstream3, js3]
-                                    - [matrix-react-bench, mrb]
-                                    - [media-capabilities, mc]
-                                    - [motionmark-1-3, mm-1.3]
-                                    - [motionmark-htmlsuite-1-3, mm-h-1.3]
-                                    - [speedometer2, sp2]
-                                    - [speedometer3, sp3]
-                                    - [speedometer-experimental, sp-exp]
-                                    - [stylebench, sb]
-                                    - [twitch-animation, tw-a]
-                                    - [unity-webgl, ugl]
-                                    - [webaudio, wa]
-                                safari:
-                                    - [assorted-dom, dom]
-                                    - [jetstream3, js3]
-                                    # - [matrix-react-bench, mrb] Perma fails on osx 10.15.x machines (Bug 1807754)
-                                    - [motionmark-1-3, mm-1.3]
-                                    - [motionmark-htmlsuite-1-3, mm-h-1.3]
-                                    - [speedometer2, sp2]
-                                    # - [speedometer3, sp3] Perma fails on osx 10.15.x machines (Bug 1809535)
-                                    - [stylebench, sb]
-                                    # - [unity-webgl, ugl] Almost Perma failing on osx 10.15.x machines (Bug 1888398)
-                                    - [webaudio, wa]
-                                custom-car:
-                                    - [speedometer2, sp2]
-                                    - [speedometer3, sp3]
-                                    - [speedometer-experimental, sp-exp]
-                                    - [motionmark-1-3, mm-1.3]
-                                    - [motionmark-htmlsuite-1-3, mm-h-1.3]
-                                    - [jetstream3, js3]
-                                chrome:
-                                    - [assorted-dom, dom]
-                                    - [jetstream3, js3]
-                                    - [matrix-react-bench, mrb]
-                                    - [media-capabilities, mc]
-                                    - [motionmark-1-3, mm-1.3]
-                                    - [motionmark-htmlsuite-1-3, mm-h-1.3]
-                                    - [speedometer2, sp2]
-                                    - [speedometer3, sp3]
-                                    - [speedometer-experimental, sp-exp]
-                                    - [stylebench, sb]
-                                    - [unity-webgl, ugl]
-                                    - [webaudio, wa]
-                                default:
-                                    - [assorted-dom, dom]
-                                    - [jetstream3, js3]
-                                    - [matrix-react-bench, mrb]
-                                    - [motionmark-1-3, mm-1.3]
-                                    - [motionmark-htmlsuite-1-3, mm-h-1.3]
-                                    - [speedometer2, sp2]
-                                    - [speedometer3, sp3]
-                                    - [stylebench, sb]
-                                    - [unity-webgl, ugl]
-                                    - [webaudio, wa]
+                            - [jetstream3, js3]
+                            - [speedometer2, sp2]
+                            - [speedometer3, sp3]
+                            - [speedometer-experimental, sp-exp]
+                            - [motionmark-1-3, mm-1.3]
+                            - [motionmark-htmlsuite-1-3, mm-h-1.3]
+                windows11-64-.*-hw-ref.*:
+                    by-app:
+                        safari: []
+                        safari-tp: []
+                        default:
+                            - [speedometer3, sp3]
+                            - [speedometer-experimental, sp-exp]
+                default:
+                    by-app:
+                        firefox:
+                            - [assorted-dom, dom]
+                            - [jetstream3, js3]
+                            - [matrix-react-bench, mrb]
+                            - [media-capabilities, mc]
+                            - [motionmark-1-3, mm-1.3]
+                            - [motionmark-htmlsuite-1-3, mm-h-1.3]
+                            - [speedometer2, sp2]
+                            - [speedometer3, sp3]
+                            - [speedometer-experimental, sp-exp]
+                            - [stylebench, sb]
+                            - [twitch-animation, tw-a]
+                            - [unity-webgl, ugl]
+                            - [webaudio, wa]
+                        safari:
+                            - [assorted-dom, dom]
+                            - [jetstream3, js3]
+                            # - [matrix-react-bench, mrb] Perma fails on osx 10.15.x machines (Bug 1807754)
+                            - [motionmark-1-3, mm-1.3]
+                            - [motionmark-htmlsuite-1-3, mm-h-1.3]
+                            - [speedometer2, sp2]
+                            # - [speedometer3, sp3] Perma fails on osx 10.15.x machines (Bug 1809535)
+                            - [stylebench, sb]
+                            # - [unity-webgl, ugl] Almost Perma failing on osx 10.15.x machines (Bug 1888398)
+                            - [webaudio, wa]
+                        custom-car:
+                            - [speedometer2, sp2]
+                            - [speedometer3, sp3]
+                            - [speedometer-experimental, sp-exp]
+                            - [motionmark-1-3, mm-1.3]
+                            - [motionmark-htmlsuite-1-3, mm-h-1.3]
+                            - [jetstream3, js3]
+                        chrome:
+                            - [assorted-dom, dom]
+                            - [jetstream3, js3]
+                            - [matrix-react-bench, mrb]
+                            - [media-capabilities, mc]
+                            - [motionmark-1-3, mm-1.3]
+                            - [motionmark-htmlsuite-1-3, mm-h-1.3]
+                            - [speedometer2, sp2]
+                            - [speedometer3, sp3]
+                            - [speedometer-experimental, sp-exp]
+                            - [stylebench, sb]
+                            - [unity-webgl, ugl]
+                            - [webaudio, wa]
+                        default:
+                            - [assorted-dom, dom]
+                            - [jetstream3, js3]
+                            - [matrix-react-bench, mrb]
+                            - [motionmark-1-3, mm-1.3]
+                            - [motionmark-htmlsuite-1-3, mm-h-1.3]
+                            - [speedometer2, sp2]
+                            - [speedometer3, sp3]
+                            - [stylebench, sb]
+                            - [unity-webgl, ugl]
+                            - [webaudio, wa]
     treeherder-symbol: Btime()
-    variants:
-        - no-nova
     tier:
         by-app:
             firefox:
@@ -493,7 +464,6 @@ browsertime-benchmark:
                         by-test-platform:
                             windows11-64-24h2-shippable/opt: [trunk-only]
                             linux.*shippable.*: [trunk-only]
-                            macosx1470.*shippable.*: [trunk-only]
                             macosx1500.*shippable.*: [trunk-only]
                             default: []
                     default: []
@@ -505,15 +475,12 @@ browsertime-benchmark:
                             windows11-64-shippable(-qr)?/opt: [trunk]
                             windows11-64-24h2-shippable/opt: [trunk]
                             linux.*shippable.*: [trunk]
-                            macosx1470.*shippable.*: [trunk]
-                            macosx1400.*shippable.*: [trunk]
                             macosx1500.*shippable.*: [trunk]
                             .*nightlyasrelease.*: [autoland, mozilla-central]
                             default: []
                     safari-tp:
                         by-test-platform:
-                            macosx1400.*: [mozilla-central]
-                            macosx1500.*: [mozilla-central]
+                            macosx2700.*: [mozilla-central]
                             default: []
                     default: []
             unity-webgl:
@@ -543,27 +510,21 @@ browsertime-benchmark:
                 by-app:
                     firefox:
                         by-test-platform:
-                            (?!macosx1400|macosx1500).*64.*shippable.*/.*: [trunk]
-                            macosx1400.*shippable.*: [mozilla-central]
-                            macosx1500.*shippable.*: [mozilla-central]
+                            .*64.*shippable.*/.*: [trunk]
                             default: []
                     default: []
             motionmark-htmlsuite-1-3:
                 by-app:
                     firefox:
                         by-test-platform:
-                            (?!macosx1400|macosx1500).*64.*shippable.*/.*: [trunk]
-                            macosx1400.*shippable.*: [mozilla-central]
-                            macosx1500.*shippable.*: [mozilla-central]
+                            .*64.*shippable.*/.*: [trunk]
                             default: []
                     default: []
             default:
                 by-app:
                     firefox:
                         by-test-platform:
-                            (?!macosx1400|macosx1500).*64.*shippable.*/.*: [trunk]
-                            macosx1400.*shippable.*: [mozilla-central]
-                            macosx1500.*shippable.*: [mozilla-central]
+                            .*64.*shippable.*/.*: [trunk]
                             default: []
                     default: []
     max-run-time:
@@ -579,7 +540,6 @@ browsertime-benchmark:
             unity-webgl: 2400
             speedometer3:
                 by-test-platform:
-                    macosx1400.*shippable.*: 4200
                     macosx1500.*shippable.*: 4200
                     macosx1500.*nightlyasrelease.*: 4200
                     default: 2100
@@ -595,8 +555,8 @@ browsertime-benchmark:
             by-subtest:
                 jetstream3:
                     by-test-platform:
-                        macosx1400.*shippable.*:
-                            - --page-timeout=900000
+                        linux.*shippable.*: [--power-profile=performance]
+                        linux.*nightlyasrelease.*: [--power-profile=performance]
                         macosx1500.*shippable.*:
                             - --page-timeout=900000
                         default: []
@@ -618,9 +578,6 @@ browsertime-benchmark:
                             - --extra-profiler-run
                 default:
                     by-test-platform:
-                        macosx1400.*shippable.*:
-                            - --extra-profiler-run
-                            - --page-timeout=900000
                         macosx1500.*shippable.*:
                             - --extra-profiler-run
                             - --page-timeout=900000
@@ -715,7 +672,7 @@ browsertime-youtube-playback:
     limit-platforms:
         by-subtest:
             youtube-playback-av1-sfr:
-                - macosx1470-64-shippable/opt
+                - macosx1500-aarch64-shippable/opt
             default: []
     max-run-time:
         by-subtest:
@@ -763,7 +720,7 @@ browsertime-tp6-live:
             - --live-sites
             - --extra-profiler-run
     raptor:
-        apps: [firefox, chrome, safari]
+        apps: [firefox]
         test: tp6
         run-visual-metrics: true
         lull-schedule:
@@ -771,88 +728,19 @@ browsertime-tp6-live:
                 .*shippable.*: 1w
                 default: ""
         subtests:
-            by-app:
-                safari:
-                    - amazon
-                    - [bing-search, bing]
-                    - ebay
-                    # - [facebook, fb] Perma fails on osx 10.15.7
-                    - fandom
-                    - [google-docs, gdocs]
-                    - [google-mail, gmail]
-                    - [google-search, gsearch]
-                    - [google-slides, gslides]
-                    - imdb
-                    - imgur
-                    # - instagram # (see bug 1736999)
-                    - linkedin
-                    - microsoft
-                    # - netflix # Perma fails on osx 10.15.7 (Bug 1802922)
-                    # - office (site loads blank page if not signed in)
-                    # - outlook Perma fails on osx 10.15.7
-                    - paypal
-                    - pinterest
-                    - reddit
-                    - tumblr
-                    - twitch
-                    # - twitter Perma fails on osx 10.15.7
-                    - wikipedia
-                    - yahoo-mail
-                    - youtube
-                chrome:
-                    - amazon
-                    - [bing-search, bing]
-                    - ebay
-                    - [facebook, fb]
-                    - fandom
-                    - [google-docs, gdocs]
-                    - [google-mail, gmail]
-                    - [google-search, gsearch]
-                    - [google-slides, gslides]
-                    - imdb
-                    # - imgur (see bugs 1825337 & 1817420)
-                    - instagram
-                    - linkedin
-                    - microsoft
-                    - netflix
-                    # - office (site loads blank page if not signed in)
-                    - outlook
-                    - paypal
-                    - pinterest
-                    - reddit
-                    - tumblr
-                    - twitch
-                    - twitter
-                    - wikipedia
-                    - yahoo-mail
-                    - youtube
-                default:
-                    - amazon
-                    - [bing-search, bing]
-                    - ebay
-                    - [facebook, fb]
-                    - fandom
-                    - [google-docs, gdocs]
-                    - [google-mail, gmail]
-                    - [google-search, gsearch]
-                    - [google-slides, gslides]
-                    - imdb
-                    - imgur
-                    - instagram
-                    - linkedin
-                    - microsoft
-                    - netflix
-                    # - office (site loads blank page if not signed in)
-                    - outlook
-                    - paypal
-                    - pinterest
-                    - reddit
-                    - tumblr
-                    - twitch
-                    - twitter
-                    - wikipedia
-                    - yahoo-mail
-                    - youtube
+            - amazon
+            - [bing-search, bing]
+            - ebay
+            - fandom
+            - [google-docs, gdocs]
+            - [google-search, gsearch]
+            - [google-slides, gslides]
+            - imdb
+            - microsoft
+            - reddit
+            - twitter
+            - wikipedia
+            - youtube
     run-on-projects: []
     treeherder-symbol: Btime-live(tp6)
     tier: 3
@@ -904,7 +792,7 @@ browsertime-tp6-profiling:
         by-test-platform:
             linux.*shippable.*: [mozilla-central]
             windows.*shippable.*: [mozilla-central]
-            macosx1470.*shippable.*: [mozilla-central]
+            macosx1500.*shippable.*: [mozilla-central]
             default: []
     tier:
         by-app:
@@ -946,6 +834,11 @@ browsertime-media-playback:
                     - [mp-2160p30-h264-hw, mp-h264-4k]
                     - [mp-idle, mp-idle]
     description: Raptor (browsertime) media playback power test
+    limit-platforms:
+        by-app:
+            chrome:
+                - .*64.*shippable.*
+            default: []
     max-run-time: 2700
     run-on-projects:
         by-app:
@@ -966,7 +859,7 @@ browsertime-media-seek:
         by-app:
             chrome:
                 - linux.*shippable.*
-                - macosx1470.*shippable.*
+                - macosx1500.*shippable.*
             default: []
     max-run-time: 2700
     run-on-projects:
@@ -1153,7 +1046,7 @@ browsertime-nav-bench:
                     windows11-64-24h2-nightlyasrelease.*: [autoland]
                     default: []
             default: []
-    tier: 3
+    tier: 2
     treeherder-symbol: Btime(nav-bench)
     mozharness:
         extra-options:
@@ -1161,13 +1054,22 @@ browsertime-nav-bench:
                 windows.*:
                     - --browsertime-no-ffwindowrecorder
                     - --conditioned-profile=settled
+                linux.*shippable.*:
+                    - --conditioned-profile=settled
+                    - --power-profile=performance
+                linux.*nightlyasrelease.*:
+                    - --conditioned-profile=settled
+                    - --power-profile=performance
                 default:
                     - --conditioned-profile=settled
 
 browsertime-video-playback-latency:
     <<: *tp6-defaults
     raptor:
-        apps: [firefox, chrome, safari]
+        apps:
+            by-test-platform:
+                macosx2700.*: [safari]
+                default: [firefox, chrome, safari]
         test: video-playback-latency
         run-visual-metrics: true
         subtests:
@@ -1179,6 +1081,13 @@ browsertime-video-playback-latency:
                     - vpl-h264
                     - vpl-vp9
     description: Raptor (browsertime) Video playback latency test
+    limit-platforms:
+        by-app:
+            chrome:
+                - .*shippable.*
+            safari:
+                - macosx2700.*shippable.*
+            default: []
     mozharness:
         extra-options:
             by-test-platform:
@@ -1193,13 +1102,23 @@ browsertime-video-playback-latency:
         by-app:
             firefox:
                 by-test-platform:
-                    macosx1470.*shippable.*: [autoland, mozilla-central]
+                    macosx1500.*shippable.*: [autoland, mozilla-central]
                     linux.*shippable.*: [autoland, mozilla-central]
                     default: []
             default: []
     treeherder-symbol: Btime(vpl)
 
 browsertime-webcodecs:
+    limit-platforms:
+        by-app:
+            chrome:
+                - .*64.*shippable.*
+            safari:
+                - macosx2700.*shippable.*
+            custom-car:
+                - linux.*-64.*shippable.*
+                - windows.*-64.*shippable.*
+            default: []
     raptor:
         apps: [firefox, chrome, safari, custom-car]
         test: webcodecs
@@ -1329,10 +1248,29 @@ browsertime-webcodecs:
     description: Raptor (browsertime) WebCodecs test
     mozharness:
         extra-options:
-            - --extra-profiler-run
+            by-app:
+                firefox:
+                    - --conditioned-profile=settled
+                    - --extra-profiler-run
+                default:
+                    by-test-platform:
+                        # Chrome's out-of-process video capture service crashes on Windows when capturing
+                        # from the fake camera, so run it in the browser process there.
+                        windows.*:
+                            - --conditioned-profile=settled
+                            - --extra-profiler-run
+                            - --browsertime-arg=chrome.args=--enable-features=RunVideoCaptureServiceInBrowserProcess
+                        default:
+                            - --conditioned-profile=settled
+                            - --extra-profiler-run
     run-on-projects:
         by-app:
-            firefox: [autoland, mozilla-central]
+            firefox:
+                by-test-platform:
+                    linux.*shippable.*: [autoland, mozilla-central]
+                    windows.*shippable.*: [autoland, mozilla-central]
+                    macosx1500.*shippable.*: [autoland, mozilla-central]
+                    default: []
             default: []
     tier:
         by-app:
@@ -1353,6 +1291,7 @@ browsertime-speculation-rules:
             - [prefetch-list-eager, pfl-eag]
             - [prefetch-list-moderate, pfl-mod]
             - [prefetch-list-conservative, pfl-con]
+            - [prefetch-list-inflight, pfl-inf]
     description: Raptor (browsertime) Speculation Rules prefetch pageload test
     limit-platforms:
         by-app:
@@ -1425,7 +1364,7 @@ browsertime-tp6-webextensions:
             firefox:
                 by-test-platform:
                     macosx1100.*shippable.*: [mozilla-central]
-                    .*64(?!.*nightlyasrelease).*shippable.*: [trunk-only]
+                    .*64(?!.*nightlyasrelease).*shippable.*: [autoland]
                     default: []
             default: []
     mozharness:
@@ -1451,7 +1390,7 @@ browsertime-indexeddb:
     limit-platforms:
         by-app:
             chrome:
-                - .*shippable.*
+                - (?!macosx1500).*shippable.*
             custom-car:
                 - macosx1500.*shippable.*
                 - linux.*shippable.*
@@ -1536,6 +1475,23 @@ browsertime-trr-performance:
     tier: 3
     treeherder-symbol: Btime(trrperf)
 
+browsertime-doh-busy-site:
+    raptor:
+        apps: [firefox]
+        run-visual-metrics: false
+        subtests:
+            - busydoh
+    description: Raptor (browsertime) DoH lookup timings while replaying recorded news-site request timelines
+    limit-platforms:
+        - .*shippable.*
+    max-run-time: 600
+    mozharness:
+        extra-options:
+            - --extra-profiler-run
+    run-on-projects: []
+    tier: 3
+    treeherder-symbol: Btime(dohbusy)
+
 browsertime-hev3-connection:
     raptor:
         apps: [firefox, chrome]
@@ -1560,13 +1516,12 @@ browsertime-hev3-connection:
             firefox:
                 by-test-platform:
                     linux2404-64-shippable/opt: [mozilla-central]
-                    macosx1470-64-shippable/opt: [mozilla-central]
+                    macosx1500-aarch64-shippable/opt: [mozilla-central]
                     windows11-64-24h2-shippable/opt: [mozilla-central]
                     default: []
             chrome:
                 by-test-platform:
                     linux2404-64-shippable/opt: [mozilla-central]
-                    macosx1470-64-shippable/opt: [mozilla-central]
                     windows11-64-24h2-shippable/opt: [mozilla-central]
                     default: []
             default: []

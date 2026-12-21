@@ -8,6 +8,8 @@
 nspr_cflags=
 nspr_cxxflags=
 nspr_ldflags=
+nspr_dllflags=
+nspr_opt=
 
 # Try to avoid bmake on OS X and BSD systems
 if hash gmake 2>/dev/null; then
@@ -19,6 +21,9 @@ nspr_set_flags()
     nspr_cflags="$CFLAGS $@"
     nspr_cxxflags="$CXXFLAGS $@"
     nspr_ldflags="$LDFLAGS $@"
+    if [[ "$platform" = *_NT* ]]; then
+        nspr_opt="--enable-win32-target=WIN95" # Use the same NSPR Windows target as Gecko.
+    fi
 }
 
 # Echo the path from $2 to $1, given two absolute, symlink-free directories.
@@ -75,9 +80,24 @@ nspr_build()
     fi
     if [ "$target_arch" = "x64" ]; then
         extra_params+=(--enable-64bit)
+    elif [ "$target_arch" = "arm64" ] || [ "$target_arch" = "aarch64" ]; then
+        extra_params+=(--enable-64bit)
+        if [ "$msvc" = 1 ]; then
+            extra_params+=(--host=aarch64-pc-mingw32)
+        fi
     fi
+    extra_params+=($nspr_opt)
 
-    if [[ -n "$CC" && -n "$build_tools_cc" && "$CC" != "$build_tools_cc" ]]; then
+    if [ -n "$nspr_target" ]; then
+        # Set by coreconf/android.sh and coreconf/ios.sh. NSPR builds tools
+        # such as nsinstall with HOST_CC and runs them during the build, so
+        # that has to be a compiler for this machine. config.guess also runs
+        # CC_FOR_BUILD to identify this machine: with CC, which is the target
+        # compiler, x86_64 Android looks native and NSPR doesn't cross-compile.
+        HOST_CC="${build_tools_cc:-cc}"
+        export CC_FOR_BUILD="$HOST_CC"
+        extra_params+=(--target="$nspr_target")
+    elif [[ -n "$CC" && -n "$build_tools_cc" && "$CC" != "$build_tools_cc" ]]; then
         # If build_tools_cc is specified, we expect CC to include a target
         # triple e.g. "CC=powerpc-linux-gnu-gcc". NSPR, confusingly, uses
         # "HOST_CC" to build tools like nsinstall that are called during the
@@ -91,7 +111,8 @@ nspr_build()
     pushd "$nspr_dir" >/dev/null
 
     CFLAGS="$nspr_cflags" CXXFLAGS="$nspr_cxxflags" \
-          LDFLAGS="$nspr_ldflags" HOST_CC="$HOST_CC" CC="$CC" CXX="$CCC" \
+          LDFLAGS="$nspr_ldflags" DLLFLAGS="$nspr_dllflags" \
+          HOST_CC="$HOST_CC" CC="$CC" CXX="$CCC" \
           run_verbose "$nspr_configure" "${extra_params[@]}" "$@"
     popd >/dev/null
     echo "NSPR [2/5] make ..."
@@ -124,6 +145,12 @@ set_nspr_path()
 {
     local include=$(echo "$1" | cut -d: -f1)
     local lib=$(echo "$1" | cut -d: -f2)
+    # Only the WINNT target defines WINNT in prcpucfg.h.
+    if [[ "$platform" = *_NT* ]] && [ -f "$include/prcpucfg.h" ] &&
+           grep -q 'define WINNT' "$include/prcpucfg.h"; then
+        echo "$include is a WINNT-target NSPR; NSS only supports WIN95." 1>&2
+        exit 1
+    fi
     gyp_params+=(-Dnspr_include_dir="$include")
     gyp_params+=(-Dnspr_lib_dir="$lib")
 }

@@ -24,7 +24,13 @@ unsafe impl Sync for OpaqueElement {}
 impl OpaqueElement {
     /// Creates a new OpaqueElement from an arbitrarily-typed pointer.
     pub fn new<T>(ptr: &T) -> Self {
-        OpaqueElement(NonNull::from_ref(ptr).cast())
+        // TODO: with rust 1.89, this can just be
+        // `OpaqueElement(NonNull::from_ref(ptr).cast())`
+        unsafe {
+            OpaqueElement(NonNull::new_unchecked(
+                ptr as *const T as *const () as *mut (),
+            ))
+        }
     }
 
     /// Creates a new OpaqueElement from a type-erased non-null pointer
@@ -177,4 +183,18 @@ pub trait Element: Sized + Copy + Clone + Debug {
     /// Add hashes unique to this element to the given filter, returning true
     /// if any got added.
     fn add_element_unique_hashes(&self, filter: &mut BloomFilter) -> bool;
+
+    /// The filter summarizing the names present in this element's subtree,
+    /// including the element itself. See the `subtree_filter` module.
+    ///
+    /// The default implementation has every bit set, which never rejects.
+    fn subtree_filter(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Whether this element's subtree may contain all of the required hashes.
+    #[inline]
+    fn subtree_may_have_hashes(&self, hashes: u64) -> bool {
+        (self.subtree_filter() & hashes) == hashes
+    }
 }

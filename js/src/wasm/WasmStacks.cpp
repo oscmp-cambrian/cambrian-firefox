@@ -756,6 +756,11 @@ void ContStack::traceSuspended(JSTracer* trc, JSObject* src) {
     }
     ++iter;
   }
+
+  // Keep the initial function's instance alive, as TraceJitFrames does when
+  // crossing the base frame of a running stack.
+  TraceInstanceEdge(trc, baseFrame()->calleeInstance(),
+                    "cont base frame instance");
 }
 
 void ContStack::updateSuspendedForMovingGC(Nursery& nursery) {
@@ -877,7 +882,7 @@ ContStackArena::~ContStackArena() {
 /* static */
 UniqueContStackArena ContStackArena::create(ContStackAllocator* owner) {
   size_t arenaSize = owner->arenaSize();
-  void* arenaBase = gc::MapAlignedPages(arenaSize, ContStackAlignment);
+  void* arenaBase = gc::MapAlignedPagesAsStack(arenaSize, ContStackAlignment);
   if (!arenaBase) {
     return nullptr;
   }
@@ -1256,7 +1261,7 @@ void EmitSwitchStack(MacroAssembler& masm, Register switchTarget,
   // Switch to the destination instance from the switch target.
   masm.loadPtr(Address(switchTarget, offsetof(wasm::SwitchTarget, instance)),
                InstanceReg);
-  masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
+  masm.loadWasmPinnedRegsFromInstance();
 #  ifdef WASM_HAS_HEAPREG
   MOZ_ASSERT(HeapReg != scratch1 && HeapReg != scratch2 && HeapReg != scratch3);
 #  endif
@@ -1358,7 +1363,7 @@ void EmitFindHandler(MacroAssembler& masm, Register instance, Register tag,
 
   Label isNotNull1;
   masm.branchTestPtr(Assembler::NonZero, scratch1, scratch1, &isNotNull1);
-  masm.breakpoint();
+  masm.crash();
   masm.bind(&isNotNull1);
 
   // Linear search over linked-list of wasm::Handlers to find the matching

@@ -4,8 +4,6 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-#![expect(clippy::unwrap_used, reason = "This is example code.")]
-
 use std::{
     collections::VecDeque,
     fmt::Display,
@@ -14,7 +12,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _},
     num::NonZeroUsize,
     path::PathBuf,
-    pin::Pin,
+    pin::{Pin, pin},
     process::exit,
     time::Instant,
 };
@@ -35,7 +33,7 @@ use futures::{
     future::{Either, select},
 };
 use http::Uri as Url;
-use neqo_common::{Datagram, Role, qdebug, qerror, qinfo, qlog::Qlog};
+use neqo_common::{Datagram, Role, qlog::Qlog};
 use neqo_http3::Header;
 use neqo_transport::{AppError, CloseReason, ConnectionId, OutputBatch, Version};
 use neqo_udp::RecvBuf;
@@ -47,8 +45,9 @@ use nss::{
 use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error;
 use tokio::time::Sleep;
+use tracing::{debug, error, info};
 
-use crate::{SharedArgs, now};
+use crate::{SharedArgs, contained_path, now, report_stats};
 
 mod http09;
 mod http3;
@@ -157,10 +156,6 @@ pub struct Args {
     #[arg(name = "upload-size", long, default_value = "100")]
     upload_size: usize,
 
-    /// Print connection stats after close.
-    #[arg(name = "stats", long)]
-    stats: bool,
-
     /// The length of the local connection ID.
     #[arg(name = "cid-length", short = 'l', long, default_value = "0",
           value_parser = clap::value_parser!(u8).range(..=20))]
@@ -170,7 +165,11 @@ pub struct Args {
 impl Args {
     #[must_use]
     #[cfg(any(test, feature = "bench"))]
-    #[expect(clippy::missing_panics_doc, reason = "This is example code.")]
+    #[expect(
+        clippy::missing_panics_doc,
+        clippy::unwrap_used,
+        reason = "This is example code."
+    )]
     pub fn new(
         server_addr: Option<SocketAddr>,
         num_requests: usize,
@@ -207,7 +206,6 @@ impl Args {
             ipv6_only: false,
             test: None,
             upload_size,
-            stats: false,
             cid_len: 0,
         }
     }
@@ -231,12 +229,12 @@ impl Args {
         };
 
         if self.key_update {
-            qerror!("internal option key_update set by user");
+            error!("internal option key_update set by user");
             exit(127)
         }
 
         if self.resume {
-            qerror!("internal option resume set by user");
+            error!("internal option resume set by user");
             exit(127)
         }
 
@@ -253,7 +251,7 @@ impl Args {
                 self.shared.alpn = String::from("h3");
                 if let Some(testcase) = &self.test {
                     if testcase.as_str() != "upload" {
-                        qerror!("Unsupported test case: {testcase}");
+                        error!("Unsupported test case: {testcase}");
                         exit(127)
                     }
 
@@ -263,14 +261,14 @@ impl Args {
             "handshake" | "transfer" | "retry" | "ecn" => {}
             "resumption" => {
                 if self.urls.len() < 2 {
-                    qerror!("Warning: resumption test won't work without >1 URL");
+                    error!("Warning: resumption test won't work without >1 URL");
                     exit(127);
                 }
                 self.resume = true;
             }
             "zerortt" => {
                 if self.urls.len() < 2 {
-                    qerror!("Warning: zerortt test won't work without >1 URL");
+                    error!("Warning: zerortt test won't work without >1 URL");
                     exit(127);
                 }
                 self.shared.quic_parameters.no_sni_slicing = false;
@@ -314,8 +312,6 @@ fn get_output_file(
     all_paths: &mut Vec<PathBuf>,
 ) -> Option<BufWriter<File>> {
     if let Some(dir) = output_dir {
-        let mut out_path = dir.clone();
-
         let url_path = if url.path() == "/" {
             // If no path is given... call it "root"?
             "root"
@@ -323,14 +319,17 @@ fn get_output_file(
             // Omit leading slash
             &url.path()[1..]
         };
-        out_path.push(url_path);
+        let Some(out_path) = contained_path(dir, url_path) else {
+            error!("path {url_path} escapes {}", dir.display());
+            return None;
+        };
 
         if all_paths.contains(&out_path) {
-            qerror!("duplicate path {}", out_path.display());
+            error!("duplicate path {}", out_path.display());
             return None;
         }
 
-        qinfo!("Saving {url} to {}", out_path.display());
+        info!("Saving {url} to {}", out_path.display());
 
         if let Some(parent) = out_path.parent() {
             create_dir_all(parent).ok()?;
@@ -360,7 +359,8 @@ async fn ready(
     socket: &crate::udp::Socket,
     mut timeout: Option<&mut Pin<Box<Sleep>>>,
 ) -> Result<Ready, io::Error> {
-    let socket_ready = Box::pin(socket.readable()).map_ok(|()| Ready::Socket);
+    let readable = pin!(socket.readable());
+    let socket_ready = readable.map_ok(|()| Ready::Socket);
     let timeout_ready = timeout
         .as_mut()
         .map_or_else(|| Either::Right(futures::future::pending()), Either::Left)
@@ -384,6 +384,8 @@ enum CloseState {
 
 /// Network client, e.g. [`neqo_transport::Connection`] or [`neqo_http3::Http3Client`].
 trait Client {
+    const NO_ERROR: AppError;
+
     fn process_multiple_output(&mut self, now: Instant, max_datagrams: NonZeroUsize)
     -> OutputBatch;
     fn process_multiple_input<'a>(
@@ -400,7 +402,6 @@ trait Client {
 }
 
 struct Runner<'a, H: Handler> {
-    local_addr: SocketAddr,
     socket: &'a mut crate::udp::Socket,
     client: H::Client,
     handler: H,
@@ -411,14 +412,12 @@ struct Runner<'a, H: Handler> {
 
 impl<'a, H: Handler> Runner<'a, H> {
     fn new(
-        local_addr: SocketAddr,
         socket: &'a mut crate::udp::Socket,
         client: H::Client,
         handler: H,
         args: &'a Args,
     ) -> Self {
         Self {
-            local_addr,
             socket,
             client,
             handler,
@@ -429,6 +428,15 @@ impl<'a, H: Handler> Runner<'a, H> {
     }
 
     async fn run(mut self) -> Res<Option<ResumptionToken>> {
+        let res = self.transfer().await;
+        if self.args.shared.stats_enabled() {
+            report_stats(&self.client.stats(), self.args.shared.stats_file.as_deref());
+        }
+        res?;
+        Ok(self.handler.take_token())
+    }
+
+    async fn transfer(&mut self) -> Res<()> {
         loop {
             let handler_done = self.handler.handle(&mut self.client)?;
             self.process_output().await?;
@@ -439,10 +447,12 @@ impl<'a, H: Handler> Runner<'a, H> {
             match (handler_done, self.client.is_closed()?) {
                 // more work; or no more work, already closing connection
                 (true, CloseState::Closing) | (false, _) => {}
-                // no more work, closing connection
+                // no more work, close and stop
                 (true, CloseState::NotClosing) => {
-                    self.client.close(now(), 0, "kthxbye!");
-                    continue;
+                    self.client.close(now(), H::Client::NO_ERROR, "kthxbye!");
+                    // Skip the closing period (RFC 9000 Section 10.2) after flushing.
+                    self.process_output().await?;
+                    break;
                 }
                 // no more work, connection closed, terminating
                 (true, CloseState::Closed) => break,
@@ -456,11 +466,7 @@ impl<'a, H: Handler> Runner<'a, H> {
             }
         }
 
-        if self.args.stats {
-            qinfo!("{:?}", self.client.stats());
-        }
-
-        Ok(self.handler.take_token())
+        Ok(())
     }
 
     async fn process_output(&mut self) -> Result<(), io::Error> {
@@ -469,7 +475,7 @@ impl<'a, H: Handler> Runner<'a, H> {
                 .socket
                 .max_gso_segments()
                 .try_into()
-                .inspect_err(|_| qerror!("Socket return GSO size of 0"))
+                .inspect_err(|_| error!("Socket return GSO size of 0"))
                 .map_err(|_| io::Error::from(ErrorKind::Unsupported))?;
 
             match self.client.process_multiple_output(now(), max_datagrams) {
@@ -486,7 +492,7 @@ impl<'a, H: Handler> Runner<'a, H> {
                         Err(e)
                             if e.raw_os_error() == Some(libc::EIO) && dgram.num_datagrams() > 1 =>
                         {
-                            qinfo!(
+                            info!(
                                 "`libc::sendmsg` failed with {e}; quinn-udp will halt segmentation offload"
                             );
                             // Drop the packets and let QUIC handle retransmission.
@@ -496,12 +502,12 @@ impl<'a, H: Handler> Runner<'a, H> {
                     }
                 },
                 OutputBatch::Callback(new_timeout) => {
-                    qdebug!("Setting timeout of {new_timeout:?}");
+                    debug!("Setting timeout of {new_timeout:?}");
                     self.timeout = Some(Box::pin(tokio::time::sleep(new_timeout)));
                     break;
                 }
                 OutputBatch::None => {
-                    qdebug!("Output::None");
+                    debug!("Output::None");
                     break;
                 }
             }
@@ -511,7 +517,7 @@ impl<'a, H: Handler> Runner<'a, H> {
     }
 
     async fn process_multiple_input(&mut self) -> Res<()> {
-        while let Some(dgrams) = self.socket.recv(self.local_addr, &mut self.recv_buf)? {
+        while let Some(dgrams) = self.socket.recv(&mut self.recv_buf)? {
             self.client.process_multiple_input(dgrams, now());
             self.process_output().await?;
         }
@@ -573,12 +579,7 @@ fn urls_by_origin(urls: &[Url]) -> impl Iterator<Item = ((String, u16), VecDeque
     reason = "This is example code."
 )]
 pub async fn client(mut args: Args) -> Res<()> {
-    neqo_common::log::init(
-        args.shared
-            .verbose
-            .as_ref()
-            .map(clap_verbosity_flag::Verbosity::log_level_filter),
-    );
+    neqo_common::log::init(args.shared.level_filter());
     init()?;
 
     args.update_for_tests();
@@ -587,7 +588,7 @@ pub async fn client(mut args: Args) -> Res<()> {
 
     for ((host, port), mut urls) in urls_by_origin(&args.urls) {
         if args.resume && urls.len() < 2 {
-            qerror!("Resumption to {host} cannot work without at least 2 URLs");
+            error!("Resumption to {host} cannot work without at least 2 URLs");
             exit(127);
         }
 
@@ -598,16 +599,16 @@ pub async fn client(mut args: Args) -> Res<()> {
             )
         });
         let Some(remote_addr) = remote_addr else {
-            qerror!("No compatible address found for: {host}");
+            error!("No compatible address found for: {host}");
             exit(1);
         };
         let mut socket = crate::udp::Socket::bind(local_addr_for(&remote_addr, 0))?;
         if socket.may_fragment() {
-            qinfo!("Datagrams may be fragmented by the IP layer. Disabling PMTUD.");
+            info!("Datagrams may be fragmented by the IP layer. Disabling PMTUD.");
             args.shared.quic_parameters.no_pmtud = true;
         }
-        let real_local = socket.local_addr().unwrap();
-        qinfo!(
+        let real_local = socket.local_addr();
+        info!(
             "{} Client connecting: {real_local:?} -> {remote_addr:?}",
             args.shared.alpn
         );
@@ -620,7 +621,7 @@ pub async fn client(mut args: Args) -> Res<()> {
                     std::fs::read(path)?,
                     // Expiry is a client-side hint only; the TLS ticket itself
                     // carries its own lifetime enforced by the server.
-                    now() + std::time::Duration::from_secs(86400),
+                    now() + std::time::Duration::from_hours(24),
                 ))
             })
             .transpose()?;
@@ -640,22 +641,22 @@ pub async fn client(mut args: Args) -> Res<()> {
 
                 let handler = http3::Handler::new(to_request, args.clone());
 
-                Box::pin(Runner::new(real_local, &mut socket, client, handler, &args).run()).await?
+                Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await?
             } else {
                 let client = http09::create_client(&args, real_local, remote_addr, &host, token)
                     .expect("failed to create client");
 
                 let handler = http09::Handler::new(to_request, &args);
 
-                Box::pin(Runner::new(real_local, &mut socket, client, handler, &args).run()).await?
+                Box::pin(Runner::new(&mut socket, client, handler, &args).run()).await?
             };
         }
 
         if let (Some(path), Some(tok)) = (&args.save_token, &token) {
             if let Err(e) = std::fs::write(path, tok.as_ref()) {
-                qerror!("Failed to save token to {}: {e}", path.display());
+                error!("Failed to save token to {}: {e}", path.display());
             } else {
-                qinfo!("Resumption token saved to {}", path.display());
+                info!("Resumption token saved to {}", path.display());
             }
         }
     }

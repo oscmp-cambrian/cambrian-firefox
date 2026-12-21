@@ -6,6 +6,8 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   MonitorAgent:
     "moz-src:///browser/components/aiwindow/models/agents/MonitorAgent.sys.mjs",
+  MONITOR_BLOCKED_STATE_CHANGED_TOPIC:
+    "moz-src:///browser/components/aiwindow/models/agents/Monitor.sys.mjs",
   MonitorUIUtils:
     "moz-src:///browser/components/aiwindow/ui/modules/MonitorUIUtils.sys.mjs",
   TOTAL_NUM_MONITORS:
@@ -31,6 +33,26 @@ export class SmartWindowTasksParent extends JSWindowActorParent {
     ["SmartWindowTasks:OpenUrl", this.#handleOpenUrl.bind(this)],
   ]);
 
+  #observer = {
+    observe: () => {
+      this.sendAsyncMessage("SmartWindowTasks:BlockedStateChanged");
+    },
+  };
+
+  actorCreated() {
+    Services.obs.addObserver(
+      this.#observer,
+      lazy.MONITOR_BLOCKED_STATE_CHANGED_TOPIC
+    );
+  }
+
+  didDestroy() {
+    Services.obs.removeObserver(
+      this.#observer,
+      lazy.MONITOR_BLOCKED_STATE_CHANGED_TOPIC
+    );
+  }
+
   async receiveMessage({ data, name }) {
     const handler = this.#messageHandlers.get(name);
 
@@ -55,7 +77,7 @@ export class SmartWindowTasksParent extends JSWindowActorParent {
       return { success: true, monitors };
     } catch (error) {
       console.error("Failed to list monitors:", error);
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, code: error.code };
     }
   }
 
@@ -65,7 +87,7 @@ export class SmartWindowTasksParent extends JSWindowActorParent {
       return { success: true, monitor };
     } catch (error) {
       console.error("Failed to create monitor:", error);
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, code: error.code };
     }
   }
 
@@ -88,7 +110,7 @@ export class SmartWindowTasksParent extends JSWindowActorParent {
       return { success: true, monitor };
     } catch (error) {
       console.error("Failed to update monitor:", error);
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, code: error.code };
     }
   }
 
@@ -98,7 +120,7 @@ export class SmartWindowTasksParent extends JSWindowActorParent {
       return { success: true, result };
     } catch (error) {
       console.error("Failed to run monitor:", error);
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, code: error.code };
     }
   }
 
@@ -108,7 +130,7 @@ export class SmartWindowTasksParent extends JSWindowActorParent {
       return { success: true };
     } catch (error) {
       console.error("Failed to pause monitor:", error);
-      return { success: false, error: error.message };
+      return { success: false, error: error.message, code: error.code };
     }
   }
 
@@ -128,6 +150,7 @@ export class SmartWindowTasksParent extends JSWindowActorParent {
         SCHEDULE_TYPES: lazy.SCHEDULE_TYPES,
         isMonitorRegionSupported:
           lazy.MonitorUIUtils.isMonitorRegionSupported(),
+        isBlocked: lazy.MonitorAgent.isBlocked,
         smartWindowSupportUrl:
           Services.urlFormatter.formatURLPref("app.support.baseURL") +
           "smart-window",

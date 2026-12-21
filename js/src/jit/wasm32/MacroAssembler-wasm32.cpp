@@ -184,15 +184,15 @@ void MacroAssembler::convertIntPtrToDouble(Register src, FloatRegister dest) {
   MOZ_CRASH();
 }
 
-void MacroAssembler::wasmAtomicLoad64(const wasm::MemoryAccessDesc& access,
-                                      const Address& mem, Register64 temp,
-                                      Register64 output) {
+FaultingCodeRange MacroAssembler::wasmAtomicLoad64(
+    const wasm::MemoryAccessDesc& access, const Address& mem, Register64 temp,
+    Register64 output) {
   MOZ_CRASH();
 }
 
-void MacroAssembler::wasmAtomicLoad64(const wasm::MemoryAccessDesc& access,
-                                      const BaseIndex& mem, Register64 temp,
-                                      Register64 output) {
+FaultingCodeRange MacroAssembler::wasmAtomicLoad64(
+    const wasm::MemoryAccessDesc& access, const BaseIndex& mem, Register64 temp,
+    Register64 output) {
   MOZ_CRASH();
 }
 
@@ -309,15 +309,15 @@ void MacroAssembler::wasmTruncateDoubleToInt32(FloatRegister input,
   MOZ_CRASH();
 }
 
-void MacroAssembler::wasmAtomicExchange64(const wasm::MemoryAccessDesc& access,
-                                          const Address& mem, Register64 value,
-                                          Register64 output) {
+FaultingCodeRange MacroAssembler::wasmAtomicExchange64(
+    const wasm::MemoryAccessDesc& access, const Address& mem, Register64 value,
+    Register64 output) {
   MOZ_CRASH();
 }
 
-void MacroAssembler::wasmAtomicExchange64(const wasm::MemoryAccessDesc& access,
-                                          const BaseIndex& mem,
-                                          Register64 value, Register64 output) {
+FaultingCodeRange MacroAssembler::wasmAtomicExchange64(
+    const wasm::MemoryAccessDesc& access, const BaseIndex& mem,
+    Register64 value, Register64 output) {
   MOZ_CRASH();
 }
 
@@ -450,6 +450,14 @@ void MacroAssembler::call(ImmPtr imm) { MOZ_CRASH(); }
 
 void MacroAssembler::call(JitCode* c) { MOZ_CRASH(); }
 
+void MacroAssembler::tailJump(Register reg) { MOZ_CRASH(); }
+
+void MacroAssembler::tailJump(const Address& addr) { MOZ_CRASH(); }
+
+void MacroAssembler::tailJump(TrampolinePtr code) { MOZ_CRASH(); }
+
+void MacroAssembler::tailJump(JitCode* code) { MOZ_CRASH(); }
+
 void MacroAssembler::callWithABIPost(uint32_t stackAdjust, ABIType result) {
   MOZ_CRASH();
 }
@@ -475,19 +483,15 @@ void MacroAssembler::moveValue(const Value& src, const ValueOperand& dest) {
   MOZ_CRASH();
 }
 
-void MacroAssembler::wasmCompareExchange64(const wasm::MemoryAccessDesc& access,
-                                           const Address& mem,
-                                           Register64 expected,
-                                           Register64 replacement,
-                                           Register64 output) {
+FaultingCodeRange MacroAssembler::wasmCompareExchange64(
+    const wasm::MemoryAccessDesc& access, const Address& mem,
+    Register64 expected, Register64 replacement, Register64 output) {
   MOZ_CRASH();
 }
 
-void MacroAssembler::wasmCompareExchange64(const wasm::MemoryAccessDesc& access,
-                                           const BaseIndex& mem,
-                                           Register64 expected,
-                                           Register64 replacement,
-                                           Register64 output) {
+FaultingCodeRange MacroAssembler::wasmCompareExchange64(
+    const wasm::MemoryAccessDesc& access, const BaseIndex& mem,
+    Register64 expected, Register64 replacement, Register64 output) {
   MOZ_CRASH();
 }
 
@@ -525,6 +529,8 @@ uint32_t MacroAssemblerWasm32::currentOffset() {
 void MacroAssemblerWasm32::nop() { MOZ_CRASH(); }
 
 void MacroAssemblerWasm32::breakpoint() { MOZ_CRASH(); }
+
+void MacroAssemblerWasm32::crash() { MOZ_CRASH(); }
 
 void MacroAssemblerWasm32::abiret() { MOZ_CRASH(); }
 

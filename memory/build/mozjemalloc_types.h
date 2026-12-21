@@ -64,10 +64,13 @@ typedef size_t arena_id_t;
 // allocations to a specific memory region as is required for
 // SpiderMonkey's sandbox.
 typedef struct chunk_allocator_s {
-  // Map aSize bytes of memory with alignment aAligment.
-  // The returned pages are expected to be committed with read-write
-  // permissions.
-  void* (*map)(size_t aSize, size_t aAlignment);
+  // Map aSize bytes of memory with alignment aAligment.  The first
+  // aCommitSize bytes are committed with read-write permissions; any
+  // remainder is reserved but left inaccessible, so a caller that wants a
+  // trailing guard region never sees it mapped read-write (which would let
+  // an adjacent growable stack race into it).  aCommitSize == aSize commits
+  // the whole mapping.
+  void* (*map)(size_t aSize, size_t aAlignment, size_t aCommitSize);
 
   // Unmap aSize bytes of previously mapped memory starting at aAddr.
   // The pages are returned to the allocator.
@@ -216,12 +219,18 @@ enum PtrInfoTag {
 // - The 'tag' field unambiguously defines the meaning of the subsequent fields.
 // Helper functions are used to group together related categories of tags.
 typedef struct jemalloc_ptr_info_s {
-  enum PtrInfoTag tag;
-  void* addr;   // meaning depends on tag; see above
-  size_t size;  // meaning depends on tag; see above
+#ifdef __cplusplus
+#  define MOZ_FIELD_INIT(s, v) s = v
+#else
+#  define MOZ_FIELD_INIT(s, v) s
+#endif
+
+  enum PtrInfoTag MOZ_FIELD_INIT(tag, TagUnknown);
+  void* MOZ_FIELD_INIT(addr, nullptr);  // meaning depends on tag; see above
+  size_t MOZ_FIELD_INIT(size, 0);       // meaning depends on tag; see above
 
 #ifdef MOZ_DEBUG
-  arena_id_t arenaId;  // meaning depends on tag; see above
+  arena_id_t MOZ_FIELD_INIT(arenaId, 0);  // meaning depends on tag; see above
 #endif
 
 #ifdef __cplusplus
@@ -238,6 +247,8 @@ typedef struct jemalloc_ptr_info_s {
   {
   }
 #endif
+
+#undef MOZ_FIELD_INIT
 } jemalloc_ptr_info_t;
 
 static inline bool jemalloc_ptr_is_live(jemalloc_ptr_info_t* info) {
@@ -281,6 +292,10 @@ enum may_purge_now_result_t {
   // if we need a purge.
   WantsLater,
 };
+
+// Asked whether a deferred purge should carry on. Gets the closure that was
+// passed to moz_may_purge_now().
+typedef bool (*purge_keep_going_t)(void* aClosure);
 
 #ifdef __cplusplus
 }  // extern "C"

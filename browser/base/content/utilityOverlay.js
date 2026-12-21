@@ -24,7 +24,7 @@ ChromeUtils.defineESModuleGetters(this, {
     "resource://gre/modules/ExtensionSettingsStore.sys.mjs",
   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
-  Referrals: "resource:///modules/referrals/Referrals.sys.mjs",
+  Referrals: "moz-src:///browser/components/referrals/Referrals.sys.mjs",
   ShellService: "moz-src:///browser/components/shell/ShellService.sys.mjs",
   URILoadingHelper: "resource:///modules/URILoadingHelper.sys.mjs",
 });
@@ -186,17 +186,12 @@ function createUserContextMenu(
     isPanelList = false,
     excludeUserContextId = 0,
     showDefaultTab = false,
-    useAccessKeys = true,
     showAddContainer = true,
     showManageContainers = true,
     containerSource = "unknown",
   } = {}
 ) {
   target = target || event.target;
-  while (target.hasChildNodes()) {
-    target.firstChild.remove();
-  }
-
   MozXULElement.insertFTLIfNeeded("toolkit/global/contextual-identity.ftl");
   let docfrag = document.createDocumentFragment();
   let createSeparator = isPanelList
@@ -213,14 +208,10 @@ function createUserContextMenu(
   // panel-item takes its label from the message value, so the container labels
   // have their own messages rather than the menuitem `.label` attribute ones.
   let panelItemL10nIds = {
-    "user-context-new-tab": "user-context-new-tab-panel-item",
-    "user-context-personal": "user-context-personal-panel-item",
-    "user-context-work": "user-context-work-panel-item",
-    "user-context-banking": "user-context-banking-panel-item",
-    "user-context-shopping": "user-context-shopping-panel-item",
-    "user-context-add-container": "user-context-add-container-panel-item",
-    "user-context-manage-containers":
-      "user-context-manage-containers-panel-item",
+    "user-context-new-tab2": "user-context-new-tab2-panel-item",
+    "user-context-add-container2": "user-context-add-container2-panel-item",
+    "user-context-manage-containers2":
+      "user-context-manage-containers2-panel-item",
   };
   let panelListReplacements = l10nId =>
     (isPanelList && panelItemL10nIds[l10nId]) || l10nId;
@@ -239,17 +230,8 @@ function createUserContextMenu(
 
     if (name) {
       setLabel(name);
-    } else if (useAccessKeys) {
-      if (isPanelList) {
-        item.setAttribute("data-l10n-attrs", "accesskey");
-      }
-      document.l10n.setAttributes(item, panelListReplacements(l10nId));
     } else {
-      setLabel(
-        ContextualIdentityService.formatContextLabel(
-          panelListReplacements(l10nId)
-        )
-      );
+      document.l10n.setAttributes(item, panelListReplacements(l10nId));
     }
 
     return item;
@@ -257,7 +239,7 @@ function createUserContextMenu(
 
   // Add an item for a tab without a container, labeled "New Tab".
   if (excludeUserContextId || showDefaultTab) {
-    let menuitem = createMenuItem({ l10nId: "user-context-new-tab" });
+    let menuitem = createMenuItem({ l10nId: "user-context-new-tab2" });
     menuitem.setAttribute("data-usercontextid", "0");
     if (!isContextMenu) {
       menuitem.setAttribute("command", "Browser:NewUserContextTab");
@@ -274,8 +256,9 @@ function createUserContextMenu(
     }
 
     let menuitem = createMenuItem({
-      name: identity.name,
-      l10nId: identity.l10nId,
+      name: ContextualIdentityService.getUserContextLabel(
+        identity.userContextId
+      ),
     });
     menuitem.setAttribute("data-usercontextid", identity.userContextId);
 
@@ -307,7 +290,7 @@ function createUserContextMenu(
   }
 
   if (showAddContainer) {
-    let menuitem = createMenuItem({ l10nId: "user-context-add-container" });
+    let menuitem = createMenuItem({ l10nId: "user-context-add-container2" });
     onActivate(menuitem, () =>
       ContainerCreationPanel.open(window, containerSource)
     );
@@ -316,7 +299,7 @@ function createUserContextMenu(
 
   if (showManageContainers) {
     let menuitem = createMenuItem({
-      l10nId: "user-context-manage-containers",
+      l10nId: "user-context-manage-containers2",
     });
     onActivate(menuitem, () =>
       openPreferences("paneContainers", {
@@ -326,7 +309,7 @@ function createUserContextMenu(
     docfrag.appendChild(menuitem);
   }
 
-  target.appendChild(docfrag);
+  target.replaceChildren(docfrag);
   return true;
 }
 

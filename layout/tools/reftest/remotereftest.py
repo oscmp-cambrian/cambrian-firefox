@@ -201,6 +201,7 @@ class RemoteReftest(RefTest):
         options.logFile = options.remoteLogFile
         self.remoteProfile = options.remoteProfile
         self.remoteTestRoot = options.remoteTestRoot
+        self.isolatedProcess = options.isolated_process
 
         if not options.ignoreWindowSize:
             parts = self.device.get_info("screen")["screen"][0].split()
@@ -388,6 +389,9 @@ class RemoteReftest(RefTest):
         env.setdefault("R_LOG_DESTINATION", "stderr")
         env.setdefault("R_LOG_VERBOSE", "1")
 
+        if self.isolatedProcess:
+            env["MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS"] = "1"
+
         return env
 
     def buildBrowserEnv(self, options, profileDir):
@@ -407,6 +411,8 @@ class RemoteReftest(RefTest):
         valgrindPath=None,
         valgrindArgs=None,
         valgrindSuppFiles=None,
+        checkLeaks=False,
+        leakScope=None,
         **profileArgs,
     ):
         if cmdargs is None:
@@ -449,6 +455,8 @@ class RemoteReftest(RefTest):
             "remotereftest.py | Application ran for: %s"
             % str(datetime.datetime.now() - startTime)
         )
+        self.outputHandler.finish()
+        self.device.pull_ccov()
         crashed = self.check_for_crashes(symbolsPath, rpm.last_test_seen)
         if crashed:
             status = 1

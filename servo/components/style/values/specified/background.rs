@@ -165,6 +165,10 @@ fn background_clip_border_area_enabled(context: &ParserContext) -> bool {
     context.chrome_rules_enabled() || crate::pref!("layout.css.background-clip.border-area.enabled")
 }
 
+fn background_clip_text_enabled(_: &ParserContext) -> bool {
+    crate::pref!("layout.css.background-clip.text.enabled", gecko = true)
+}
+
 /// The specified value of the `background-clip` and `mask-clip` properties.
 ///
 /// This is the union of the keywords both properties accept; each property restricts the set it
@@ -208,12 +212,17 @@ pub enum BackgroundClip {
     #[cfg(feature = "gecko")]
     #[value_info(skip)]
     NoClip,
-    // TODO: text and border-area are supposed to combine in backgrounds-4...
-    #[cfg(feature = "gecko")]
+    #[parse(condition = "background_clip_text_enabled")]
+    #[cfg_attr(feature = "servo", value_info(skip))]
     Text,
     #[parse(condition = "background_clip_border_area_enabled")]
     #[value_info(skip)]
     BorderArea,
+    #[css(keyword = "border-area text")]
+    #[parse(skip)]
+    #[value_info(skip)]
+    #[typed(skip)]
+    BorderAreaText,
 }
 
 bitflags! {
@@ -240,10 +249,13 @@ impl BackgroundClip {
             Self::ViewBox => ClipValidity::MASK,
             #[cfg(feature = "gecko")]
             Self::NoClip => ClipValidity::MASK,
-            #[cfg(feature = "gecko")]
-            Self::Text => ClipValidity::BACKGROUND,
-            Self::BorderArea => ClipValidity::BACKGROUND,
+            Self::Text | Self::BorderArea | Self::BorderAreaText => ClipValidity::BACKGROUND,
         }
+    }
+
+    /// Whether this value is only valid for `background-clip`, and not for `background-origin`.
+    pub fn is_background_only(&self) -> bool {
+        matches!(*self, Self::Text | Self::BorderArea | Self::BorderAreaText)
     }
 
     /// Parse the value of the `background-clip` property.
@@ -254,6 +266,24 @@ impl BackgroundClip {
         let clip = Self::parse(context, input)?;
         if !clip.validity().intersects(ClipValidity::BACKGROUND) {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        // Parse `border-area | text` if needed.
+        // XXX: This is rather hacky but only these two values combine so...
+        {
+            if clip == Self::BorderArea
+                && background_clip_text_enabled(context)
+                && input.try_parse(|i| i.expect_ident_matching("text")).is_ok()
+            {
+                return Ok(Self::BorderAreaText);
+            }
+            if clip == Self::Text
+                && background_clip_border_area_enabled(context)
+                && input
+                    .try_parse(|i| i.expect_ident_matching("border-area"))
+                    .is_ok()
+            {
+                return Ok(Self::BorderAreaText);
+            }
         }
         Ok(clip)
     }
@@ -266,4 +296,105 @@ impl BackgroundClip {
         }
         Ok(clip)
     }
+}
+
+/// https://drafts.csswg.org/css-backgrounds/#the-background-origin
+///
+/// Also used by mask-origin, which additionally accepts the SVG boxes.
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BackgroundOrigin {
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+    // TODO(emilio): Same caveat as BackgroundClip regarding SpecifiedValueInfo.
+    #[cfg(feature = "gecko")]
+    #[value_info(skip)]
+    FillBox,
+    #[cfg(feature = "gecko")]
+    #[value_info(skip)]
+    StrokeBox,
+    #[cfg(feature = "gecko")]
+    #[value_info(skip)]
+    ViewBox,
+}
+
+impl BackgroundOrigin {
+    /// Parse the value of the `background-origin` property, which doesn't
+    /// accept the SVG boxes that `mask-origin` does.
+    pub fn parse_for_background(
+        _context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
+        let origin = Self::parse(input)?;
+        #[cfg(feature = "gecko")]
+        if matches!(origin, Self::FillBox | Self::StrokeBox | Self::ViewBox) {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok(origin)
+    }
+}
+
+impl From<BackgroundOrigin> for BackgroundClip {
+    fn from(origin: BackgroundOrigin) -> Self {
+        match origin {
+            BackgroundOrigin::BorderBox => Self::BorderBox,
+            BackgroundOrigin::PaddingBox => Self::PaddingBox,
+            BackgroundOrigin::ContentBox => Self::ContentBox,
+            #[cfg(feature = "gecko")]
+            BackgroundOrigin::FillBox => Self::FillBox,
+            #[cfg(feature = "gecko")]
+            BackgroundOrigin::StrokeBox => Self::StrokeBox,
+            #[cfg(feature = "gecko")]
+            BackgroundOrigin::ViewBox => Self::ViewBox,
+        }
+    }
+}
+
+/// https://drafts.csswg.org/css-backgrounds/#the-background-attachment
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum ImageLayerAttachment {
+    Scroll,
+    Fixed,
+    #[cfg(feature = "gecko")]
+    Local,
 }

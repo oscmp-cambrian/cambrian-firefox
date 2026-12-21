@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs";
+import { UrlbarContentUtils } from "chrome://browser/content/urlbar/UrlbarContentUtils.mjs";
 
 const lazy = {};
 
@@ -49,6 +50,12 @@ export class UrlbarParent extends JSWindowActorParent {
    *   The actor message, with `name` and `data`.
    */
   receiveMessage(message) {
+    if (message.name == "GetContainers") {
+      // The containers belong to the realm, not to an input, so this message
+      // takes no instanceId and needs no controller.
+      return UrlbarContentUtils.getContainers();
+    }
+
     // The sender may be a content process (about:newtab), so treat the payload
     // as untrusted: every message carries a numeric instanceId, and only known
     // names and live controllers are acted on below.
@@ -125,14 +132,11 @@ export class UrlbarParent extends JSWindowActorParent {
       case "RecordSearchForm":
         controller.recordSearchForm(message.data.engineName);
         break;
-      case "RecordSearch":
-        controller.recordSearch(message.data);
-        break;
-      case "RecordSearchInOpenedTab":
-        controller.recordSearchInOpenedTab(message.data.searchData);
-        break;
       case "RecordZeroPrefix":
         controller.recordZeroPrefix(message.data.kind);
+        break;
+      case "RecordCanonization":
+        controller.recordCanonization();
         break;
       case "CheckKeywordURIFixup":
         controller.checkKeywordURIFixup(
@@ -190,11 +194,6 @@ export class UrlbarParent extends JSWindowActorParent {
       case "ClearLastQueryContextCache":
         controller.clearLastQueryContextCache();
         break;
-      // onBeforeSelection/onSelection drop their second argument (the selected
-      // DOM element), which can't cross the boundary. Only
-      // UrlbarProviderQuickSuggestContextualOptIn reads it, and it isn't active
-      // on the message path. Bug 2052166 removes the parameter with that
-      // provider.
       case "OnBeforeSelection":
         controller.onBeforeSelection(
           this.#resultFromWire(controller, message.data.result)
@@ -219,7 +218,8 @@ export class UrlbarParent extends JSWindowActorParent {
           message.data.searchTerms,
           message.data.where,
           message.data.inBackground,
-          message.data.browserId
+          message.data.browserId,
+          message.data.searchData
         );
         break;
       case "OpenSearchForm":
@@ -231,7 +231,10 @@ export class UrlbarParent extends JSWindowActorParent {
         );
         break;
       case "OpenPreferences":
-        controller.openPreferences(message.data.paneID);
+        controller.openPreferences(message.data.paneID, message.data.extraArgs);
+        break;
+      case "OpenContainerCreationPanel":
+        controller.openContainerCreationPanel(message.data.entrypoint);
         break;
     }
     return undefined;
@@ -288,8 +291,8 @@ function sendToChild(actor, name, data) {
  * Parent-side stand-in for UrlbarChildController.
  * Forwards allowed method calls to the real UrlbarChildController.
  *
- * @typedef {Pick<UrlbarChildController,
- *   (typeof UrlbarShared.INVOKABLE_CONTENT_ACTIONS.controller)[number]>
+ * @typedef {VoidMethods<Pick<UrlbarChildController,
+ *   (typeof UrlbarShared.INVOKABLE_CONTENT_ACTIONS.controller)[number]>>
  *   & { input: UrlbarInputProxy, view: UrlbarViewProxy, isProxy: true }}
  *   UrlbarChildControllerProxy
  */
@@ -298,8 +301,8 @@ function sendToChild(actor, name, data) {
  * Parent-side stand-in for UrlbarInput.
  * Forwards allowed method calls to the real UrlbarInput.
  *
- * @typedef {Pick<UrlbarInput,
- *   (typeof UrlbarShared.INVOKABLE_CONTENT_ACTIONS.input)[number]>}
+ * @typedef {VoidMethods<Pick<UrlbarInput,
+ *   (typeof UrlbarShared.INVOKABLE_CONTENT_ACTIONS.input)[number]>>}
  *   UrlbarInputProxy
  */
 
@@ -307,8 +310,8 @@ function sendToChild(actor, name, data) {
  * Parent-side stand-in for UrlbarView.
  * Forwards allowed method calls to the real UrlbarView.
  *
- * @typedef {Pick<UrlbarView,
- *   (typeof UrlbarShared.INVOKABLE_CONTENT_ACTIONS.view)[number]>}
+ * @typedef {VoidMethods<Pick<UrlbarView,
+ *   (typeof UrlbarShared.INVOKABLE_CONTENT_ACTIONS.view)[number]>>}
  *   UrlbarViewProxy
  */
 

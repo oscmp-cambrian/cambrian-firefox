@@ -24,7 +24,7 @@ const { ASRouter } = ChromeUtils.importESModule(
   "resource:///modules/asrouter/ASRouter.sys.mjs"
 );
 const { TaskbarTabsUtils } = ChromeUtils.importESModule(
-  "resource:///modules/taskbartabs/TaskbarTabsUtils.sys.mjs"
+  "moz-src:///browser/components/taskbartabs/TaskbarTabsUtils.sys.mjs"
 );
 ChromeUtils.defineESModuleGetters(this, {
   sinon: "resource://testing-common/Sinon.sys.mjs",
@@ -170,6 +170,7 @@ add_task(async function test_cancels_dispatches_and_recloses() {
 });
 
 add_task(async function test_second_close_attempt_does_not_redispatch() {
+  Services.fog.testResetFOG();
   let sandbox = sinon.createSandbox();
   let win = await BrowserTestUtils.openNewBrowserWindow();
   stubAsLastWindow(sandbox, win);

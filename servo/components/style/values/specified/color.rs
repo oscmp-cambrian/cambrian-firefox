@@ -123,7 +123,7 @@ impl ColorMix {
                 match missing {
                     0 => None,
                     m if m == items.len() => Some(Percentage::new(1.0 / items.len() as f32)),
-                    m => Some(Percentage::new((1.0 - sum_specified) / m as f32)),
+                    m => Some(Percentage::new((1.0 - sum_specified).max(0.0) / m as f32)),
                 }
             };
 
@@ -196,7 +196,7 @@ pub enum Color {
     /// The contrast-color function.
     ContrastColor(Box<Color>),
     /// Quirksmode-only rule for inheriting color from the body
-    InheritFromBodyQuirk,
+    MozInheritFromBody,
 }
 
 impl From<AbsoluteColor> for Color {
@@ -657,7 +657,7 @@ impl ToCss for Color {
                 dest.write_char(')')
             },
             Color::System(system) => system.to_css(dest),
-            Color::InheritFromBodyQuirk => dest.write_str("-moz-inherit-from-body-quirk"),
+            Color::MozInheritFromBody => dest.write_str("-moz-inherit-from-body"),
         }
     }
 }
@@ -684,7 +684,7 @@ impl Color {
         allow_transparent: bool,
     ) -> bool {
         match *self {
-            Self::InheritFromBodyQuirk => false,
+            Self::MozInheritFromBody => false,
             Self::CurrentColor => true,
             Self::System(..) => true,
             Self::Absolute(ref absolute) => allow_transparent && absolute.color.is_transparent(),
@@ -892,7 +892,7 @@ impl Color {
                 }
             },
             Color::System(system) => system.compute(context.ok_or(())?),
-            Color::InheritFromBodyQuirk => {
+            Color::MozInheritFromBody => {
                 ComputedColor::Absolute(context.ok_or(())?.device().body_text_color())
             },
         })
@@ -971,10 +971,10 @@ impl ToComputedValue for ColorPropertyValue {
 
     #[inline]
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
-        let current_color = context.builder.get_parent_inherited_text().clone_color();
+        let current_color = context.builder.get_parent_inherited_text().get_color();
         self.0
             .to_computed_value(context)
-            .resolve_to_absolute(&current_color)
+            .resolve_to_absolute(current_color)
     }
 
     #[inline]

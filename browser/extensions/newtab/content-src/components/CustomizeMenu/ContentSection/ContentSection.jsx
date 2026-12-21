@@ -3,7 +3,6 @@
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React from "react";
-import { batch } from "react-redux";
 import { actionCreators as ac, actionTypes as at } from "common/Actions.mjs";
 import { SectionsMgmtPanel } from "../SectionsMgmtPanel/SectionsMgmtPanel";
 import { ThemesManagementPanel } from "../ThemesManagementPanel/ThemesManagementPanel";
@@ -36,84 +35,82 @@ export class ContentSection extends React.PureComponent {
   }
 
   inputUserEvent(eventSource, eventValue) {
-    batch(() => {
-      this.props.dispatch(
-        ac.UserEvent({
-          event: "PREF_CHANGED",
-          source: eventSource,
-          value: { status: eventValue, menu_source: "CUSTOMIZE_MENU" },
-        })
-      );
+    this.props.dispatch(
+      ac.UserEvent({
+        event: "PREF_CHANGED",
+        source: eventSource,
+        value: { status: eventValue, menu_source: "CUSTOMIZE_MENU" },
+      })
+    );
 
-      // Dispatch unified widget telemetry for widget toggles.
-      // Map the event source from the customize panel to the widget name
-      // for the unified telemetry event.
-      let widgetName;
-      switch (eventSource) {
-        case "WEATHER":
-          widgetName = "weather";
-          break;
-        case "WIDGET_LISTS":
-          widgetName = "lists";
-          break;
-        case "WIDGET_TIMER":
-          widgetName = "focus_timer";
-          break;
-        case "WIDGET_CLOCKS":
-          widgetName = "clocks";
-          break;
-        case "WIDGET_PRIVACY":
-          widgetName = "privacy";
-          break;
-        case "WIDGET_CROSSWORD":
-          widgetName = "crossword";
-          break;
-        case "WIDGET_STOCKS":
-          widgetName = "stocks";
-          break;
-        case "WIDGET_RECENT_SEARCHES":
-          widgetName = "recent_searches";
-          break;
-        case "WIDGET_PICTURE_OF_THE_DAY":
-          widgetName = "picture_of_the_day";
-          break;
-      }
+    // Dispatch unified widget telemetry for widget toggles.
+    // Map the event source from the customize panel to the widget name
+    // for the unified telemetry event.
+    let widgetName;
+    switch (eventSource) {
+      case "WEATHER":
+        widgetName = "weather";
+        break;
+      case "WIDGET_LISTS":
+        widgetName = "lists";
+        break;
+      case "WIDGET_TIMER":
+        widgetName = "focus_timer";
+        break;
+      case "WIDGET_CLOCKS":
+        widgetName = "clocks";
+        break;
+      case "WIDGET_PRIVACY":
+        widgetName = "privacy";
+        break;
+      case "WIDGET_CROSSWORD":
+        widgetName = "crossword";
+        break;
+      case "WIDGET_STOCKS":
+        widgetName = "stocks";
+        break;
+      case "WIDGET_RECENT_SEARCHES":
+        widgetName = "recent_searches";
+        break;
+      case "WIDGET_PICTURE_OF_THE_DAY":
+        widgetName = "picture_of_the_day";
+        break;
+    }
 
-      if (widgetName) {
-        const { widgetsMaximized, widgetsMayBeMaximized } =
-          this.props.enabledWidgets;
+    if (widgetName) {
+      const { widgetsMaximized, widgetsMayBeMaximized } =
+        this.props.enabledWidgets;
 
-        let widgetSize;
-        if (widgetName === "weather") {
-          if (
-            this.props.mayHaveWeatherForecast &&
-            this.props.weatherDisplay === "detailed"
-          ) {
-            widgetSize =
-              widgetsMayBeMaximized && !widgetsMaximized ? "medium" : "large";
-          } else {
-            widgetSize = "small";
-          }
-        } else {
+      let widgetSize;
+      if (widgetName === "weather") {
+        if (
+          this.props.mayHaveWeatherForecast &&
+          this.props.weatherDisplay === "detailed"
+        ) {
           widgetSize =
             widgetsMayBeMaximized && !widgetsMaximized ? "medium" : "large";
+        } else {
+          widgetSize = "small";
         }
-
-        const data = {
-          widget_name: widgetName,
-          widget_source: "customize_panel",
-          enabled: eventValue,
-          widget_size: widgetSize,
-        };
-
-        this.props.dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_ENABLED,
-            data,
-          })
-        );
+      } else {
+        widgetSize =
+          widgetsMayBeMaximized && !widgetsMaximized ? "medium" : "large";
       }
-    });
+
+      const data = {
+        widget_name: widgetName,
+        widget_source: "customize_panel",
+        enabled: eventValue,
+        widget_size: widgetSize,
+      };
+
+      this.props.dispatch(
+        ac.OnlyToMain({
+          type: at.WIDGETS_ENABLED,
+          data,
+        })
+      );
+    }
   }
 
   onPreferenceSelect(e) {
@@ -203,20 +200,17 @@ export class ContentSection extends React.PureComponent {
       mayHaveWidgets,
       mayHaveTimerWidget,
       mayHaveListsWidget,
-      mayHaveSportsWidget,
       mayHaveClocksWidget,
       mayHavePrivacyWidget,
       mayHaveCrosswordWidget,
       mayHaveStocksWidget,
       mayHavePictureOfTheDayWidget,
       mayHaveRecentSearchesWidget,
-      mayHaveWeatherForecast,
       openPreferences,
       wallpapersUserEnabled,
       activeWallpaper,
       setPref,
       mayHaveTopicSections,
-      weatherDisplay,
       panelShowing,
       toggleSectionsMgmtPanel,
       showSectionsMgmtPanel,
@@ -309,6 +303,15 @@ export class ContentSection extends React.PureComponent {
               </div>
             </>
           )}
+          {/* eslint-disable-next-line jsdoc/no-bad-blocks */}
+          {/* @nova-cleanup(remove-conditional): Delete this widget toggle block.
+              With it, delete the mayHave*Widget names and the per-widget
+              enabledWidgets destructure in render() above, and the
+              mayHave*Widget props and per-widget *Enabled members of
+              enabledWidgets that Base.jsx and CustomizeMenu.jsx pass down only
+              for this block. Keep the enabledWidgets prop itself: inputUserEvent
+              reads its widgetsMaximized and widgetsMayBeMaximized members
+              through this.props. */}
           {mayHaveWidgets && !novaEnabled && (
             <div className="widgets-section">
               <div className="category-header">
@@ -388,14 +391,13 @@ export class ContentSection extends React.PureComponent {
                 {/* Crossword */}
                 {mayHaveCrosswordWidget && (
                   <div id="crossword-widget-section" className="section">
-                    {/* TODO: Add in fluent string when correct preview files are set up */}
                     <moz-toggle
                       id="crossword-toggle"
                       pressed={!!crosswordEnabled}
                       ontoggle={this.onPreferenceSelect}
                       data-preference="widgets.crossword.enabled"
                       data-event-source="WIDGET_CROSSWORD"
-                      label="Crossword"
+                      data-l10n-id="newtab-custom-widget-crossword-toggle"
                     ></moz-toggle>
                   </div>
                 )}
@@ -409,7 +411,7 @@ export class ContentSection extends React.PureComponent {
                       ontoggle={this.onPreferenceSelect}
                       data-preference="widgets.stocks.enabled"
                       data-event-source="WIDGET_STOCKS"
-                      data-l10n-id="newtab-custom-widget-stocks-toggle"
+                      data-l10n-id="newtab-custom-widget-stocks-toggle2"
                     />
                   </div>
                 )}
@@ -435,7 +437,7 @@ export class ContentSection extends React.PureComponent {
                       ontoggle={this.onPreferenceSelect}
                       data-preference="widgets.recentSearches.enabled"
                       data-event-source="WIDGET_RECENT_SEARCHES"
-                      data-l10n-id="newtab-custom-widget-recent-searches-toggle"
+                      data-l10n-id="newtab-custom-widget-search-toggle"
                     />
                   </div>
                 )}
@@ -557,24 +559,6 @@ export class ContentSection extends React.PureComponent {
                           ref={this.widgetsMgmtDrawerRef}
                         >
                           <WidgetsManagementPanel
-                            enabledSections={enabledSections}
-                            enabledWidgets={enabledWidgets}
-                            mayHaveWeather={mayHaveWeather}
-                            mayHaveTimerWidget={mayHaveTimerWidget}
-                            mayHaveListsWidget={mayHaveListsWidget}
-                            mayHaveSportsWidget={mayHaveSportsWidget}
-                            mayHaveClocksWidget={mayHaveClocksWidget}
-                            mayHavePrivacyWidget={mayHavePrivacyWidget}
-                            mayHaveCrosswordWidget={mayHaveCrosswordWidget}
-                            mayHaveStocksWidget={mayHaveStocksWidget}
-                            mayHavePictureOfTheDayWidget={
-                              mayHavePictureOfTheDayWidget
-                            }
-                            mayHaveRecentSearchesWidget={
-                              mayHaveRecentSearchesWidget
-                            }
-                            mayHaveWeatherForecast={mayHaveWeatherForecast}
-                            weatherDisplay={weatherDisplay}
                             setPref={setPref}
                             togglePanel={toggleWidgetsManagementPanel}
                             showPanel={showWidgetsManagementPanel}

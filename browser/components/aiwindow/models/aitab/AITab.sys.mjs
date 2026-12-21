@@ -6,26 +6,58 @@
 /** @import { Conversation } from "moz-src:///browser/components/aiwindow/models/Conversation.sys.mjs" */
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import {
+  expandUrlTokens,
+  stripUnresolvedUrlTokens,
+  URL_REGEX,
+  UrlTokenizer,
+} from "moz-src:///browser/components/aiwindow/ui/modules/UrlTokenizer.sys.mjs";
+import { componentTypeName } from "chrome://browser/content/aiwindow/modules/AITabUtils.mjs";
+import { sanitizeUntrustedContent } from "moz-src:///browser/components/aiwindow/models/ChatUtils.sys.mjs";
+
+import {
+  getSmartPageName,
+  isSmartPageURL,
+} from "chrome://browser/content/aiwindow/modules/TrustedInternalURLs.mjs";
 
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
+  A2UI: "moz-src:///browser/components/aiwindow/ui/modules/A2UI.sys.mjs",
+  AIWindow:
+    "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
+  AITabStore:
+    "moz-src:///browser/components/aiwindow/ui/modules/AITabStore.sys.mjs",
+  AuthProvider:
+    "moz-src:///browser/components/aiwindow/models/AuthProvider.sys.mjs",
+  captureThumbnail:
+    "moz-src:///browser/components/aiwindow/models/HistoryThumbnails.sys.mjs",
+  getImageUrls:
+    "moz-src:///browser/components/aiwindow/ui/modules/A2UI.sys.mjs",
+  ConversationStore:
+    "moz-src:///browser/components/aiwindow/ui/modules/ConversationStore.sys.mjs",
+  BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   JsonSchema: "resource://gre/modules/JsonSchema.sys.mjs",
   GetPageContent: "moz-src:///browser/components/aiwindow/models/Tools.sys.mjs",
+  isAllowedURLProtocol:
+    "moz-src:///browser/components/aiwindow/models/SecurityProperties.sys.mjs",
   buildConversation:
+    "moz-src:///browser/components/aiwindow/models/PromptLoader.sys.mjs",
+  buildEngineForFeature:
     "moz-src:///browser/components/aiwindow/models/PromptLoader.sys.mjs",
   loadPrompt:
     "moz-src:///browser/components/aiwindow/models/PromptLoader.sys.mjs",
   MODEL_FEATURES: "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
+  FEATURE_MAJOR_VERSIONS:
+    "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
+  parseVersion: "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   renderPrompt: "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
-  openAIEngine:
-    "moz-src:///browser/components/aiwindow/models/openAIEngine.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "console", () =>
   console.createInstance({
-    prefix: "AITab",
+    logModule: "AITab",
     maxLogLevelPref: "browser.smartwindow.conversation.logLevel",
   })
 );
@@ -60,31 +92,17 @@ XPCOMUtils.defineLazyPreferenceGetter(
   }
 );
 
-// The external AITab viewer's base URL, or null when the pref is empty or does
-// not hold an https URL. The generate_aitab chat tool returns a link to this
-// viewer with the surface in the hash fragment; when this is null the tool
-// reports that the viewer is not configured.
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "viewerBaseURL",
-  "browser.smartwindow.aitab.viewerURL",
-  "",
-  null,
-  prefValue => {
-    const parsed = URL.parse(prefValue.trim());
-    if (parsed?.protocol != "https:") {
-      return null;
-    }
-    parsed.hash = "";
-    return parsed.href;
-  }
-);
-
 // Packaged A2UI component catalog (see models/aitab/jar.mn). The service
 // produces a validated surface only.
 //
 // component_schema.json is an A2UI-compatible *catalog*: a single JSON-Schema
-// object with a `components` map (name -> property schema), shared `$defs`.
+// object with a `components` map (name -> property schema), shared `$defs`,
+// and a `version` ("{major}.{minor}") paired with the aitab Remote Settings
+// major (FEATURE_MAJOR_VERSIONS.aitab): the prompts published at that major
+// describe this catalog. A catalog change that older prompts cannot describe
+// (a new component, a new property on a component that forbids unknown ones)
+// bumps the catalog major, FEATURE_MAJOR_VERSIONS.aitab, and the packaged
+// dump's aitab records together, so two releases can be served side by side.
 const COMPONENT_SCHEMA_URL =
   "chrome://browser/content/aiwindow/aitab/component_schema.json";
 // The `component` type every surface's root must use.
@@ -94,15 +112,65 @@ const ROOT_ID = "root";
 // JSON Schema dialect the per-component validators declare.
 const JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema";
 
-// Total budget (characters) for page text sent to the model, split evenly
-// across the requested tabs so multi-tab requests don't overflow the prompt.
-const SOURCE_TEXT_BUDGET = 10000;
+// Total budget (characters) for the source text sent to the model, shared by
+// the requested tabs and any inline content so multi-tab requests don't
+// overflow the prompt. Sized so that ten long pages still get about 2,500
+// characters each: below that, facts further down a page never reach the
+// model, and above it generation gets slower without the page getting better.
+// Measured after URL tokenization, since URLs only reach the model as tokens.
+const SOURCE_TEXT_BUDGET = 25000;
 // Separator inserted between each page's text in the model prompt.
 const PAGE_BREAK = "\n\n<----- PAGE BREAK ---->\n\n";
 
-const MAX_AITAB_URLS = 20;
+export const MAX_AITAB_CONTEXT_TABS = 10;
 
-const CANCELED_ERROR = "page generation was canceled";
+// Surface properties the browser navigates to or loads. The model may only
+// fill them with URL tokens it was given (see expandSurfaceUrlTokens).
+const LINK_FIELDS = new Set(["href", "src"]);
+
+/**
+ * @param {string} url
+ * @returns {string|null} The form URLs are compared in when checking a link
+ *   against the ones a conversation has seen, or null when `url` is invalid.
+ */
+function linkKey(url) {
+  return URL.parse(String(url ?? ""))?.href ?? null;
+}
+
+// Nesting limit for walking model output in expandSurfaceUrlTokens. Surfaces
+// are flat adjacency lists, so real ones stay far below this.
+const MAX_EXPAND_RECURSION_DEPTH = 32;
+
+// Heading for the `rawContent` section, so the model can tell content handed to
+// it directly apart from text extracted from a fetched page.
+const RAW_CONTENT_HEADING = "## Provided content (not fetched from a URL)";
+// Heading for the `modifyInstructions` section. A modification continues the
+// conversation that produced the page, so this marks which turn's surface the
+// instructions apply to: the one the model wrote last.
+const MODIFY_CONTENT_HEADING =
+  "## Instructions for modifications from previous response";
+
+// Cap on each free-text parameter the model fills in (`focus` and
+// `modifyInstructions`). Both re-enter the generation prompt, and nothing the
+// model is told bounds how much it writes into them.
+const MAX_INSTRUCTION_CHARS = 1500;
+
+// Ceiling on the generation history handed to the model. A modification only
+// ever adds to that history — the surface it wrote, plus the turn asking for
+// the next change — and past roughly this much the output degrades, so the
+// request is refused rather than answered badly.
+const MAX_HISTORY_CHARS = 100000;
+
+const CANCELED_RESULT = Object.freeze({
+  error: "page generation was canceled",
+  code: "canceled",
+});
+
+// The viewer page for AITab pages. The `page` query string parameter names the
+// slug the page data is loaded from.
+const AITAB_VIEWER_BASE = "about:smartpage?page=";
+
+const HISTORY_LIMIT_ERROR = "No more modifications are supported";
 
 /**
  * A JSON Schema object from the catalog: a component's property schema, one of
@@ -127,6 +195,8 @@ const CANCELED_ERROR = "page generation was canceled";
  * type, all sharing the document's `$defs`.
  *
  * @typedef {object} A2UICatalog
+ * @property {string} [version] - "{major}.{minor}"; the major is paired with
+ *   FEATURE_MAJOR_VERSIONS.aitab. Required on the packaged catalog.
  * @property {Record<string, A2UISchema>} components - Component type name to its property schema.
  * @property {Record<string, A2UISchema>} [$defs] - Definitions the component schemas `$ref`.
  * @property {string} [catalogId] - Identifier of the catalog.
@@ -266,19 +336,27 @@ const CANCELED_ERROR = "page generation was canceled";
  * display. Not sent to the viewer, which only receives the surface.
  *
  * @typedef {object} AITabMetadata
- * @property {string} id - Slug of `title` (see `#slugify`).
+ * @property {string} id - Slug of `title` (see `#slugify`), or the slug being
+ *   revised when this generation modified an existing page.
+ * @property {string} [convId] - Id of the chat that owns the page being
+ *   revised, which keeps it whichever chat asked for the revision. Absent for
+ *   a new page, which belongs to the chat that asked for it.
+ * @property {string} toolConvId - Id of the conversation the surface was
+ *   composed in, in the ConversationStore. Stored alongside the page so a
+ *   later modification can continue that exchange, and so deleting the page
+ *   can clear it.
  * @property {string} title - The surface's Header title, falling back to the
  *   user's focus, the single source page's title, then a localized default.
  * @property {string} howCreated - How the page was generated.
  * @property {AITabContext} context - What the page was generated from.
- * @property {A2UIComponent[]} components - The surface's components.
  */
 
 /**
  * The result of a generation attempt: metadata plus the validated surface, or
- * a description of what went wrong.
+ * a description of what went wrong and its canonical error code (the one
+ * reported to telemetry).
  *
- * @typedef {{metadata: AITabMetadata, surface: A2UISurface} | {error: string}} AITabResult
+ * @typedef {{metadata: AITabMetadata, surface: A2UISurface} | {error: string, code: string}} AITabResult
  */
 
 /**
@@ -286,7 +364,8 @@ const CANCELED_ERROR = "page generation was canceled";
  * prompt templates to render into it.
  *
  * @typedef {object} PromptSet
- * @property {Conversation} conversation - Conversation wired to the aitab model.
+ * @property {Conversation} conversation - Conversation wired to the aitab
+ *   model: the one being continued, or a fresh one.
  * @property {string} system - System-instructions template, taking `{schemas}`.
  * @property {string} user - User-data template, taking `{focus}` and `{pageContent}`.
  */
@@ -310,9 +389,40 @@ export class AITab {
    * @returns {Promise<{env: ValidationEnv}>}
    */
   static async loadAssets() {
-    const catalog =
-      lazy.overrideCatalog ?? (await AITab.#loadPackagedCatalog());
+    const override = lazy.overrideCatalog;
+    const catalog = override ?? (await AITab.#loadPackagedCatalog());
+    // The packaged catalog must declare its version; a dev override may omit
+    // it, but when it declares one it is held to the same pairing rule.
+    AITab.#checkCatalogVersion(catalog, { versionRequired: !override });
     return { env: AITab.#makeEnv(catalog) };
+  }
+
+  /**
+   * Enforce the catalog/prompt pairing: the catalog's major must equal the
+   * aitab major this build reads prompts for, or the prompt and the validator
+   * would disagree on which components exist.
+   *
+   * @param {A2UICatalog} catalog
+   * @param {object} options
+   * @param {boolean} options.versionRequired - Reject a catalog with no `version`.
+   * @throws {Error} with `clientReason` "catalogVersionMismatch".
+   */
+  static #checkCatalogVersion(catalog, { versionRequired }) {
+    const expected = lazy.FEATURE_MAJOR_VERSIONS[lazy.MODEL_FEATURES.AITAB];
+    if (catalog?.version == null && !versionRequired) {
+      lazy.console.warn(
+        `aitab catalog override has no version; assuming major ${expected}`
+      );
+      return;
+    }
+    const parsed = lazy.parseVersion(catalog?.version);
+    if (!parsed || parsed.major !== expected) {
+      const err = new Error(
+        `aitab catalog version ${JSON.stringify(catalog?.version)} does not match this build's aitab major ${expected}`
+      );
+      err.clientReason = "catalogVersionMismatch";
+      throw err;
+    }
   }
 
   /**
@@ -397,10 +507,8 @@ export class AITab {
       AITab.#checkBindings(AITab.#propsOf(comp), dataModel, comp.id, errors);
     }
 
-    // Bound-array item validation: when an array prop is a { path } binding, its
-    // items live in the data model — which the per-component (literal) schema
-    // can't reach — so resolve the array and validate each item against the
-    // array's item schema from the catalog.
+    // Bound values live in the data model, which the per-component schema
+    // can't reach. Validate bound objects and array items against the catalog.
     const itemCache = new Map();
     for (const comp of components) {
       const compSchema = comp && env.catalog.components[comp.component];
@@ -416,6 +524,34 @@ export class AITab {
         errors,
         itemCache
       );
+    }
+
+    const repeater = roots[0]?.children;
+    if (
+      repeater &&
+      !Array.isArray(repeater) &&
+      typeof repeater.path == "string" &&
+      repeater.path.startsWith("/")
+    ) {
+      const template = components.find(
+        comp => comp?.id === repeater.componentId
+      );
+      const schema = template && env.catalog.components[template.component];
+      const scopes = AITab.#resolvePath(dataModel, repeater.path);
+      if (schema && Array.isArray(scopes)) {
+        for (const [index, scope] of scopes.entries()) {
+          AITab.#checkBoundArrays(
+            schema,
+            AITab.#propsOf(template),
+            env.catalog,
+            dataModel,
+            `${template.id}[${index}]`,
+            errors,
+            itemCache,
+            scope
+          );
+        }
+      }
     }
 
     if (errors.length) {
@@ -613,7 +749,8 @@ export class AITab {
   }
 
   /**
-   * Compile + cache a validator for an array item schema (with catalog `$defs` in scope).
+   * Compile + cache a validator for a bound object or array item schema
+   * (with catalog `$defs` in scope).
    *
    * @param {A2UISchema} itemSchema - Schema each array element must satisfy.
    * @param {A2UICatalog} catalog - The catalog whose `$defs` the item schema may $ref.
@@ -642,6 +779,8 @@ export class AITab {
    * against the array's item schema. Recurses into object properties so nested
    * arrays (e.g. Header.references.items) are covered. Literal arrays are
    * already validated by the per-component validator, so they are skipped here.
+   * Bound objects are validated against the literal object branch.
+   * Relative bindings are validated when a repeater scope is provided.
    *
    * @param {A2UISchema} schema
    * @param {*} value
@@ -650,6 +789,7 @@ export class AITab {
    * @param {string} where
    * @param {ValidationError[]} errors
    * @param {Map<string, SchemaValidator>} cache
+   * @param {*} [scope] - Data for the current repeater item.
    */
   static #checkBoundArrays(
     schema,
@@ -658,21 +798,56 @@ export class AITab {
     dataModel,
     where,
     errors,
-    cache
+    cache,
+    scope = undefined
   ) {
     schema = AITab.#resolveDef(schema, catalog);
     if (!schema || value == null) {
       return;
     }
     if (Array.isArray(schema.oneOf)) {
+      const isBinding = AITab.#isBinding(value);
+      const isAbsolute = isBinding && value.path.startsWith("/");
+      if (scope !== undefined && isAbsolute) {
+        return;
+      }
+      const canResolveBinding =
+        isBinding && (isAbsolute || scope !== undefined);
+      const boundValue = canResolveBinding
+        ? AITab.#resolvePath(
+            isAbsolute ? dataModel : scope,
+            isAbsolute ? value.path : `/${value.path}`
+          )
+        : undefined;
+      if (canResolveBinding && !isAbsolute && boundValue === undefined) {
+        errors.push({
+          message: `${where}: binding path "${value.path}" not found in repeater item`,
+        });
+        return;
+      }
+      const objectBranch = schema.oneOf.find(
+        s =>
+          s?.$ref !== "#/$defs/DataBinding" &&
+          AITab.#resolveDef(s, catalog)?.type === "object"
+      );
+      if (objectBranch && canResolveBinding) {
+        if (boundValue !== undefined) {
+          const validator = AITab.#itemValidator(objectBranch, catalog, cache);
+          const { valid, errors: objectErrors } =
+            validator.validate(boundValue);
+          if (!valid) {
+            for (const error of objectErrors) {
+              errors.push({ ...error, dataPath: value.path });
+            }
+          }
+        }
+        return;
+      }
       const arrayBranch = schema.oneOf.find(
         s => s && s.type === "array" && s.items
       );
-      if (arrayBranch && AITab.#isBinding(value)) {
-        if (!value.path.startsWith("/")) {
-          return; // relative paths aren't resolvable from the root here
-        }
-        const arr = AITab.#resolvePath(dataModel, value.path);
+      if (arrayBranch && canResolveBinding) {
+        const arr = boundValue;
         if (arr === undefined) {
           return; // missing path already reported by #checkBindings
         }
@@ -705,7 +880,8 @@ export class AITab {
             dataModel,
             `${where}/${k}`,
             errors,
-            cache
+            cache,
+            scope
           );
         }
       }
@@ -713,41 +889,77 @@ export class AITab {
   }
 
   /**
-   * Build the external viewer URL for a validated surface. The JSON is placed
-   * in the hash fragment so it is never sent to the viewer host.
+   * Build the viewer URL for a stored page. The page data stays in the
+   * database and is loaded from the slug, so nothing about the page travels
+   * in the URL.
    *
-   * @param {string} viewerBase - Pref-configured base URL (https only).
-   * @param {A2UISurface} surface - The validated surface.
+   * @param {string} slug - The persisted page's slug.
    * @returns {string}
    */
-  static buildViewerURL(viewerBase, surface) {
-    const url = new URL(viewerBase);
-    url.hash = encodeURIComponent(JSON.stringify(surface));
-    return url.href;
+  static buildViewerURL(slug) {
+    return `${AITAB_VIEWER_BASE}${slug}`;
   }
 
   /**
-   * The validated viewer base URL, or null when the viewer is not configured.
+   * Selects up to MAX_AITAB_CONTEXT_TABS unique context urls (http, https
+   * or a smartpage) to build an AITab. Prioritizes candidate urls from
+   * open tabs (sorted by lastAccessed), followed by the remaining
+   * candidates as urls/mentions from the chat conversation.
    *
-   * @returns {string|null}
+   * @param {string[]} candidateUrls - Candidate context urls.
+   * @returns {string[]}
    */
-  static getViewerBaseURL() {
-    return lazy.viewerBaseURL;
+  static selectContextUrls(candidateUrls) {
+    if (!Array.isArray(candidateUrls)) {
+      return [];
+    }
+    const candidates = new Set(
+      candidateUrls.filter(
+        url => lazy.isAllowedURLProtocol(url) || isSmartPageURL(URL.parse(url))
+      )
+    );
+    const openTabUrls = new Set(
+      lazy.BrowserWindowTracker.orderedWindows
+        .filter(win => !win.closed && lazy.AIWindow.isAIWindowActive(win))
+        .flatMap(win => win.gBrowser.tabs)
+        .filter(tab => candidates.has(tab.linkedBrowser.currentURI.spec))
+        .sort((a, b) => b.lastAccessed - a.lastAccessed)
+        .map(tab => tab.linkedBrowser.currentURI.spec)
+    );
+    return Array.from(openTabUrls.union(candidates)).slice(
+      0,
+      MAX_AITAB_CONTEXT_TABS
+    );
   }
 
   /**
-   * Generate an AITab from a list of URLs. Each URL's readable content is
-   * pulled via get_page_content, then an LLM composes a structured A2UI surface
-   * that is validated against the packaged catalog. The validated surface and
-   * its derived metadata are returned to the caller — nothing is persisted and
-   * no HTML is assembled here (rendering happens in the external viewer). If
-   * generation fails, an `error` string describing the problem is returned
-   * instead.
+   * Generate an AITab from a list of URLs, content handed over inline, or both.
+   * Each URL's readable content is pulled via get_page_content, then an LLM
+   * composes a structured A2UI surface that is validated against the packaged
+   * catalog. The validated surface and its derived metadata are returned to the
+   * caller — nothing is persisted and no HTML is assembled here (rendering
+   * happens in about:smartpage). If generation fails, an `error` string
+   * describing the problem is returned instead.
+   *
+   * `modifySlug` revises a stored page instead of writing a new one: the
+   * conversation that composed that page is loaded and continued, so the model
+   * edits the surface it already wrote rather than being handed it back as
+   * source content. Only a page belonging to `conversation` can be revised.
    *
    * @param {object} options
-   * @param {string[]} options.urlList - The URLs to include, already expanded
+   * @param {string[]} [options.urlList] - The URLs to include, already expanded
    *   from URL tokens by the tool dispatcher. Trims at MAX_AITAB_URLS urls.
-   * @param {string} [options.focus] - What the user wants the page to focus on.
+   * @param {string} [options.focus] - What the user wants the page to focus
+   *   on. Cut to MAX_INSTRUCTION_CHARS.
+   * @param {string} [options.rawContent] - Content supplied inline rather than
+   *   fetched, appended to the source text as its own PAGE_BREAK section.
+   *   Shares the source-text budget with the pages.
+   * @param {string} [options.modifySlug] - Slug of the stored page to revise.
+   * @param {string} [options.modifyInstructions] - What to change about it.
+   *   Cut to MAX_INSTRUCTION_CHARS.
+   * @param {string} [options.howInitiated] - How the generation was requested,
+   *   for telemetry: tab_list, tab_group, fxms, chat, chat_followup or
+   *   refresh.
    * @param {AbortSignal} [options.signal] - Cancels the generation. Checked at
    *   every await boundary here and in #generateStructuredSurface, and passed to
    *   the page extractions so they can be torn down early.
@@ -756,35 +968,411 @@ export class AITab {
    *   surface, or an error description.
    */
   static async generateAITab(
-    { urlList, focus = "", signal } = {},
+    {
+      urlList,
+      focus = "",
+      rawContent,
+      modifySlug,
+      modifyInstructions,
+      howInitiated = "chat",
+      signal,
+    } = {},
     conversation
   ) {
     const urls = Array.isArray(urlList)
-      ? urlList.filter(url => typeof url == "string").slice(0, MAX_AITAB_URLS)
+      ? urlList
+          .filter(url => typeof url == "string")
+          .slice(0, MAX_AITAB_CONTEXT_TABS)
       : [];
+    const rawText = typeof rawContent == "string" ? rawContent.trim() : "";
+    const slug = typeof modifySlug == "string" ? modifySlug.trim() : "";
 
-    if (!urls.length) {
-      return { error: "no URLs were provided to build a page from" };
+    const initiateExtra = {
+      num_tabs: urls.length,
+      how_initiated: howInitiated,
+      raw_content_len: typeof rawContent == "string" ? rawContent.length : 0,
+    };
+    if (slug) {
+      Glean.smartWindow.aitabEditInitiate.record(initiateExtra);
+    } else {
+      Glean.smartWindow.aitabCreateInitiate.record({
+        ...initiateExtra,
+        num_tabs_total_attempted: Array.isArray(urlList) ? urlList.length : 0,
+      });
     }
 
-    if (signal?.aborted) {
-      return { error: CANCELED_ERROR };
-    }
-
-    // Pull the readable content for each requested URL (order-aligned with
-    // urls).
-    const contents = await lazy.GetPageContent.getPageContent(
-      { url_list: urls, signal },
+    const startTime = ChromeUtils.now();
+    const stats = { charsRead: 0, charsOut: 0 };
+    const result = await AITab.#generate(
+      { urls, rawText, slug, focus, modifyInstructions, signal, stats },
       conversation
     );
 
-    if (signal?.aborted) {
-      return { error: CANCELED_ERROR };
+    const completeExtra = {
+      is_success: !result.error,
+      components_used: result.surface
+        ? AITab.#componentsUsed(result.surface)
+        : "[]",
+      num_chars_read: stats.charsRead,
+      num_chars_out: stats.charsOut,
+      seconds_elapsed: Math.round((ChromeUtils.now() - startTime) / 1000),
+    };
+    if (result.error) {
+      completeExtra.error = result.code;
+    }
+    if (slug) {
+      Glean.smartWindow.aitabEditComplete.record(completeExtra);
+    } else {
+      Glean.smartWindow.aitabCreateComplete.record(completeExtra);
     }
 
-    // Split the source-text budget evenly across the requested tabs so the
-    // model prompt stays bounded no matter how many tabs are included.
-    const perTabBudget = Math.floor(SOURCE_TEXT_BUDGET / urls.length);
+    return result.error ? { error: result.error, code: result.code } : result;
+  }
+
+  /**
+   * The body of generateAITab, with its options already normalized.
+   *
+   * @param {object} options
+   * @param {string[]} options.urls
+   * @param {string} options.rawText
+   * @param {string} options.slug - Slug of the page to revise, or "".
+   * @param {string} options.focus
+   * @param {string} [options.modifyInstructions]
+   * @param {AbortSignal} [options.signal]
+   * @param {{charsRead: number, charsOut: number}} options.stats - Filled in
+   *   with the characters sent to and received from the model.
+   * @param {ChatConversation} conversation
+   * @returns {Promise<AITabResult|{error: string, code: string}>} On failure,
+   *   `code` is the canonical error code reported to telemetry.
+   */
+  static async #generate(
+    { urls, rawText, slug, focus, modifyInstructions, signal, stats },
+    conversation
+  ) {
+    // A modification already has a page to work from, so it needs no material
+    // of its own; anything else has to bring something to build one out of.
+    if (!urls.length && !rawText && !slug) {
+      return {
+        error: "no URLs or content were provided to build a page from",
+        code: "no_content",
+      };
+    }
+
+    if (signal?.aborted) {
+      return CANCELED_RESULT;
+    }
+
+    // Resolved before any content is fetched: a slug that names no page of
+    // this conversation's is the model's mistake to correct, not work to pay
+    // for.
+    let prior = null;
+    if (slug) {
+      prior = await AITab.#loadPageToModify(slug, conversation);
+      if (prior.error) {
+        return prior;
+      }
+
+      if (signal?.aborted) {
+        return CANCELED_RESULT;
+      }
+    }
+
+    const sources = await AITab.#collectSources({
+      urls,
+      rawText,
+      conversation,
+      signal,
+    });
+
+    if (sources.error) {
+      return sources;
+    }
+    const { urlsUsed, readUrls, sourceText } = sources;
+
+    const focusText = AITab.#capped(focus);
+
+    // Compose the surface with the LLM. Modification instructions only mean
+    // something alongside the conversation they revise, so they are dropped
+    // when there is no page to modify. With no new sources to carry it, the
+    // focus is the only place a modification's request can be, so it stands in
+    // for missing instructions.
+    let instructions = "";
+    if (prior) {
+      instructions =
+        AITab.#capped(modifyInstructions) || (sourceText ? "" : focusText);
+    }
+    const structured = await AITab.#generateStructuredSurface({
+      sourceText,
+      focus: focusText,
+      modifyInstructions: instructions,
+      priorConversation: prior?.conversation,
+      allowedLinks: conversation?.securityProperties.untrustedInput
+        ? AITab.#allowedLinks({ conversation, readUrls, prior })
+        : null,
+      signal,
+      stats,
+    });
+
+    if (signal?.aborted) {
+      return CANCELED_RESULT;
+    }
+
+    if (structured.error) {
+      return structured;
+    }
+
+    // Every page in urlList was extracted into this conversation, so it holds
+    // private data (a credentialed page load) and untrusted input (arbitrary
+    // web content, possibly carrying a prompt injection). Security flags on
+    // this tool conversation will be used when getPageContent is called on the
+    // associated generated page: bug 2069128 propagates untrustedInput from
+    // here to the chat conversation that reads it.
+    const toolConversation = structured.conversation;
+    toolConversation.securityProperties.setPrivateData();
+    toolConversation.securityProperties.setUntrustedInput();
+    toolConversation.securityProperties.commit();
+
+    // Inherit the chat's URL ledgers, and nothing beyond them. Search result
+    // URLs carry their own anonymous-fetch exemption, so they come across
+    // separately rather than being folded in as ordinary seen URLs.
+    toolConversation.addSeenUrls(conversation?.seenUrls ?? []);
+    toolConversation.addSerpUrlsForAnonymousFetch(
+      conversation?.serpUrlsForAnonymousFetch ?? []
+    );
+
+    // Awaited, not fired and forgotten: the stored page points back at this
+    // row through its tool_conv_id, and a modification can only continue the
+    // exchange once it has landed. A failure still yields a usable page, so it
+    // is logged rather than failing the generation.
+    toolConversation.updatedDate = Date.now();
+    await toolConversation
+      .save()
+      .catch(error =>
+        lazy.console.error(`Could not save tool conversation: ${error}`)
+      );
+
+    // A revision keeps its previous sources even if this turn adds none.
+    const pageSources = AITab.#mergeSources(
+      prior?.page.context?.urlsUsed,
+      urlsUsed
+    );
+    // Fill in link-item favicons from Places, before the surface is linked or
+    // stored.
+    await AITab.#hydrateFavicons(structured.surface, signal);
+
+    if (signal?.aborted) {
+      return CANCELED_RESULT;
+    }
+
+    const title =
+      AITab.#titleFromSurface(structured.surface) ||
+      // A revision that comes back untitled keeps the title it had, which is
+      // more specific than anything this turn could fall back to.
+      prior?.page.title ||
+      focusText ||
+      (urls.length === 1 && urlsUsed[0].title) ||
+      lazy.l10n.formatValueSync("ai-tab-default-page-title");
+
+    /** @type {AITabMetadata} */
+    const metadata = {
+      id: prior ? prior.page.slug : AITab.#slugify(title),
+      convId: prior?.page.convId,
+      toolConvId: toolConversation.id,
+      title,
+      howCreated: "chat",
+      context: {
+        creationPrompt: prior?.page.context?.creationPrompt || focusText,
+        urlsUsed: pageSources,
+        relevantMemories: [],
+      },
+    };
+
+    return { metadata, surface: structured.surface };
+  }
+
+  /**
+   * The URLs a generated page may link to: those the chat has seen, its
+   * search results and @mentions, the pages read for this turn, and, for a
+   * revision, the links already on the page.
+   *
+   * @param {object} options
+   * @param {ChatConversation} options.conversation - The chat asking for the
+   *   page.
+   * @param {string[]} options.readUrls - Pages read for this turn.
+   * @param {{page: object, conversation: Conversation}|null} options.prior -
+   *   The page being revised, from #loadPageToModify.
+   * @returns {Set<string>} Normalized URLs (see linkKey).
+   */
+  static #allowedLinks({ conversation, readUrls, prior }) {
+    const urls = [
+      ...(conversation?.seenUrls ?? []),
+      ...(conversation?.serpUrlsForAnonymousFetch ?? []),
+      ...(conversation?.getAllMentionURLs() ?? []),
+      ...readUrls,
+      ...AITab.#linkedUrls(prior?.page.components?.surface),
+    ];
+    return new Set(urls.map(linkKey).filter(Boolean));
+  }
+
+  /**
+   * The `href` values in a surface, including those in its data model.
+   *
+   * @param {any} value - A surface, or a value nested in one.
+   * @param {number} [recursionDepth] - Nesting level of `value`; callers
+   *   leave it unset.
+   * @returns {string[]}
+   */
+  static #linkedUrls(value, recursionDepth = 0) {
+    if (
+      !value ||
+      typeof value != "object" ||
+      recursionDepth > MAX_EXPAND_RECURSION_DEPTH
+    ) {
+      return [];
+    }
+    return Object.entries(value).flatMap(([key, sub]) =>
+      key == "href" && typeof sub == "string"
+        ? [sub]
+        : AITab.#linkedUrls(sub, recursionDepth + 1)
+    );
+  }
+
+  /**
+   * A model-supplied free-text parameter, trimmed and cut to
+   * MAX_INSTRUCTION_CHARS.
+   *
+   * @param {*} text - The parameter as the model sent it, which is not
+   *   guaranteed to be a string.
+   * @returns {string}
+   */
+  static #capped(text) {
+    return typeof text == "string"
+      ? text.trim().slice(0, MAX_INSTRUCTION_CHARS)
+      : "";
+  }
+
+  /**
+   * The longest prefix of `text` that fits in `budget` once its URLs are
+   * tokenized. Never ends inside a URL, which would hand the model a token
+   * for a URL that doesn't exist.
+   *
+   * @param {string} text
+   * @param {number} budget
+   * @returns {string}
+   */
+  static #truncateToBudget(text, budget) {
+    // Measures token lengths only. The prompt is tokenized separately, so
+    // nothing registered here can resolve a link in the model's output.
+    const urlTokenizer = new UrlTokenizer();
+    let length = 0;
+    let end = 0;
+    for (const match of text.matchAll(URL_REGEX)) {
+      const gap = match.index - end;
+      if (length + gap >= budget) {
+        break;
+      }
+      length += gap + urlTokenizer.tokenizeText(match[0]).length;
+      if (length > budget) {
+        return text.slice(0, match.index);
+      }
+      end = match.index + match[0].length;
+    }
+    return text.slice(0, end + Math.max(0, budget - length));
+  }
+
+  /**
+   * The length of `text` once its URLs are tokenized, which is the length the
+   * source-text budget is measured in.
+   *
+   * @param {string} text
+   * @returns {number}
+   */
+  static #tokenizedLength(text) {
+    // Measures token lengths only, as in #truncateToBudget.
+    return new UrlTokenizer().tokenizeText(text).length;
+  }
+
+  /**
+   * Share `budget` among sections of the given lengths. A section shorter
+   * than an even share keeps all of its text, and what it leaves over is
+   * shared among the longer ones, so a short or unreadable page doesn't hold
+   * budget that a long page is cut for.
+   *
+   * @param {number[]} lengths - Each section's length, in the order the
+   *   sections are sent.
+   * @param {number} budget
+   * @returns {number[]} Each section's share, in the same order.
+   */
+  static shareBudget(lengths, budget) {
+    const shares = new Array(lengths.length).fill(0);
+    const shortestFirst = lengths
+      .map((_, index) => index)
+      .sort((a, b) => lengths[a] - lengths[b]);
+    let remaining = budget;
+    for (const [position, index] of shortestFirst.entries()) {
+      const evenShare = Math.floor(
+        remaining / (shortestFirst.length - position)
+      );
+      shares[index] = Math.min(lengths[index], evenShare);
+      remaining -= shares[index];
+    }
+    return shares;
+  }
+
+  /**
+   * Read the material a surface is composed from: the readable text of each
+   * requested URL, plus any content handed over inline, laid out as the
+   * prompt's source sections and separated by PAGE_BREAK.
+   *
+   * @param {object} options
+   * @param {string[]} options.urls - URLs to read, in the requested order.
+   * @param {string} options.rawText - Content supplied inline, or "".
+   * @param {ChatConversation} options.conversation - Gates each URL's access
+   *   check, so a page the chat may not read contributes nothing.
+   * @param {AbortSignal} [options.signal] - Cancels the extractions.
+   * @returns {Promise<{urlsUsed: AITabSource[], readUrls: string[],
+   *   sourceText: string}|{error: string}>} The sources in the order
+   *   requested, the URLs among them that could be read, and the text for the
+   *   prompt, or a description of why there is nothing to build from.
+   */
+  static async #collectSources({ urls, rawText, conversation, signal }) {
+    // Pull the readable content for each requested URL (order-aligned with
+    // urls). Structured results, so a refusal is distinguishable from page
+    // text rather than being composed into the page as if it were content.
+    let contents = [];
+    if (urls.length) {
+      contents = await lazy.GetPageContent.getPageContent(
+        { url_list: urls, signal },
+        conversation
+      );
+
+      if (signal?.aborted) {
+        return CANCELED_RESULT;
+      }
+
+      // Nothing readable and no inline content: report it instead of
+      // generating a page whose only source material is the refusal. A
+      // partial read, or inline content alongside unreadable pages, still
+      // generates from what is there.
+      if (!rawText && !contents.some(result => result.ok)) {
+        return {
+          error: "none of the requested pages could be read",
+          code: "pages_unreadable",
+        };
+      }
+    }
+
+    // Share the source-text budget among the sections the prompt will carry —
+    // one per requested tab, plus one for inline content — so the model prompt
+    // stays bounded no matter how many tabs are included. A modification can
+    // bring neither, in which case there is nothing to budget.
+    const texts = urls.map((url, index) => contents[index]?.content ?? "");
+    const budgets = AITab.shareBudget(
+      [...texts, ...(rawText ? [rawText] : [])].map(text =>
+        AITab.#tokenizedLength(text)
+      ),
+      SOURCE_TEXT_BUDGET
+    );
 
     /** @type {AITabSource[]} */
     const urlsUsed = [];
@@ -793,7 +1381,7 @@ export class AITab {
       // Prefer the open tab's title for the heading; fall back to the URL.
       const tab = lazy.GetPageContent.getTabWithURL(url);
       const heading = tab?.label || url;
-      const text = contents[index] ?? "";
+      const text = texts[index];
       // Best-effort og:image lookup ("" when none cached), gated on the same
       // access-control decision as the page text so a refused URL leaks no
       // image either.
@@ -807,60 +1395,115 @@ export class AITab {
         imageUrl: imageUrl || null,
         extractedText: text,
       });
+
       // Trim each page's text to its share of the budget before sending to the
       // model.
-      const budgetedText =
-        text.length > perTabBudget ? text.slice(0, perTabBudget) : text;
+      const budgetedText = AITab.#truncateToBudget(text, budgets[index]);
+      const headLines = [`## ${heading}`, `URL: ${url}`];
       // Omit the Image: line when absent so the model never echoes an empty
       // value.
-      const head = imageUrl
-        ? `## ${heading}\nURL: ${url}\nImage: ${imageUrl}\n\n`
-        : `## ${heading}\nURL: ${url}\n\n`;
-      sourceParts.push(`${head}${budgetedText}`);
+      if (imageUrl) {
+        headLines.push(`Image: ${imageUrl}`);
+      }
+      sourceParts.push(`${headLines.join("\n")}\n\n${budgetedText}`);
     }
 
     if (signal?.aborted) {
-      return { error: CANCELED_ERROR };
+      return CANCELED_RESULT;
     }
 
-    const focusText = focus.trim();
+    if (rawText) {
+      sourceParts.push(
+        `${RAW_CONTENT_HEADING}\n\n${AITab.#truncateToBudget(rawText, budgets.at(-1))}`
+      );
+    }
 
-    // Compose the surface with the LLM. Pages are separated by an explicit
-    // page-break marker in the prompt.
-    const structured = await AITab.#generateStructuredSurface({
+    return {
+      urlsUsed,
+      readUrls: urls.filter((url, index) => contents[index]?.ok),
       sourceText: sourceParts.join(PAGE_BREAK),
-      focus: focusText,
-      signal,
-    });
-
-    if (signal?.aborted) {
-      return { error: CANCELED_ERROR };
-    }
-
-    if (structured.error) {
-      return { error: structured.error };
-    }
-
-    const title =
-      AITab.#titleFromSurface(structured.surface) ||
-      focusText ||
-      (urls.length === 1 && urlsUsed[0].title) ||
-      lazy.l10n.formatValueSync("ai-tab-default-page-title");
-
-    /** @type {AITabMetadata} */
-    const metadata = {
-      id: AITab.#slugify(title),
-      title,
-      howCreated: "chat",
-      context: {
-        creationPrompt: focusText,
-        urlsUsed,
-        relevantMemories: [],
-      },
-      components: structured.surface.components || [],
     };
+  }
 
-    return { metadata, surface: structured.surface };
+  /**
+   * Load the stored page a modification names, along with the conversation that
+   * composed it. The stored conversation carries its messages, URL ledgers and
+   * security flags but no engine; #resolvePromptSet attaches one.
+   *
+   * Only a page belonging to `conversation`, or one the user referenced in it
+   * (the current tab or an @mention), can be loaded: slugs are visible in page
+   * URLs, so without that check a model could be talked into rewriting a page
+   * from an unrelated chat. URLs the conversation merely came across, such as
+   * open tabs or links in fetched pages, do not count. Keying the lookup on
+   * the chat conversation would also file the new version under the wrong
+   * slug.
+   *
+   * @param {string} slug
+   * @param {ChatConversation} conversation - The chat asking for the revision.
+   * @returns {Promise<{page: object, conversation: Conversation}
+   *   |{error: string}>}
+   */
+  static async #loadPageToModify(slug, conversation) {
+    let page;
+    let priorConversation;
+    try {
+      page = await lazy.AITabStore.getBySlug(slug);
+      if (page?.toolConvId) {
+        priorConversation = await lazy.ConversationStore.findConversationById(
+          page.toolConvId
+        );
+      }
+    } catch (error) {
+      lazy.console.error("could not load the page to modify", slug, error);
+      return {
+        error: `the page "${slug}" could not be loaded`,
+        code: "page_load_failed",
+      };
+    }
+
+    const referencedByUser = [
+      ...(conversation?.getAllMentionURLs() ?? []),
+    ].some(url => getSmartPageName(URL.parse(url)) === slug);
+    if (!page || (page.convId !== conversation?.id && !referencedByUser)) {
+      return {
+        error: `this conversation has no page with the slug "${slug}"`,
+        code: "page_not_found",
+      };
+    }
+
+    // The surface to revise lives in that conversation's assistant message, so
+    // without the exchange there is nothing to modify — regenerating is the
+    // only way forward.
+    if (!priorConversation?.messageCount) {
+      return {
+        error:
+          `the conversation that generated "${slug}" is no longer available, ` +
+          `so it can only be generated again from scratch`,
+        code: "conversation_unavailable",
+      };
+    }
+
+    return { page, conversation: priorConversation };
+  }
+
+  /**
+   * The source list for a revised page: everything it was already built from,
+   * then whatever this turn added, deduplicated by URL so a page re-read on a
+   * later turn is listed once, with its newest extraction.
+   *
+   * @param {AITabSource[]} [previous] - Sources from the stored page.
+   * @param {AITabSource[]} added - Sources read on this turn.
+   * @returns {AITabSource[]}
+   */
+  static #mergeSources(previous, added) {
+    if (!Array.isArray(previous) || !previous.length) {
+      return added;
+    }
+    const byUrl = new Map(previous.map(source => [source?.url, source]));
+    for (const source of added) {
+      byUrl.set(source.url, source);
+    }
+    return Array.from(byUrl.values());
   }
 
   /**
@@ -888,6 +1531,73 @@ export class AITab {
   }
 
   /**
+   * The component types a validated surface uses, for telemetry: a
+   * JSON-encoded array in render order, walking from the root through each
+   * component's header then children. A component carrying a `layout` is
+   * listed as `component_layout`.
+   *
+   * @param {A2UISurface} surface
+   * @returns {string}
+   */
+  static #componentsUsed(surface) {
+    const byId = new Map(surface.components.map(c => [c.id, c]));
+    const visited = new Set();
+    const used = [];
+    const visit = id => {
+      const comp = byId.get(id);
+      if (!comp || visited.has(id)) {
+        return;
+      }
+      visited.add(id);
+      used.push(componentTypeName(comp));
+      for (const ref of [comp.header, comp.children].flat()) {
+        visit(typeof ref == "string" ? ref : ref?.componentId);
+      }
+    };
+    visit(ROOT_ID);
+    return JSON.stringify(used);
+  }
+
+  /**
+   * Prepare thumbnails for the images selected in a saved page.
+   *
+   * @param {A2UISurface} surface - Saved page surface.
+   * @param {AITabSource[]} sources - Sources with preview URLs.
+   */
+  static async capturePageThumbnails(surface, sources) {
+    if (!sources.some(source => source?.imageUrl)) {
+      return;
+    }
+
+    const page = new lazy.A2UI(surface).toUI();
+    const imageUrls = AITab.getSourceImageUrls(
+      lazy.getImageUrls(page),
+      sources
+    );
+    await Promise.all(Array.from(imageUrls, url => lazy.captureThumbnail(url)));
+  }
+
+  /**
+   * @param {Set<string>} imageUrls - Image URLs selected in the generated page.
+   * @param {AITabSource[]} [sources] - Page sources with collected previews.
+   * @returns {Set<string>} Selected HTTP(S) previews from those sources.
+   */
+  static getSourceImageUrls(imageUrls, sources) {
+    const sourceImageUrls = new Set();
+    if (!imageUrls.size || !Array.isArray(sources)) {
+      return sourceImageUrls;
+    }
+
+    for (const source of sources) {
+      const imageUrl = source?.imageUrl;
+      if (imageUrls.has(imageUrl) && lazy.isAllowedURLProtocol(imageUrl)) {
+        sourceImageUrls.add(imageUrl);
+      }
+    }
+    return sourceImageUrls;
+  }
+
+  /**
    * Look up a page's preview-image (og:image) URL from Places. Never rejects;
    * returns "" on failure or when none is cached.
    *
@@ -908,10 +1618,100 @@ export class AITab {
   }
 
   /**
+   * Make the browser the only source of link-item favicons: on the surface's
+   * SourceLink items (the SourceLinks component, Header.references, and each
+   * Highlights item's `sources`) and Card items, drop whatever the model put
+   * in `favicon` — the catalog accepts the property, so instructing the model
+   * to leave it out is no guarantee — and fill it from the favicons Places
+   * has stored. Mutates `surface` in place; best-effort — an item keeps no
+   * `favicon` when Places has none or the lookup fails.
+   *
+   * Places only has favicons for sites the user has visited, so these images
+   * automatically count as seen URLs and are not subject to security
+   * restrictions.
+   *
+   * @param {A2UISurface} surface
+   * @param {AbortSignal} [signal] - Stops the remaining Places lookups (the
+   *   caller re-checks it and discards the surface).
+   */
+  static async #hydrateFavicons(surface, signal) {
+    const dataModel = surface?.dataModel ?? {};
+    const itemsOf = value => {
+      let items = value;
+      if (AITab.#isBinding(value)) {
+        // #resolvePath needs an absolute pointer, and validation skips
+        // relative (template-scope) paths, so those must not resolve here
+        // either. The resolved array is the same object the serialized
+        // surface carries, so mutating its items reaches the output.
+        items = value.path.startsWith("/")
+          ? AITab.#resolvePath(dataModel, value.path)
+          : undefined;
+      }
+      return Array.isArray(items) ? items : [];
+    };
+
+    const linkItems = [];
+    for (const component of surface?.components ?? []) {
+      switch (component?.component) {
+        case "SourceLinks":
+        case "Cards":
+          linkItems.push(...itemsOf(component.items));
+          break;
+        case "Header":
+          linkItems.push(...itemsOf(component.references?.items));
+          break;
+        case "Highlights":
+          for (const item of itemsOf(component.items)) {
+            linkItems.push(...itemsOf(item?.sources?.items));
+          }
+          break;
+      }
+    }
+
+    // One Places lookup per unique href; sources typically repeat across the
+    // header references and per-highlight sources.
+    const faviconByHref = new Map();
+    for (const item of linkItems) {
+      if (!item || typeof item != "object") {
+        continue;
+      }
+      delete item.favicon;
+      if (typeof item.href != "string" || signal?.aborted) {
+        continue;
+      }
+      if (!faviconByHref.has(item.href)) {
+        faviconByHref.set(item.href, await AITab.#getFaviconURL(item.href));
+      }
+      const favicon = faviconByHref.get(item.href);
+      if (favicon) {
+        item.favicon = favicon;
+      }
+    }
+  }
+
+  /**
+   * The page-icon: URL for a page whose favicon Places has stored. Never
+   * rejects; returns "" when no favicon is stored for the page or the lookup
+   * fails.
+   *
+   * @param {string} url
+   * @returns {Promise<string>}
+   */
+  static async #getFaviconURL(url) {
+    try {
+      const favicon = await lazy.PlacesUtils.favicons.getFaviconForPage(
+        Services.io.newURI(url)
+      );
+      return favicon ? `page-icon:${url}` : "";
+    } catch (e) {
+      lazy.console.debug("getFaviconURL failed", url, e);
+      return "";
+    }
+  }
+
+  /**
    * Extract a JSON object from the model's text output, tolerating markdown
    * code fences or surrounding prose.
-   *
-   * Internal, but not private: the xpcshell test exercises it directly.
    *
    * @param {string} text
    * @returns {A2UISurface|null} The candidate surface, not yet validated
@@ -941,71 +1741,627 @@ export class AITab {
   }
 
   /**
-   * Ask the model for a validated surface for the given source content.
-   * Returns the validated surface on success, or an object with an `error`
-   * string describing why generation failed.
+   * Expand the URL tokens in a parsed model surface back into full URLs.
+   * Tokens inside free text are expanded, or removed when hallucinated. Link
+   * fields (see LINK_FIELDS) must hold exactly one known token; an object whose
+   * `href` or `src` does not is dropped,
+   * so a URL the model was never given can't become a link or image.
+   *
+   * When `allowedLinks` is given, an `href` must also be one of them.
+   *
+   * @param {any} value - A parsed surface, or a value nested in one.
+   * @param {UrlTokenizer} urlTokenizer - The tokenizer used for the prompt.
+   * @param {Set<string>|null} [allowedLinks] - Normalized URLs (see
+   *   linkKey) an `href` may point to; an item linking anywhere else is
+   *   dropped. Null allows any URL the prompt contained.
+   * @param {number} [recursionDepth] - Nesting level of `value`; callers
+   *   leave it unset.
+   * @param {WeakMap<object, object>} [expandedObjects] - Original objects
+   *   mapped to their filtered copies; callers leave it unset.
+   * @returns {any} A detokenized copy, or undefined when `value` is dropped or
+   *   nested deeper than MAX_EXPAND_RECURSION_DEPTH.
+   */
+  static expandSurfaceUrlTokens(
+    value,
+    urlTokenizer,
+    allowedLinks = null,
+    recursionDepth = 0,
+    expandedObjects = new WeakMap()
+  ) {
+    if (typeof value == "string") {
+      return stripUnresolvedUrlTokens(
+        expandUrlTokens(value, urlTokenizer.tokenToUrl)
+      );
+    }
+    if (recursionDepth > MAX_EXPAND_RECURSION_DEPTH) {
+      return undefined;
+    }
+    if (Array.isArray(value)) {
+      const result = value
+        .map(item =>
+          AITab.expandSurfaceUrlTokens(
+            item,
+            urlTokenizer,
+            allowedLinks,
+            recursionDepth + 1,
+            expandedObjects
+          )
+        )
+        .filter(item => item !== undefined);
+      expandedObjects.set(value, result);
+      return result;
+    }
+    if (!value || typeof value != "object") {
+      return value;
+    }
+    const result = {};
+    for (const [key, sub] of Object.entries(value)) {
+      if (LINK_FIELDS.has(key)) {
+        const url = urlTokenizer.resolveExactToken(sub);
+        if (
+          key == "href" &&
+          url &&
+          allowedLinks &&
+          !allowedLinks.has(linkKey(url))
+        ) {
+          lazy.console.warn("dropping item with unseen link", url);
+          return undefined;
+        }
+        if (url) {
+          result[key] = url;
+        } else {
+          lazy.console.warn("dropping item with unknown link", sub);
+          return undefined;
+        }
+        continue;
+      }
+      const expanded = AITab.expandSurfaceUrlTokens(
+        sub,
+        urlTokenizer,
+        allowedLinks,
+        recursionDepth + 1,
+        expandedObjects
+      );
+      if (expanded !== undefined) {
+        result[key] = expanded;
+      }
+    }
+
+    expandedObjects.set(value, result);
+
+    if (recursionDepth === 0 && Array.isArray(result.components)) {
+      AITab.#removeFilteredBindings(value, result, expandedObjects);
+    }
+
+    return result;
+  }
+
+  /**
+   * Rewrite shapes models commonly emit that the catalog rejects but whose
+   * meaning is unambiguous, or that a default covers, so buildSurface can
+   * accept the page.
+   *
+   * @param {A2UISurface} surface - Modified in place.
+   * @returns {A2UISurface} `surface`.
+   */
+  static repairValidations(surface) {
+    AITab.inlineListGroupItems(surface);
+    return AITab.fillTextBlockImagePositions(surface);
+  }
+
+  /**
+   * Give each TextBlock with an image but a missing or invalid
+   * `image_position` the side opposite the TextBlock with an image before it,
+   * in page order. The catalog requires the side so the model alternates
+   * them, but getting it wrong should not cost the user the page.
+   *
+   * @param {A2UISurface} surface - Modified in place.
+   * @returns {A2UISurface} `surface`.
+   */
+  static fillTextBlockImagePositions(surface) {
+    const components = surface?.components;
+    if (!Array.isArray(components)) {
+      return surface;
+    }
+    const children = components.find(
+      component => component?.id === ROOT_ID
+    )?.children;
+    const pageOrder = Array.isArray(children) ? children : [];
+    const rank = ({ id }) => {
+      const index = pageOrder.indexOf(id);
+      return index < 0 ? pageOrder.length : index;
+    };
+    const textBlocks = components
+      .filter(component => component?.component == "TextBlock")
+      .sort((a, b) => rank(a) - rank(b));
+
+    let previous = null;
+    for (const textBlock of textBlocks) {
+      if (!Object.hasOwn(textBlock, "image")) {
+        continue;
+      }
+      const given = textBlock.image_position;
+      if (given != "left" && given != "right") {
+        textBlock.image_position = previous == "left" ? "right" : "left";
+        lazy.console.warn(
+          `TextBlock "${textBlock.id}" has image_position ${JSON.stringify(given)}, using ${textBlock.image_position}`
+        );
+      }
+      previous = textBlock.image_position;
+    }
+    return surface;
+  }
+
+  /**
+   * Replace each List group's `items` binding with a copy of the array it
+   * points to, whether the groups are literal or bound into the data model.
+   * Models carry the catalog's preference for bindings into ListGroup.items,
+   * the one content array the catalog requires to be literal. A binding that
+   * does not resolve to an array is left for validation to reject.
+   *
+   * @param {A2UISurface} surface - Modified in place.
+   * @returns {A2UISurface} `surface`.
+   */
+  static inlineListGroupItems(surface) {
+    const components = surface?.components;
+    if (!Array.isArray(components)) {
+      return surface;
+    }
+    const dataModel = surface.dataModel ?? {};
+    for (const comp of components) {
+      if (comp?.component != "List") {
+        continue;
+      }
+      let groups = comp.groups;
+      if (AITab.#isBinding(groups) && groups.path.startsWith("/")) {
+        groups = AITab.#resolvePath(dataModel, groups.path);
+      }
+      if (!Array.isArray(groups)) {
+        continue;
+      }
+      for (const group of groups) {
+        const items = group?.items;
+        if (!AITab.#isBinding(items) || !items.path.startsWith("/")) {
+          continue;
+        }
+        const resolved = AITab.#resolvePath(dataModel, items.path);
+        if (Array.isArray(resolved)) {
+          lazy.console.warn(
+            `inlining List "${comp.id}" group items bound to "${items.path}"`
+          );
+          group.items = structuredClone(resolved);
+        }
+      }
+    }
+    return surface;
+  }
+
+  /**
+   * Remove bindings whose targets existed before filtering and disappeared
+   * because they, or an ancestor object, contained an unresolved URL token
+   * or a link outside the allowed set.
+   *
+   * @param {A2UISurface} original
+   * @param {A2UISurface} surface - Filtered surface, updated in place.
+   * @param {WeakMap<object, object>} expandedObjects
+   */
+  static #removeFilteredBindings(original, surface, expandedObjects) {
+    surface.components = surface.components.map(
+      component =>
+        AITab.#cleanFilteredBindings(
+          component,
+          original.dataModel,
+          surface.dataModel
+        ).value
+    );
+
+    const root = surface.components.find(
+      component => component?.id === ROOT_ID
+    );
+    const repeater = root?.children;
+    const hasAbsoluteRepeaterPath =
+      repeater &&
+      !Array.isArray(repeater) &&
+      typeof repeater.path == "string" &&
+      repeater.path.startsWith("/");
+
+    if (!hasAbsoluteRepeaterPath) {
+      return;
+    }
+
+    const template = surface.components.find(
+      component => component?.id === repeater.componentId
+    );
+    const originalScopes = AITab.#resolvePath(
+      original.dataModel,
+      repeater.path
+    );
+    const filteredScopes = AITab.#resolvePath(surface.dataModel, repeater.path);
+    const canCompareRepeaterScopes =
+      template !== undefined &&
+      Array.isArray(originalScopes) &&
+      Array.isArray(filteredScopes);
+
+    if (!canCompareRepeaterScopes) {
+      return;
+    }
+
+    // Filtering can remove whole repeater items, so pair scopes by identity.
+    const originalByFiltered = new Map(
+      originalScopes.map(scope => [expandedObjects.get(scope) ?? scope, scope])
+    );
+
+    const cleanedInstances = filteredScopes.map((scope, index) =>
+      AITab.#cleanFilteredBindings(
+        template,
+        original.dataModel,
+        surface.dataModel,
+        {
+          original: originalByFiltered.get(scope),
+          filtered: scope,
+          path: `${repeater.path}/${index}`,
+        }
+      )
+    );
+    const hasFilteredRelativeBindings = cleanedInstances.some(
+      instance => instance.removedBinding
+    );
+
+    if (!hasFilteredRelativeBindings) {
+      return;
+    }
+
+    AITab.#replaceRepeaterWithInstances(
+      surface,
+      root,
+      template,
+      cleanedInstances.map(instance => instance.value)
+    );
+  }
+
+  /**
+   * Copy component properties, removing bindings whose targets were filtered.
+   * Scoped relative bindings become absolute so each copy can stand alone.
+   *
+   * @param {*} value
+   * @param {A2UIDataModel} originalDataModel
+   * @param {A2UIDataModel} filteredDataModel
+   * @param {{ original: *, filtered: *, path: string } | null} [scope]
+   * @returns {{ value: *, removedBinding: boolean }}
+   */
+  static #cleanFilteredBindings(
+    value,
+    originalDataModel,
+    filteredDataModel,
+    scope = null
+  ) {
+    if (AITab.#isBinding(value)) {
+      const absolute = value.path.startsWith("/");
+      const canResolveBinding = absolute || scope !== null;
+
+      if (!canResolveBinding) {
+        return { value, removedBinding: false };
+      }
+
+      const path = absolute ? value.path : `/${value.path}`;
+      const before = AITab.#resolvePath(
+        absolute ? originalDataModel : scope.original,
+        path
+      );
+      const after = AITab.#resolvePath(
+        absolute ? filteredDataModel : scope.filtered,
+        path
+      );
+      const targetWasFiltered = before !== undefined && after === undefined;
+
+      if (targetWasFiltered) {
+        return { value: undefined, removedBinding: true };
+      }
+
+      return {
+        value: absolute ? value : { path: `${scope.path}/${value.path}` },
+        removedBinding: false,
+      };
+    }
+
+    const hasNestedProperties = value !== null && typeof value == "object";
+
+    if (!hasNestedProperties) {
+      return { value, removedBinding: false };
+    }
+
+    const entries = [];
+    let removedBinding = false;
+
+    for (const [key, sub] of Object.entries(value)) {
+      const cleaned = AITab.#cleanFilteredBindings(
+        sub,
+        originalDataModel,
+        filteredDataModel,
+        scope
+      );
+
+      removedBinding ||= cleaned.removedBinding;
+
+      if (cleaned.value !== undefined) {
+        entries.push([key, cleaned.value]);
+      }
+    }
+
+    return {
+      value: Array.isArray(value)
+        ? entries.map(([, item]) => item)
+        : Object.fromEntries(entries),
+      removedBinding,
+    };
+  }
+
+  /**
+   * Replace a shared repeater template with independently bound components.
+   *
+   * @param {A2UISurface} surface
+   * @param {A2UIComponent} root
+   * @param {A2UIComponent} template
+   * @param {A2UIComponent[]} instances
+   */
+  static #replaceRepeaterWithInstances(surface, root, template, instances) {
+    const ids = new Set(surface.components.map(component => component?.id));
+
+    for (const [index, instance] of instances.entries()) {
+      if (index === 0) {
+        continue;
+      }
+
+      let id = `${template.id}-${index}`;
+
+      while (ids.has(id)) {
+        id += "-";
+      }
+
+      ids.add(id);
+      instance.id = id;
+    }
+
+    root.children = instances.map(instance => instance.id);
+    surface.components = surface.components.flatMap(component =>
+      component === template ? instances : [component]
+    );
+  }
+
+  /**
+   * The inverse of expandSurfaceUrlTokens: replace the URLs in a stored surface
+   * with tokens, so a surface the model wrote on an earlier turn can be handed
+   * back to it under this turn's tokenizer.
+   *
+   * @param {any} value - A surface, or a value nested in one.
+   * @param {UrlTokenizer} urlTokenizer - The tokenizer for this request.
+   * @param {number} [recursionDepth] - Nesting level of `value`; callers
+   *   leave it unset.
+   * @returns {any} A tokenized copy, or undefined when `value` is nested deeper
+   *   than MAX_EXPAND_RECURSION_DEPTH.
+   */
+  static tokenizeSurfaceUrls(value, urlTokenizer, recursionDepth = 0) {
+    if (typeof value == "string") {
+      return urlTokenizer.tokenizeText(value);
+    }
+    if (recursionDepth > MAX_EXPAND_RECURSION_DEPTH) {
+      return undefined;
+    }
+    if (Array.isArray(value)) {
+      return value
+        .map(item =>
+          AITab.tokenizeSurfaceUrls(item, urlTokenizer, recursionDepth + 1)
+        )
+        .filter(item => item !== undefined);
+    }
+    if (!value || typeof value != "object") {
+      return value;
+    }
+    const result = {};
+    for (const [key, sub] of Object.entries(value)) {
+      const tokenized =
+        LINK_FIELDS.has(key) && typeof sub == "string"
+          ? urlTokenizer.formatToken(sub)
+          : AITab.tokenizeSurfaceUrls(sub, urlTokenizer, recursionDepth + 1);
+      if (tokenized !== undefined) {
+        result[key] = tokenized;
+      }
+    }
+    return result;
+  }
+
+  /**
+   * The conversation's messages as they are sent to the model. They are stored
+   * with full URLs, as chat messages are, and tokenized here under one
+   * tokenizer, so a continued conversation's earlier turns share the token map
+   * the reply is expanded with.
+   *
+   * @param {Conversation} conversation
+   * @param {UrlTokenizer} urlTokenizer - The tokenizer for this request.
+   * @returns {object[]} Messages in the chat-completions format.
+   */
+  static #tokenizedMessages(conversation, urlTokenizer) {
+    return conversation.getMessagesInChatCompletionsFormat().map(message => {
+      if (message.role == "system" || typeof message.content != "string") {
+        return message;
+      }
+      const surface =
+        message.role == "assistant"
+          ? AITab.parsePageConfig(message.content)
+          : null;
+      const content = surface
+        ? JSON.stringify(AITab.tokenizeSurfaceUrls(surface, urlTokenizer))
+        : urlTokenizer.tokenizeText(message.content);
+      return { ...message, content };
+    });
+  }
+
+  /**
+   * Ask the model for a validated surface for the given source content, either
+   * in a conversation of its own or as the next turn of `priorConversation`.
+   * Returns the validated surface and the conversation that produced it on
+   * success, or an object with an `error` string describing why generation
+   * failed.
    *
    * @param {object} options Options, as detailed in the Tool specification for AITab
    * @param {string} [options.focus] Focus of page information.
    * @param {string} options.sourceText Page content separated by PAGE_BREAK_TOKEN
+   * @param {string} [options.modifyInstructions] What to change about the
+   *   surface `priorConversation` already produced.
+   * @param {Conversation} [options.priorConversation] The conversation to
+   *   continue; a fresh one is built when there is none.
+   * @param {Set<string>|null} options.allowedLinks URLs the surface may link
+   *   to, as expandSurfaceUrlTokens takes them.
    * @param {AbortSignal} [options.signal] - Cancels the generation.
-   * @returns {Promise<{surface: A2UISurface} | {error: string}>}
+   * @param {{charsRead: number, charsOut: number}} options.stats - Filled in
+   *   with the characters sent to and received from the model.
+   * @returns {Promise<{surface: A2UISurface, conversation: Conversation}
+   *   | {error: string}>}
    */
-  static async #generateStructuredSurface({ sourceText, focus, signal }) {
+  static async #generateStructuredSurface({
+    sourceText,
+    focus,
+    modifyInstructions,
+    priorConversation,
+    allowedLinks,
+    signal,
+    stats,
+  }) {
     try {
       const { env } = await AITab.loadAssets();
 
-      const { conversation, system, user } = await AITab.#resolvePromptSet();
+      const { conversation, system, user } =
+        await AITab.#resolvePromptSet(priorConversation);
+      // An upsert at index 0, so a continued conversation is re-pointed at
+      // today's catalog rather than the one it was first generated against.
       conversation.setSystemMessage(
         lazy.renderPrompt(system, { schemas: AITab.#schemaText(env) })
       );
-      conversation.addUserMessage(
-        lazy.renderPrompt(user, { focus: focus ?? "", pageContent: sourceText })
-      );
 
-      if (signal?.aborted) {
-        return { error: CANCELED_ERROR };
+      // A modification can arrive with nothing new to read. Rendering the
+      // source-content template around an empty body would read as "the
+      // sources are gone", so it is left out and only the instructions go in.
+      const userParts = [];
+      let charsRead = modifyInstructions?.length ?? 0;
+      if (sourceText) {
+        charsRead += sourceText.length + (focus?.length ?? 0);
+        userParts.push(
+          lazy.renderPrompt(user, {
+            focus: focus ?? "",
+            pageContent: sourceText,
+          })
+        );
+      }
+      if (modifyInstructions) {
+        userParts.push(`${MODIFY_CONTENT_HEADING}\n\n${modifyInstructions}`);
+      }
+      if (!userParts.length) {
+        return {
+          error: "nothing was provided to change the page with",
+          code: "nothing_to_change",
+        };
+      }
+      conversation.addUserMessage(userParts.join(PAGE_BREAK));
+
+      // URLs only reach the model as tokens, so any link it emits can be traced
+      // back to a URL it was actually given.
+      const urlTokenizer = new UrlTokenizer();
+      const args = AITab.#tokenizedMessages(conversation, urlTokenizer);
+
+      // Measured on the wire format, so this is the payload run() sends rather
+      // than an estimate of it. Only a continued conversation can reach the
+      // ceiling: a first generation is one capped turn against a fixed system
+      // message.
+      if (priorConversation) {
+        const history = JSON.stringify(args);
+        if (history.length > MAX_HISTORY_CHARS) {
+          lazy.console.warn(
+            `refusing to modify: history is ${history.length} chars`
+          );
+          return { error: HISTORY_LIMIT_ERROR, code: "history_limit" };
+        }
       }
 
-      // The signal is deliberately not forwarded to run(): an AbortSignal
-      // cannot be structured-cloned to the engine actor, so the model call can
-      // only be abandoned once it resolves.
+      if (signal?.aborted) {
+        return CANCELED_RESULT;
+      }
+
+      stats.charsRead = charsRead;
+      // An AbortSignal cannot be structured-cloned to the engine actor.
+      // We pass it between functions in the calling process to identify
+      // when it's aborted. When that happens, the engine sends a
+      // cancellation message with a request ID so the backend
+      // aborts the HTTP request to the model.
       const response = await conversation.run({
-        fxAccountToken: await lazy.openAIEngine.getFxAccountToken(),
+        args,
+        token: await lazy.AuthProvider.getToken(),
+        signal,
       });
 
       if (signal?.aborted) {
-        return { error: CANCELED_ERROR };
+        return CANCELED_RESULT;
       }
 
       const text = response?.finalOutput?.trim();
+      stats.charsOut = text?.length ?? 0;
       lazy.console.debug(
         `model returned ${text?.length || 0} chars`,
         text ? text.slice(0, 500) : response
       );
       if (!text) {
-        return { error: "the model returned an empty response" };
+        return {
+          error: "the model returned an empty response",
+          code: "empty_response",
+        };
       }
 
-      const surface = AITab.parsePageConfig(text);
-      if (!surface) {
+      const parsed = AITab.parsePageConfig(text);
+      if (!parsed) {
         lazy.console.error("model did not return valid JSON:", text);
-        return { error: "the model did not return valid JSON" };
+        return {
+          error: "the model did not return valid JSON",
+          code: "invalid_json",
+        };
       }
+
+      if (parsed.error && typeof parsed.error == "string") {
+        lazy.console.warn("Model returned response error", parsed.error);
+        return {
+          error: sanitizeUntrustedContent(parsed.error),
+          code: "content_related",
+        };
+      }
+
+      const surface = AITab.repairValidations(
+        AITab.expandSurfaceUrlTokens(parsed, urlTokenizer, allowedLinks)
+      );
 
       const result = AITab.buildSurface(surface, env);
       if (!result.ok) {
         lazy.console.error("surface failed validation", result.errors, surface);
         return {
           error: "the generated page did not match the required format",
+          code: "invalid_format",
         };
       }
 
+      // Record what the model wrote, with its URLs expanded as the user turn's
+      // are. `run()` does not add its own reply, and a later modification
+      // continues this conversation to revise this surface, so without this
+      // there would be nothing there to revise.
+      conversation.addAssistantMessage(JSON.stringify(result.surface));
+
       lazy.console.debug("structured surface validated successfully");
-      return { surface: result.surface };
+      return { surface: result.surface, conversation };
     } catch (error) {
+      if (signal?.aborted) {
+        return CANCELED_RESULT;
+      }
       lazy.console.error("structured generation failed", error);
-      return { error: `page generation failed: ${error?.message ?? error}` };
+      return {
+        error: `page generation failed: ${error?.message ?? error}`,
+        code: "generation_failed",
+      };
     }
   }
 
@@ -1017,12 +2373,22 @@ export class AITab {
    * A genuine failure propagates and is surfaced as a generation error by the
    * caller.
    *
+   * @param {Conversation} [existing] - Conversation to render the templates
+   *   into, for a modification, which gets an aitab engine attached; a fresh
+   *   one is built when there is none.
    * @returns {Promise<PromptSet>}
    */
-  static async #resolvePromptSet() {
-    const conversation = await lazy.buildConversation(
-      lazy.MODEL_FEATURES.AITAB
-    );
+  static async #resolvePromptSet(existing) {
+    let conversation = existing;
+    if (conversation) {
+      const { engine, parameters } = await lazy.buildEngineForFeature(
+        lazy.MODEL_FEATURES.AITAB
+      );
+      conversation.engine = engine;
+      conversation.parameters = parameters;
+    } else {
+      conversation = await lazy.buildConversation(lazy.MODEL_FEATURES.AITAB);
+    }
     const [{ prompt: system }, { prompt: user }] = await Promise.all([
       lazy.loadPrompt(lazy.MODEL_FEATURES.AITAB, {
         module: "system-instructions",
@@ -1077,17 +2443,19 @@ export class AITab {
   }
 
   /**
-   * Turn a title into a lowercase snake_case slug.
+   * Turn a title into a lowercase kebab-case slug.
    *
    * @param {string} title
    * @returns {string}
    */
   static #slugify(title) {
     const slug = title
+      .slice(0, 60)
       .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 60);
+      .normalize("NFD")
+      .replace(/\p{M}/gu, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
     // A title with no ASCII alphanumerics at all (e.g. one written in Japanese)
     // slugs to the empty string, which is not a usable identifier.
     return slug || "aitab";

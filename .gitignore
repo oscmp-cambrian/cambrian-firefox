@@ -113,7 +113,6 @@ tools/terser/node_modules/
 browser/components/asrouter/node_modules/
 browser/components/aboutwelcome/node_modules/
 browser/extensions/newtab/node_modules/
-tools/ts/node_modules/
 testing/xpcshell/moz-http2/node_modules/
 
 # Ignore newtab component build assets
@@ -308,6 +307,7 @@ testing/talos/talos/tests/tp5n.tar.gz
 testing/talos/talos/tests/tp5n
 testing/talos/talos/tests/pdfpaint/pdfs
 testing/talos/talos/tests/devtools/damp.manifest.develop
+testing/talos/talos/tests/perf-reftest/perf_reftest.manifest.develop
 testing/talos/talos/startup_test/startup_about_home_paint/startup_about_home_paint.manifest.develop
 testing/talos/talos/webextensions/
 talos-venv

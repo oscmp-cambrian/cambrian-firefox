@@ -18,6 +18,7 @@
 #include "mozilla/dom/WindowGlobalParent.h"
 #include "mozilla/ipc/Endpoint.h"
 #include "mozilla/layers/InputAPZContext.h"
+#include "nsFrameLoader.h"
 
 using namespace mozilla::ipc;
 using namespace mozilla::layout;
@@ -78,13 +79,16 @@ nsresult BrowserBridgeParent::InitWithProcess(
 
   // Construct the BrowserParent object for our subframe.
   auto browserParent = MakeRefPtr<BrowserParent>(
-      aContentParent, aTabId, *aParentBrowser, browsingContext, aChromeFlags);
+      aContentParent, aTabId, aWindowInit.context().mOuterWindowId,
+      *aParentBrowser, browsingContext, aChromeFlags);
 
   ContentProcessManager* cpm = ContentProcessManager::GetSingleton();
   if (!cpm) {
     return NS_ERROR_UNEXPECTED;
   }
-  cpm->RegisterRemoteFrame(browserParent);
+  if (NS_WARN_IF(!cpm->RegisterRemoteFrame(browserParent))) {
+    return NS_ERROR_UNEXPECTED;
+  }
 
   // Open a remote endpoint for our PBrowser actor.
   ManagedEndpoint<PBrowserChild> childEp =
@@ -125,6 +129,7 @@ nsresult BrowserBridgeParent::InitWithProcess(
   // back pointer any earlier, as Destroy() only clears it once we own it.
   mBrowserParent = std::move(browserParent);
   mBrowserParent->SetBrowserBridgeParent(this);
+  mBrowserParent->SetOwnerFrameLoader(aParentBrowser->mOwnerFrameLoader);
   mBrowserParent->SetOwnerElement(aParentBrowser->GetOwnerElement());
   mBrowserParent->InitRendering();
 
@@ -204,7 +209,8 @@ IPCResult BrowserBridgeParent::RecvUpdateRemotePrintSettings(
 }
 
 IPCResult BrowserBridgeParent::RecvRenderLayers(const bool& aEnabled) {
-  (void)mBrowserParent->SendRenderLayers(aEnabled);
+  (void)mBrowserParent->SendRenderLayers(
+      aEnabled, mBrowserParent->NextRenderLayersEpoch());
   return IPC_OK();
 }
 
@@ -312,10 +318,15 @@ IPCResult BrowserBridgeParent::RecvSetEmbedderAccessible(uint64_t aID) {
     // document and add it when the new OuterDocAccessible arrives.
     RefPtr<WindowGlobalParent> embedderWgp =
         GetBrowsingContext()->GetEmbedderWindowGlobal();
-    auto* embedderDoc = embedderWgp
-                            ? a11y::DocAccessibleParent::GetFrom(
-                                  embedderWgp, /* aAllowShutdown */ true)
-                            : nullptr;
+    if (!embedderWgp || embedderWgp->IsDiscarded()) {
+      // The embedder WindowGlobalParent is discarded, which means its actor
+      // and thus its PDocAccessibleParent actor have been destroyed. The
+      // embedder's content process hasn't caught up yet, so its
+      // PDocAccessibleChild is still alive. Just ignore this.
+      return IPC_OK();
+    }
+    auto* embedderDoc = a11y::DocAccessibleParent::GetFrom(
+        embedderWgp, /* aAllowShutdown */ true);
     if (!embedderDoc) {
       return IPC_FAIL(this, "Embedder's PDocAccessible doesn't exist");
     }

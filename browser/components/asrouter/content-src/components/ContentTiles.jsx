@@ -57,6 +57,24 @@ const CONTAINER_STYLES = [
   "gap",
 ];
 
+/**
+ * @param {object|object[]} tiles - The tiles of the screen being shown.
+ * @returns {object} Impression context, if any.
+ */
+export function getTileImpressionContext(tiles) {
+  const pinnableSites = (Array.isArray(tiles) ? tiles : [tiles]).find(
+    tile => tile?.type === "pinnable_sites" && Array.isArray(tile.data)
+  );
+  if (!pinnableSites) {
+    return {};
+  }
+  return {
+    total_sites: pinnableSites.data.length,
+    personalized_sites: pinnableSites.data.filter(item => item?.personalized)
+      .length,
+  };
+}
+
 export const ContentTiles = props => {
   const { content } = props;
   const [expandedTileIndex, setExpandedTileIndex] = useState(null);
@@ -284,7 +302,7 @@ export const ContentTiles = props => {
             {title && (
               <Localized text={title}>
                 {/* H1 content is provided by Localized */}
-                {/* eslint-disable-next-line jsx-a11y/heading-has-content */}
+                {/* eslint-disable-next-line jsx-a11y-x/heading-has-content */}
                 <h1 className="tile-title" id={`content-tile-title-${index}`} />
               </Localized>
             )}
@@ -319,6 +337,7 @@ export const ContentTiles = props => {
                   props.setActiveSingleSelectSelection
                 }
                 singleSelectId={`single-select-${index}`}
+                messageId={props.messageId}
               />
             )}
             {tile.type === "mobile_downloads" && tile.data && (
@@ -378,6 +397,7 @@ export const ContentTiles = props => {
                 handleAction={props.handleAction}
                 content={{ tiles: tile }}
                 skipButton={props.content.skip_button}
+                layout={content.position}
               />
             )}
             {tile.type === "fx_backup_file_path" && (

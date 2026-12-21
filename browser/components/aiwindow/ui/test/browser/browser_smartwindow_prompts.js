@@ -12,6 +12,9 @@
 
 "use strict";
 
+// TODO (Bug 2090225): Split tasks into smaller files to reduce the timeout.
+requestLongerTimeout(6);
+
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AIWindowUI:
@@ -28,11 +31,14 @@ const PROMPTS_PAGE =
   "chrome://mochitests/content/browser/browser/components/aiwindow/ui/test/browser/test_smartwindow_prompts_page.html";
 
 // Disable memories by default; relevant tests opt in explicitly.
+// Resume pills only show when resumeCards is false.
 add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
     set: [
       ["browser.smartwindow.memories.generateFromConversation", false],
       ["browser.smartwindow.memories.generateFromHistory", false],
+      ["browser.smartwindow.resumeCards.enabled", false],
+      ["places.semanticHistory.smartwindow.featureGate", false],
     ],
   });
 });
@@ -289,6 +295,107 @@ describe("sidebar conversation starter prompts", () => {
     });
   });
 
+  it("should cancel the latest starter load after an older load finishes", async () => {
+    await navigateTo("https://example.com", gAiWindow);
+    await TestUtils.waitForCondition(
+      () => getSidebarPromptButtons(gAiWindow).includes("prompt 1"),
+      "Initial starter prompts should be rendered"
+    );
+
+    const sidebarBrowser =
+      gAiWindow.document.getElementById("ai-window-browser");
+    const aiWindow = sidebarBrowser.contentDocument.querySelector("ai-window");
+    const tab = gAiWindow.gBrowser.selectedTab;
+    const sandbox = sinon.createSandbox();
+    const loads = Array.from({ length: 3 }, () => ({
+      entered: Promise.withResolvers(),
+      release: Promise.withResolvers(),
+    }));
+    const generationStarted = Promise.withResolvers();
+    const releaseGeneration = Promise.withResolvers();
+    const formatValues = aiWindow.ownerDocument.l10n.formatValues.bind(
+      aiWindow.ownerDocument.l10n
+    );
+    const loadSystemPrompt = aiWindow.conversation.loadSystemPrompt.bind(
+      aiWindow.conversation
+    );
+    let loadIndex = 0;
+    let olderLoad, newerLoad;
+
+    sandbox
+      .stub(aiWindow.ownerDocument.l10n, "formatValues")
+      .callsFake(async (...args) => {
+        const load = loads[loadIndex++];
+        const values = await formatValues(...args);
+        load.entered.resolve();
+        await load.release.promise;
+        return values;
+      });
+    sandbox
+      .stub(aiWindow.conversation, "loadSystemPrompt")
+      .callsFake(async (...args) => {
+        generationStarted.resolve();
+        await releaseGeneration.promise;
+        return loadSystemPrompt(...args);
+      });
+
+    try {
+      aiWindow.conversation.transientStarterUrl = null;
+      olderLoad = aiWindow.loadStarterPrompts(true, tab);
+      await loads[0].entered.promise;
+
+      aiWindow.conversation.transientStarterUrl = null;
+      newerLoad = aiWindow.loadStarterPrompts(true, tab);
+      await loads[1].entered.promise;
+
+      loads[0].release.resolve();
+      await olderLoad;
+
+      await typeInSmartbar(sidebarBrowser, "Hello world");
+      await submitSmartbar(sidebarBrowser);
+      await generationStarted.promise;
+      Assert.equal(
+        aiWindow.conversationMessageCount,
+        0,
+        "Chat initialization should still be waiting for its system prompt"
+      );
+
+      Assert.ok(aiWindow.isGenerating, "Chat generation is in progress");
+      loads[2].release.resolve();
+      aiWindow.conversation.transientStarterUrl = null;
+      await aiWindow.loadStarterPrompts(true, tab);
+      Assert.equal(
+        loadIndex,
+        2,
+        "No new starter load begins while chat initialization is in progress"
+      );
+
+      loads[1].release.resolve();
+      await newerLoad;
+      await aiWindow.updateComplete;
+      Assert.ok(
+        !aiWindow.showStarters,
+        "The latest starter load should remain canceled after chat submission"
+      );
+      Assert.deepEqual(
+        getSidebarPromptButtons(gAiWindow),
+        [],
+        "Canceled starter prompts should not reappear before messages arrive"
+      );
+    } finally {
+      for (const load of loads) {
+        load.release.resolve();
+      }
+      releaseGeneration.resolve();
+      await Promise.allSettled([olderLoad, newerLoad]);
+      sandbox.restore();
+      await TestUtils.waitForCondition(
+        () => !aiWindow.isGenerating,
+        "Chat generation should finish before closing the window"
+      );
+    }
+  });
+
   describe("when the conversation is empty", () => {
     it("should load new prompts when the tab changes URL", async () => {
       await navigateTo("https://example.com", gAiWindow);
@@ -525,7 +632,7 @@ add_task(
         "Resume pill should show on the tab's initial load"
       );
 
-      resumeActivityStubs.getMemoriesStub.resetHistory();
+      resumeActivityStubs.suggestSpy.resetHistory();
       aiWindow.onCreateNewChatClick();
 
       await TestUtils.waitForCondition(() => {
@@ -539,7 +646,7 @@ add_task(
       }, "Starters should reload without a resume pill after New Chat");
 
       Assert.ok(
-        resumeActivityStubs.getMemoriesStub.notCalled,
+        resumeActivityStubs.suggestSpy.notCalled,
         "New Chat should not re-trigger resume-activity generation"
       );
     } finally {
@@ -872,12 +979,88 @@ add_task(async function test_resume_prompt_click_injects_context() {
   }
 });
 
+add_task(async function test_resume_prompt_click_marks_memory_applied() {
+  const sb = sinon.createSandbox();
+  const { server, port } = startMockOpenAI({
+    streamChunks: ["Sure, here's an update."],
+  });
+  try {
+    await SpecialPowers.pushPrefEnv({
+      set: [["browser.smartwindow.endpoint", `http://localhost:${port}/v1`]],
+    });
+
+    try {
+      await testResumeActivityClick(
+        sb,
+        async ({ browser, buttons }) => {
+          buttons[0].click();
+
+          const aichatBrowser = await getAichatBrowser(browser);
+
+          await SpecialPowers.spawn(aichatBrowser, [], async () => {
+            const chatRoot = await ContentTaskUtils.waitForCondition(
+              () =>
+                content.document.querySelector("ai-chat-content")?.shadowRoot,
+              "Wait for chat content shadow root"
+            );
+
+            await ContentTaskUtils.waitForMutationCondition(
+              chatRoot,
+              { childList: true, subtree: true },
+              () => chatRoot.querySelector("assistant-message-footer")
+            );
+            let appliedButton;
+            await ContentTaskUtils.waitForCondition(() => {
+              const button = chatRoot
+                .querySelector("assistant-message-footer")
+                ?.shadowRoot?.querySelector("applied-memories-button");
+              // Unwrap the content element so Lit's prototype-backed
+              // properties are visible through SpecialPowers.
+              appliedButton = button?.wrappedJSObject ?? button;
+              return appliedButton?.appliedMemories?.length;
+            }, "Wait for the resume-activity memory to be marked applied");
+
+            Assert.equal(
+              appliedButton.appliedMemories.length,
+              1,
+              "Resume-activity response should have exactly one applied memory"
+            );
+            Assert.equal(
+              appliedButton.appliedMemories[0].memory_summary,
+              "Research project",
+              "Applied memory should be the one that drove the resume-activity conversation"
+            );
+          });
+        },
+        { token: "mock-fxa-token" }
+      );
+    } finally {
+      await SpecialPowers.popPrefEnv();
+    }
+  } finally {
+    sb.restore();
+    await stopMockOpenAI(server);
+  }
+});
+
 add_task(
   async function test_resume_prompt_click_shows_confirmation_card_without_memory_context_when_toggled_off() {
     const sb = sinon.createSandbox();
     try {
-      sb.stub(openAIEngine, "build").resolves({});
+      const engineBuildStub = sb
+        .stub(openAIEngine, "build")
+        .resolves({ model: "stub-resume-model" });
       const fetchWithHistoryStub = sb.stub(Chat, "fetchWithHistory").resolves();
+      // The engine's model drives system prompt assembly, so record which
+      // model each load ran against.
+      const modelsAtPromptLoad = [];
+      const loadSystemPrompt = this.ChatConversation.prototype.loadSystemPrompt;
+      sb.stub(this.ChatConversation.prototype, "loadSystemPrompt").callsFake(
+        function (...args) {
+          modelsAtPromptLoad.push(this.engine?.model ?? null);
+          return loadSystemPrompt.apply(this, args);
+        }
+      );
 
       await testResumeActivityClick(sb, async ({ aiWindow, buttons }) => {
         const memoriesButton = aiWindow.shadowRoot.querySelector(
@@ -896,6 +1079,8 @@ add_task(
         );
 
         const conversationIdAtClick = aiWindow.conversationId;
+        engineBuildStub.resetHistory();
+        modelsAtPromptLoad.length = 0;
         buttons[0].click();
 
         await TestUtils.waitForCondition(
@@ -907,6 +1092,22 @@ add_task(
           aiWindow.conversationId,
           conversationIdAtClick,
           "Should resume in the conversation the pill was clicked in on the memory-free path"
+        );
+
+        Assert.equal(
+          engineBuildStub.callCount,
+          1,
+          "Should build the engine once, in the response path, not in the conversation builder"
+        );
+        Assert.equal(
+          aiWindow.conversation.engine.model,
+          "stub-resume-model",
+          "Should run the memory-free conversation on the engine the response path built"
+        );
+        Assert.equal(
+          modelsAtPromptLoad.at(-1),
+          "stub-resume-model",
+          "Should assemble the final system prompt for the built engine's model"
         );
 
         const assistantMessage = aiWindow.conversation.messages.at(-1);
@@ -958,10 +1159,8 @@ add_task(
     try {
       // Existing memories should not override disabled generation prefs.
       const existingMemories = [{ id: "memory-1", memory_summary: "Test" }];
-      const getMemoriesStub = sb
-        .stub(MemoriesManager, "getMemoriesByAttribute")
-        .resolves(existingMemories);
       sb.stub(MemoriesManager, "getAllMemories").resolves(existingMemories);
+      const suggestSpy = sb.spy(JourneyManager, "suggestJourneysToResume");
       win = await openAIWindow();
       const browser = win.gBrowser.selectedBrowser;
       await getPromptButtons(browser);
@@ -975,7 +1174,7 @@ add_task(
         "Resume pills should not render with both memories prefs off"
       );
       Assert.ok(
-        getMemoriesStub.notCalled,
+        suggestSpy.notCalled,
         "Resume starter generation should not run with both memories prefs off"
       );
     } finally {
@@ -983,6 +1182,68 @@ add_task(
         await BrowserTestUtils.closeWindow(win);
       }
       sb.restore();
+      await SpecialPowers.popPrefEnv();
+    }
+  }
+);
+
+add_task(
+  async function test_fullpage_resume_starters_disabled_by_feature_pref() {
+    const sb = sinon.createSandbox();
+    let win;
+
+    await SpecialPowers.pushPrefEnv({
+      set: [
+        // Memories on, so the gate under test is the only thing holding back
+        // resume generation.
+        ["browser.smartwindow.memories.generateFromConversation", true],
+        ["browser.smartwindow.memories.generateFromHistory", true],
+        ["browser.smartwindow.resumeActivity.enabled", false],
+        // Cards are the other resume surface; leave it on to prove the section
+        // stays empty rather than relying on its own pref being off.
+        ["browser.smartwindow.resumeCards.enabled", true],
+      ],
+    });
+
+    let resumeActivityStubs;
+    try {
+      resumeActivityStubs = await stubResumeActivityGeneration(sb);
+      win = await openAIWindow();
+      const browser = win.gBrowser.selectedBrowser;
+      const buttons = await getPromptButtons(browser);
+      const aiWindow = browser.contentDocument.querySelector("ai-window");
+      const promptsEl = aiWindow.shadowRoot.querySelector(
+        "smartwindow-prompts"
+      );
+
+      Assert.ok(
+        resumeActivityStubs.suggestSpy.notCalled,
+        "Resume generation should not run when the feature is disabled"
+      );
+      Assert.deepEqual(
+        promptsEl.prompts.map(prompt => prompt.type),
+        ["chat", "chat", "chat"],
+        "Only the static starters should render: no skeletons and no resume pills"
+      );
+      Assert.equal(
+        buttons.length,
+        3,
+        "Static starters should still be clickable"
+      );
+      Assert.deepEqual(aiWindow.resumeCards, [], "No resume cards should load");
+      Assert.equal(
+        aiWindow.shadowRoot
+          .querySelector("smartwindow-resume-section")
+          .shadowRoot.querySelector(".resume-section-grid"),
+        null,
+        "The resume section should render nothing"
+      );
+    } finally {
+      if (win) {
+        await BrowserTestUtils.closeWindow(win);
+      }
+      sb.restore();
+      await resumeActivityStubs?.cleanup();
       await SpecialPowers.popPrefEnv();
     }
   }
@@ -1002,10 +1263,8 @@ add_task(
     });
 
     try {
-      const getMemoriesStub = sb
-        .stub(MemoriesManager, "getMemoriesByAttribute")
-        .resolves([]);
       sb.stub(MemoriesManager, "getAllMemories").resolves([]);
+      const suggestSpy = sb.spy(JourneyManager, "suggestJourneysToResume");
       win = await openAIWindow();
       const browser = win.gBrowser.selectedBrowser;
       await getPromptButtons(browser);
@@ -1019,7 +1278,7 @@ add_task(
         "Resume pills should not render with no existing memories, even with prefs on"
       );
       Assert.ok(
-        getMemoriesStub.notCalled,
+        suggestSpy.notCalled,
         "Resume starter generation should not run with no existing memories"
       );
     } finally {
@@ -1059,41 +1318,6 @@ add_task(async function test_starter_prompts_click_triggers_chat_on_new_tab() {
       userMessage.content,
       firstPromptText,
       "Should submit starter prompt text as user message on New Tab"
-    );
-
-    await BrowserTestUtils.closeWindow(win);
-  } finally {
-    sb.restore();
-  }
-});
-
-add_task(async function test_starter_prompts_click_triggers_chat_in_sidebar() {
-  const sb = sinon.createSandbox();
-
-  try {
-    const fetchWithHistoryStub = sb.stub(Chat, "fetchWithHistory");
-    sb.stub(openAIEngine, "build").resolves({});
-
-    const win = await openAIWindow();
-    const browser = win.gBrowser.selectedBrowser;
-
-    const buttons = await getPromptButtons(browser);
-    const firstPromptText = buttons[0].ariaLabel;
-    buttons[0].click();
-
-    await TestUtils.waitForCondition(
-      () => fetchWithHistoryStub.calledOnce,
-      "fetchWithHistory should be called after clicking prompt"
-    );
-
-    const conversation = fetchWithHistoryStub.firstCall.args[0].conversation;
-    const messages = conversation.getMessagesInChatCompletionsFormat();
-    const userMessage = messages.findLast(m => m.role === "user");
-
-    Assert.equal(
-      userMessage.content,
-      firstPromptText,
-      "Should submit starter prompt text as user message in the sidebar"
     );
 
     await BrowserTestUtils.closeWindow(win);
@@ -1185,33 +1409,6 @@ add_task(
 );
 
 add_task(async function test_starter_prompts_hidden_after_click_on_new_tab() {
-  const sb = sinon.createSandbox();
-
-  try {
-    sb.stub(Chat, "fetchWithHistory");
-    sb.stub(openAIEngine, "build").resolves({});
-
-    const win = await openAIWindow();
-    const browser = win.gBrowser.selectedBrowser;
-
-    (await getPromptButtons(browser))[0].click();
-
-    await SpecialPowers.spawn(browser, [], async () => {
-      const aiWindowElement = content.document.querySelector("ai-window");
-      await ContentTaskUtils.waitForMutationCondition(
-        aiWindowElement.shadowRoot,
-        { childList: true, subtree: true },
-        () => !aiWindowElement.shadowRoot.querySelector("smartwindow-prompts")
-      );
-    });
-
-    await BrowserTestUtils.closeWindow(win);
-  } finally {
-    sb.restore();
-  }
-});
-
-add_task(async function test_starter_prompts_hidden_after_click_in_sidebar() {
   const sb = sinon.createSandbox();
 
   try {

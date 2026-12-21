@@ -17,7 +17,6 @@ use crate::custom_properties::{SpecifiedValue, parse_name};
 use crate::derives::*;
 use crate::device::Device;
 use crate::dom::TElement;
-#[cfg(feature = "gecko")]
 use crate::dom::TShadowRoot;
 #[cfg(feature = "gecko")]
 use crate::gecko_bindings::structs::{ServoStyleSetSizes, StyleRuleInclusion};
@@ -29,11 +28,11 @@ use crate::invalidation::media_queries::{
     EffectiveMediaQueryResults, MediaListKey, ToMediaListKey,
 };
 use crate::invalidation::stylesheets::{RuleChangeKind, StylesheetInvalidationSet};
-#[cfg(feature = "gecko")]
+use crate::parser::ParserContext;
 use crate::properties::StyleBuilder;
 use crate::properties::{
-    self, AnimationDeclarations, CascadeMode, ComputedValues, FirstLineReparenting,
-    PropertyDeclarationBlock,
+    self, AnimationDeclarations, CascadeMode, CascadeReparenting, ComputedValues,
+    PropertyDeclarationBlock, PropertyIdRef,
 };
 use crate::properties_and_values::registry::{
     PropertyRegistration, ScriptRegistry as CustomPropertyScriptRegistry,
@@ -72,7 +71,7 @@ use crate::stylesheets::{
     ViewTransitionRule,
 };
 use crate::stylesheets::{CustomMediaEvaluator, CustomMediaMap};
-#[cfg(feature = "gecko")]
+use crate::substitution::AttrTaint;
 use crate::values::specified::position::PositionTryFallbacksItem;
 use crate::values::specified::position::PositionTryFallbacksTryTactic;
 use crate::values::{AtomIdent, Parser, SourceLocation, computed};
@@ -84,8 +83,8 @@ use malloc_size_of::{MallocShallowSizeOf, MallocSizeOf, MallocSizeOfOps};
 use selectors::attr::{CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BloomFilter;
 use selectors::matching::{
-    MatchingContext, MatchingMode, NeedsSelectorFlags, SelectorCaches, SubjectOrPseudoElement,
-    matches_complex_selector, matches_selector, selector_may_match,
+    ElementSelectorFlags, MatchingContext, MatchingMode, NeedsSelectorFlags, SelectorCaches,
+    SubjectOrPseudoElement, matches_complex_selector, matches_selector, selector_may_match,
 };
 use selectors::matching::{MatchingForInvalidation, VisitedHandlingMode};
 use selectors::parser::{
@@ -99,6 +98,7 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::mem;
 use std::sync::{LazyLock, Mutex};
+use style_traits::ParsingMode;
 
 /// The type of the stylesheets that the stylist contains.
 #[cfg(feature = "servo")]
@@ -132,6 +132,9 @@ type StyleSheetContentList = Vec<StylesheetContentsPtr>;
 /// The @position-try rules that have changed.
 #[derive(Default, Debug, MallocSizeOf)]
 pub struct CascadeDataDifference {
+    /// Whether layer order has changed. Note that this only concerns itself with reordering, not
+    /// addition or removal.
+    pub layer_order_changed: bool,
     /// The set of changed @position-try rule names.
     pub changed_position_try_names: PrecomputedHashSet<Atom>,
 }
@@ -139,16 +142,46 @@ pub struct CascadeDataDifference {
 impl CascadeDataDifference {
     /// Merges another difference into `self`.
     pub fn merge_with(&mut self, other: Self) {
+        self.layer_order_changed |= other.layer_order_changed;
         self.changed_position_try_names
             .extend(other.changed_position_try_names)
     }
 
     /// Returns whether we're empty.
     pub fn is_empty(&self) -> bool {
-        self.changed_position_try_names.is_empty()
+        !self.layer_order_changed && self.changed_position_try_names.is_empty()
     }
 
-    fn update(&mut self, old_data: &PositionTryMap, new_data: &PositionTryMap) {
+    fn update(&mut self, old_data: &CascadeData, new_data: &CascadeData) {
+        self.update_layers(&old_data.layers, &new_data.layers);
+        self.update_position_try(
+            &old_data.extra_data.position_try_rules,
+            &new_data.extra_data.position_try_rules,
+        );
+    }
+
+    fn update_layers(&mut self, old: &CascadeLayers, new: &CascadeLayers) {
+        if self.layer_order_changed {
+            return;
+        }
+        for (name, new_id) in &new.layer_id_by_name {
+            let Some(old_id) = old.layer_id_by_name.get(name) else {
+                // This is a new layer, as long as the old orders match it just means we've been
+                // added to the end, no layer order has actually changed.
+                // Similarly, if there's an old layer that doesn't exist in the new data, it means
+                // it's been removed, which also doesn't change the order of the remaining layers.
+                continue;
+            };
+            let new_order = new.layer_by_id[new_id.0 as usize].order;
+            let old_order = old.layer_by_id[old_id.0 as usize].order;
+            if new_order != old_order {
+                self.layer_order_changed = true;
+                return;
+            }
+        }
+    }
+
+    fn update_position_try(&mut self, old_data: &PositionTryMap, new_data: &PositionTryMap) {
         let mut any_different_key = false;
         let different_len = old_data.len() != new_data.len();
         for (name, rules) in old_data.iter() {
@@ -374,6 +407,7 @@ impl CascadeDataCacheEntry for UserAgentCascadeData {
             precomputed_pseudo_element_decls: PrecomputedPseudoElementDeclarations::default(),
         });
 
+        let mut prev_sheet = None;
         for (index, sheet) in collection.sheets().enumerate() {
             let new_data = &mut *new_data;
             new_data.cascade_data.add_stylesheet(
@@ -385,14 +419,12 @@ impl CascadeDataCacheEntry for UserAgentCascadeData {
                 SheetRebuildKind::Full,
                 Some(&mut new_data.precomputed_pseudo_element_decls),
                 None,
+                &mut prev_sheet,
             )?;
         }
 
         new_data.cascade_data.did_finish_rebuild();
-        difference.update(
-            &old.cascade_data.extra_data.position_try_rules,
-            &new_data.cascade_data.extra_data.position_try_rules,
-        );
+        difference.update(&old.cascade_data, &new_data.cascade_data);
 
         Ok(new_data.shareable())
     }
@@ -785,6 +817,10 @@ struct ContainingRuleState {
     containing_scope_rule_state: ContainingScopeRuleState,
     ancestor_selector_lists: SmallVec<[SelectorList<SelectorImpl>; 2]>,
     nested_declarations_context: NestedDeclarationsContext,
+    /// Set by an `@scope` rule with no start selector, whose root belongs to the
+    /// sheet rather than to its shared contents. Latches for the whole sheet, so
+    /// it is deliberately not part of the saved/restored state.
+    saw_implicit_scope_root: bool,
 }
 
 impl Default for ContainingRuleState {
@@ -797,6 +833,7 @@ impl Default for ContainingRuleState {
             ancestor_selector_lists: Default::default(),
             containing_scope_rule_state: Default::default(),
             nested_declarations_context: NestedDeclarationsContext::Style,
+            saw_implicit_scope_root: false,
         }
     }
 }
@@ -1368,7 +1405,7 @@ impl Stylist {
             guards,
             parent_style,
             parent_style,
-            FirstLineReparenting::No,
+            CascadeReparenting::No,
             &PositionTryFallbacksTryTactic::default(),
             /* rule_cache = */ None,
             &mut RuleCacheConditions::default(),
@@ -1377,7 +1414,6 @@ impl Stylist {
     }
 
     /// Computes a fallback style lazily given the current and parent styles, and name.
-    #[cfg(feature = "gecko")]
     pub fn resolve_position_try<E>(
         &self,
         style: &ComputedValues,
@@ -1420,24 +1456,17 @@ impl Stylist {
             let mut inputs = CascadeInputs::new_from_style(style);
             // @position-try doesn't care about any :visited-dependent property.
             inputs.visited_rules = None;
-            let rules = inputs.rules.as_ref().unwrap_or(self.rule_tree.root());
-            let mut important_rules_changed = false;
             if let Some(fallback_block) = fallback_block {
-                let new_rules = self.rule_tree.update_rule_at_level(
+                let mut rules = inputs
+                    .rules
+                    .unwrap_or_else(|| self.rule_tree.root().clone());
+                self.rule_tree.replace_single_rule_at_level(
                     CascadeLevel::new(CascadeOrigin::PositionFallback),
                     LayerOrder::root(),
                     Some(fallback_block.borrow_arc()),
-                    rules,
-                    guards,
-                    &mut important_rules_changed,
+                    &mut rules,
                 );
-                if new_rules.is_some() {
-                    inputs.rules = new_rules;
-                } else {
-                    // This will return an identical style to `style`. We could consider optimizing
-                    // this a bit more but for now just perform the cascade, this can only happen with
-                    // the same position-try name repeated multiple times anyways.
-                }
+                inputs.rules = Some(rules);
             }
             inputs
         };
@@ -1451,7 +1480,7 @@ impl Stylist {
                     guards,
                     parent_style,
                     layout_parent_style,
-                    FirstLineReparenting::No,
+                    CascadeReparenting::PositionTry { base_style: style },
                     &name_and_try_tactic.try_tactic,
                     /* rule_cache = */ None,
                     &mut RuleCacheConditions::default(),
@@ -1481,7 +1510,7 @@ impl Stylist {
         guards: &StylesheetGuards,
         parent_style: Option<&ComputedValues>,
         layout_parent_style: Option<&ComputedValues>,
-        first_line_reparenting: FirstLineReparenting,
+        first_line_reparenting: CascadeReparenting,
         try_tactic: &PositionTryFallbacksTryTactic,
         rule_cache: Option<&RuleCache>,
         rule_cache_conditions: &mut RuleCacheConditions,
@@ -1834,7 +1863,6 @@ impl Stylist {
 
     /// Returns the registered `@position-try-rule` animation for the specified name.
     #[inline]
-    #[cfg(feature = "gecko")]
     fn lookup_position_try<'a, E>(
         &'a self,
         name: &Atom,
@@ -2016,7 +2044,7 @@ impl Stylist {
             }),
             Some(parent_style),
             Some(parent_style),
-            FirstLineReparenting::No,
+            CascadeReparenting::No,
             &PositionTryFallbacksTryTactic::default(),
             CascadeMode::Unvisited {
                 visited_rules: None,
@@ -2118,10 +2146,21 @@ impl Stylist {
 
         let initial_value = match initial_value {
             Some(value) => {
+                let parser_context = ParserContext::new(
+                    Origin::Author,
+                    url_data,
+                    None,
+                    ParsingMode::DISALLOW_COMPUTATIONALLY_DEPENDENT,
+                    self.quirks_mode,
+                    /* namespaces = */ Default::default(),
+                    None,
+                    None,
+                    AttrTaint::default(),
+                );
                 let parsed = Parser::new(value)
                     .parse_entirely(|input| {
                         input.skip_whitespace();
-                        SpecifiedValue::parse(input, None, url_data).map(Arc::new)
+                        SpecifiedValue::parse(&parser_context, input).map(Arc::new)
                     })
                     .ok();
                 if parsed.is_none() {
@@ -2132,9 +2171,11 @@ impl Stylist {
             None => None,
         };
 
-        if let Err(error) =
-            PropertyRegistration::validate_initial_value(&syntax, initial_value.as_deref())
-        {
+        if let Err(error) = PropertyRegistration::validate_initial_value(
+            PropertyIdRef::from(&name),
+            &syntax,
+            initial_value.as_deref(),
+        ) {
             return match error {
                 PropertyRegistrationError::InitialValueNotComputationallyIndependent => {
                     InitialValueNotComputationallyIndependent
@@ -2455,6 +2496,7 @@ impl ExtraStyleData {
         self.counter_styles.clear();
         self.position_try_rules.clear();
         self.pages.clear();
+        self.view_transitions.clear();
     }
 }
 
@@ -3072,6 +3114,10 @@ where
         None => return ScopeRootCandidates::default(),
         Some(ref c) => c,
     };
+    if id.0 <= condition_ref.parent.0 {
+        debug_assert!(false, "@scope bookkeeping is corrupt.");
+        return ScopeRootCandidates::default();
+    }
     // Make sure the parent scopes ara evaluated first. This runs a bit counter to normal
     // selector matching where rightmost selectors match first. However, this avoids having
     // to traverse through descendants (i.e. Avoids tree traversal vs linear traversal).
@@ -3226,6 +3272,77 @@ impl Default for StylistImplicitScopeRoot {
     }
 }
 
+/// Cascade layer data.
+#[derive(Debug, Clone, MallocSizeOf)]
+struct CascadeLayers {
+    /// A map from cascade layer name to layer order.
+    layer_id_by_name: FxHashMap<LayerName, LayerId>,
+
+    /// The list of cascade layers, indexed by their layer id.
+    layer_by_id: SmallVec<[CascadeLayer; 1]>,
+}
+
+impl Default for CascadeLayers {
+    fn default() -> Self {
+        Self {
+            layer_id_by_name: FxHashMap::default(),
+            layer_by_id: smallvec::smallvec![CascadeLayer::root()],
+        }
+    }
+}
+
+impl CascadeLayers {
+    fn clear(&mut self) {
+        self.layer_id_by_name.clear();
+        self.layer_by_id.clear();
+        self.layer_by_id.push(CascadeLayer::root());
+    }
+
+    fn shrink_if_needed(&mut self) {
+        self.layer_id_by_name.shrink_if_needed();
+    }
+
+    fn has_layers(&self) -> bool {
+        debug_assert_ne!(
+            self.layer_by_id.len(),
+            0,
+            "Should have at least the root layer"
+        );
+        self.layer_by_id.len() > 1
+    }
+
+    // NOTE(emilio): This is a bit trickier than it should to avoid having to clone() around layer
+    // indices.
+    fn compute_layer_order_for_subtree(
+        parent: &mut CascadeLayer,
+        remaining_layers: &mut [CascadeLayer],
+        order: &mut LayerOrder,
+    ) {
+        for child in &parent.children {
+            debug_assert!(
+                parent.id < *child,
+                "Children are always registered after parents"
+            );
+            let child_index = (child.0 - parent.id.0 - 1) as usize;
+            let (first, remaining) = remaining_layers.split_at_mut(child_index + 1);
+            let child = &mut first[child_index];
+            Self::compute_layer_order_for_subtree(child, remaining, order);
+        }
+
+        if parent.id != LayerId::root() {
+            parent.order = *order;
+            order.inc();
+        }
+    }
+
+    fn compute_layer_order(&mut self) {
+        let (first, remaining) = self.layer_by_id.split_at_mut(1);
+        let root = &mut first[0];
+        let mut order = LayerOrder::first();
+        Self::compute_layer_order_for_subtree(root, remaining, &mut order);
+    }
+}
+
 /// Data resulting from performing the CSS cascade that is specific to a given
 /// origin.
 ///
@@ -3333,11 +3450,7 @@ pub struct CascadeData {
     /// Custom media query registrations.
     custom_media: CustomMediaMap,
 
-    /// A map from cascade layer name to layer order.
-    layer_id: FxHashMap<LayerName, LayerId>,
-
-    /// The list of cascade layers, indexed by their layer id.
-    layers: SmallVec<[CascadeLayer; 1]>,
+    layers: CascadeLayers,
 
     /// The list of container conditions, indexed by their id.
     container_conditions: SmallVec<[ContainerConditionReference; 1]>,
@@ -3345,7 +3458,15 @@ pub struct CascadeData {
     /// A map of attributes that are referenced by `attr()` functions in container queries.
     /// The attribute exists as a key if it is referenced inside a style container query.
     /// The enum value tells us whether or not the container query condition is named.
-    attr_function_dependencies: PrecomputedHashMap<LocalName, ContainerAttributeDependencyKind>,
+    container_attr_function_dependencies:
+        PrecomputedHashMap<LocalName, ContainerAttributeDependencyKind>,
+
+    /// Container rules where a condition contains `attr()` functions with attribute names
+    /// that are not known at parse time (due to nested substitution functions).
+    ///
+    /// TODO: Measure the Vec's shallow size.
+    #[ignore_malloc_size_of = "Arc, primary refs in the container rules"]
+    container_unparsed_attr_conditions: Vec<ArcSlice<ContainerCondition>>,
 
     /// The list of scope conditions, indexed by their id.
     scope_conditions: SmallVec<[ScopeConditionReference; 1]>,
@@ -3421,10 +3542,10 @@ impl CascadeData {
             animations: Default::default(),
             custom_property_registrations: Default::default(),
             custom_media: Default::default(),
-            layer_id: Default::default(),
-            layers: smallvec::smallvec![CascadeLayer::root()],
+            layers: CascadeLayers::default(),
             container_conditions: smallvec::smallvec![ContainerConditionReference::none()],
-            attr_function_dependencies: PrecomputedHashMap::default(),
+            container_attr_function_dependencies: PrecomputedHashMap::default(),
+            container_unparsed_attr_conditions: Vec::new(),
             scope_conditions: smallvec::smallvec![ScopeConditionReference::none()],
             scope_subject_map: Default::default(),
             extra_data: ExtraStyleData::default(),
@@ -3454,8 +3575,10 @@ impl CascadeData {
         let validity = collection.data_validity();
 
         let mut old_position_try_data = LayerOrderedMap::default();
+        let mut old_layers = CascadeLayers::default();
         if validity != DataValidity::Valid {
             old_position_try_data = std::mem::take(&mut self.extra_data.position_try_rules);
+            old_layers = std::mem::take(&mut self.layers);
             self.clear_cascade_data();
             if validity == DataValidity::FullyInvalid {
                 self.clear_invalidation_data();
@@ -3464,6 +3587,7 @@ impl CascadeData {
 
         let mut result = Ok(());
 
+        let mut prev_sheet = None;
         collection.each(|index, stylesheet, rebuild_kind| {
             result = self.add_stylesheet(
                 device,
@@ -3478,6 +3602,7 @@ impl CascadeData {
                 } else {
                     None
                 },
+                &mut prev_sheet,
             );
             result.is_ok()
         });
@@ -3487,7 +3612,9 @@ impl CascadeData {
         // For DataValidity::Valid, we pass the difference down to `add_stylesheet` so that we
         // populate it with new data. Otherwise we need to diff with the old data.
         if validity != DataValidity::Valid {
-            difference.update(&old_position_try_data, &self.extra_data.position_try_rules);
+            difference.update_layers(&old_layers, &self.layers);
+            difference
+                .update_position_try(&old_position_try_data, &self.extra_data.position_try_rules);
         }
 
         result
@@ -3536,8 +3663,8 @@ impl CascadeData {
         self.nth_of_state_dependencies.intersects(state)
     }
 
-    /// Returns whether the given attribute might appear in an attribute
-    /// selector of some rule.
+    /// Returns whether the given attribute might appear in an attribute selector
+    /// of some rule or a container query with `attr()` functions.
     #[inline]
     pub fn might_have_attribute_dependency(&self, local_name: &LocalName) -> bool {
         self.attribute_dependencies.contains(local_name)
@@ -3556,14 +3683,54 @@ impl CascadeData {
     /// that the value is used in a named container rule. None means the value
     /// is not used in a style container prelude at all.
     #[inline]
-    pub fn might_have_attribute_dependency_in_container(
+    pub fn might_have_attribute_dependency_in_container<E: TElement>(
         &self,
+        stylist: &Stylist,
+        element: E,
         local_name: &LocalName,
     ) -> ContainerAttributeDependencyKind {
-        self.attr_function_dependencies
+        let kind = self
+            .container_attr_function_dependencies
             .get(local_name)
             .copied()
-            .unwrap_or(ContainerAttributeDependencyKind::None)
+            .unwrap_or(ContainerAttributeDependencyKind::None);
+        if kind == ContainerAttributeDependencyKind::NamedContainer {
+            return kind;
+        }
+        kind.max(
+            self.might_have_unparsed_attr_dependency_in_container(stylist, element, local_name),
+        )
+    }
+
+    /// Returns whether the element was evaluated as a container by a query
+    /// condition that had an unparsed `attr()` function, and which might
+    /// depend on the given attribute. Since the specific condition that
+    /// was evaluated is not known, this evaluates and checks all conditions
+    /// with unparsed `attr()` functions.
+    fn might_have_unparsed_attr_dependency_in_container<E: TElement>(
+        &self,
+        stylist: &Stylist,
+        element: E,
+        local_name: &LocalName,
+    ) -> ContainerAttributeDependencyKind {
+        if self.container_unparsed_attr_conditions.is_empty()
+            || !element.has_selector_flags(ElementSelectorFlags::CONTAINER_QUERY_WITH_UNPARSED_ATTR)
+        {
+            return ContainerAttributeDependencyKind::None;
+        }
+        let mut result = ContainerAttributeDependencyKind::None;
+        for condition in self
+            .container_unparsed_attr_conditions
+            .iter()
+            .flat_map(|c| c.iter())
+        {
+            let kind = condition.evaluate_unparsed_attr_dependency(stylist, element, local_name);
+            if kind == ContainerAttributeDependencyKind::NamedContainer {
+                return kind;
+            }
+            result = result.max(kind);
+        }
+        result
     }
 
     /// Returns whether the given ID might appear in an ID selector in the
@@ -3637,7 +3804,7 @@ impl CascadeData {
 
     #[inline]
     fn layer_order_for(&self, id: LayerId) -> LayerOrder {
-        self.layers[id.0 as usize].order
+        self.layers.layer_by_id[id.0 as usize].order
     }
 
     pub(crate) fn container_condition_matches<E>(
@@ -3729,52 +3896,21 @@ impl CascadeData {
         self.nth_of_class_dependencies.shrink_if_needed();
         self.nth_of_mapped_ids.shrink_if_needed();
         self.mapped_ids.shrink_if_needed();
-        self.layer_id.shrink_if_needed();
+        self.layers.shrink_if_needed();
         self.selectors_for_cache_revalidation.shrink_if_needed();
         self.scope_subject_map.shrink_if_needed();
     }
 
     fn compute_layer_order(&mut self) {
-        debug_assert_ne!(
-            self.layers.len(),
-            0,
-            "There should be at least the root layer!"
-        );
-        if self.layers.len() == 1 {
-            return; // Nothing to do
+        if !self.layers.has_layers() {
+            return;
         }
-        let (first, remaining) = self.layers.split_at_mut(1);
-        let root = &mut first[0];
-        let mut order = LayerOrder::first();
-        compute_layer_order_for_subtree(root, remaining, &mut order);
-
-        // NOTE(emilio): This is a bit trickier than it should to avoid having
-        // to clone() around layer indices.
-        fn compute_layer_order_for_subtree(
-            parent: &mut CascadeLayer,
-            remaining_layers: &mut [CascadeLayer],
-            order: &mut LayerOrder,
-        ) {
-            for child in parent.children.iter() {
-                debug_assert!(
-                    parent.id < *child,
-                    "Children are always registered after parents"
-                );
-                let child_index = (child.0 - parent.id.0 - 1) as usize;
-                let (first, remaining) = remaining_layers.split_at_mut(child_index + 1);
-                let child = &mut first[child_index];
-                compute_layer_order_for_subtree(child, remaining, order);
-            }
-
-            if parent.id != LayerId::root() {
-                parent.order = *order;
-                order.inc();
-            }
-        }
-        self.extra_data.sort_by_layer(&self.layers);
+        self.layers.compute_layer_order();
+        self.extra_data.sort_by_layer(&self.layers.layer_by_id);
         self.animations
-            .sort_with(&self.layers, compare_keyframes_in_same_layer);
-        self.custom_property_registrations.sort(&self.layers)
+            .sort_with(&self.layers.layer_by_id, compare_keyframes_in_same_layer);
+        self.custom_property_registrations
+            .sort(&self.layers.layer_by_id);
     }
 
     /// Collects all the applicable media query results into `results`.
@@ -4217,33 +4353,34 @@ impl CascadeData {
                 // TODO: Measure what's more common / expensive, if
                 // layer.clone() or the double hash lookup in the insert
                 // case.
-                if let Some(id) = data.layer_id.get(layer) {
+                if let Some(id) = data.layers.layer_id_by_name.get(layer) {
                     return *id;
                 }
-                let id = LayerId(data.layers.len() as u16);
+                let id = LayerId(data.layers.layer_by_id.len() as u16);
 
                 let parent_layer_id = if layer.layer_names().len() > 1 {
                     let mut parent = layer.clone();
                     parent.0.pop();
 
                     *data
-                        .layer_id
-                        .get_mut(&parent)
+                        .layers
+                        .layer_id_by_name
+                        .get(&parent)
                         .expect("Parent layers should be registered before child layers")
                 } else {
                     LayerId::root()
                 };
 
-                data.layers[parent_layer_id.0 as usize].children.push(id);
-                data.layers.push(CascadeLayer {
+                data.layers.layer_by_id[parent_layer_id.0 as usize]
+                    .children
+                    .push(id);
+                data.layers.layer_by_id.push(CascadeLayer {
                     id,
-                    // NOTE(emilio): Order is evaluated after rebuild in
-                    // compute_layer_order.
+                    // NOTE(emilio): Order is evaluated after rebuild in compute_layer_order.
                     order: LayerOrder::first(),
                     children: vec![],
                 });
-
-                data.layer_id.insert(layer.clone(), id);
+                data.layers.layer_id_by_name.insert(layer.clone(), id);
 
                 id
             }
@@ -4324,11 +4461,17 @@ impl CascadeData {
                     containing_rule_state.container_condition_id = id;
 
                     if rebuild_kind.should_rebuild_invalidation() {
+                        let mut has_unparsed = false;
                         for condition in rule.conditions.0.iter() {
                             condition.insert_attribute_references_in_dependency_map(
-                                &mut self.attr_function_dependencies,
+                                &mut self.container_attr_function_dependencies,
                                 &mut self.attribute_dependencies,
                             );
+                            has_unparsed |= condition.has_unparsed_attr_references();
+                        }
+                        if has_unparsed {
+                            self.container_unparsed_attr_conditions
+                                .push(rule.conditions.0.clone());
                         }
                     }
                 },
@@ -4342,7 +4485,7 @@ impl CascadeData {
                         .cascade_flags
                         .insert(RuleCascadeFlags::APPEARANCE_BASE);
                 },
-                CssRule::Scope(ref rule) => {
+                CssRule::Scope(ref rule) if self.scope_conditions.len() <= u16::MAX.into() => {
                     containing_rule_state.nested_declarations_context =
                         NestedDeclarationsContext::Scope;
                     let id = ScopeConditionId(self.scope_conditions.len() as u16);
@@ -4352,6 +4495,7 @@ impl CascadeData {
                         // Would be unused, but use the default as fallback.
                         StylistImplicitScopeRoot::default()
                     } else {
+                        containing_rule_state.saw_implicit_scope_root = true;
                         // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
                         // root here should be safe.
                         if let Some(root) = stylesheet.implicit_scope_root() {
@@ -4495,6 +4639,7 @@ impl CascadeData {
         rebuild_kind: SheetRebuildKind,
         precomputed_pseudo_element_decls: Option<&mut PrecomputedPseudoElementDeclarations>,
         difference: Option<&mut CascadeDataDifference>,
+        prev_sheet: &mut Option<*const StylesheetContents>,
     ) -> Result<(), AllocErr>
     where
         S: StylesheetInDocument + 'static,
@@ -4512,6 +4657,12 @@ impl CascadeData {
             self.effective_media_query_results.saw_effective(contents);
         }
 
+        // Identical sheets share their parsed contents, so one that repeats its
+        // predecessor adds the same rules to the selector maps a second time.
+        if prev_sheet.is_some_and(|p| std::ptr::eq(p, contents)) {
+            return Ok(());
+        }
+
         let mut state = ContainingRuleState::default();
         self.add_rule_list(
             contents.rules(guard).iter(),
@@ -4525,6 +4676,10 @@ impl CascadeData {
             precomputed_pseudo_element_decls,
             difference,
         )?;
+
+        // Only a sheet whose rules don't depend on which sheet they came from can
+        // stand in for a later copy; an implicitly scoped rule's root does.
+        *prev_sheet = (!state.saw_implicit_scope_root).then_some(std::ptr::from_ref(contents));
 
         Ok(())
     }
@@ -4703,9 +4858,7 @@ impl CascadeData {
         }
         self.animations.clear();
         self.custom_property_registrations.clear();
-        self.layer_id.clear();
         self.layers.clear();
-        self.layers.push(CascadeLayer::root());
         self.custom_media.clear();
         self.container_conditions.clear();
         self.container_conditions
@@ -4723,7 +4876,8 @@ impl CascadeData {
         self.relative_selector_invalidation_map.clear();
         self.additional_relative_selector_invalidation_map.clear();
         self.attribute_dependencies.clear();
-        self.attr_function_dependencies.clear();
+        self.container_attr_function_dependencies.clear();
+        self.container_unparsed_attr_conditions.clear();
         self.nth_of_attribute_dependencies.clear();
         self.nth_of_custom_state_dependencies.clear();
         self.nth_of_class_dependencies.clear();

@@ -64,6 +64,10 @@ button {
     background-image: url("chrome://global/skin/icons/check.svg");
   }
 
+  :host([no-icon]) & {
+    padding: var(--panel-item-button-padding);
+  }
+
   > moz-badge {
     flex: 0;
     display: inline-flex;
@@ -75,6 +79,14 @@ button {
   flex: 1;
   text-overflow: ellipsis;
   overflow: hidden;
+}
+
+.shortcut {
+  margin-inline-start: var(--space-medium);
+
+  button:enabled > & {
+    color: var(--text-color-deemphasized);
+  }
 }
 
 :host([badged]) button::after {

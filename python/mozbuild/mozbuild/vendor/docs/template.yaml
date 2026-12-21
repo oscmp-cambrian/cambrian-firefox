@@ -41,6 +41,11 @@ origin:
   # optional
   license-file: COPYING
 
+  # The name the package is published under on the npm registry, which gives
+  # it a pkg:npm package URL in the SBOM.
+  # optional
+  npm-name: "@scope/name"
+
   # If there are any mozilla-specific notes you want to put
   # about a library, they can be put here.
   notes: Notes about the library
@@ -272,6 +277,12 @@ updatebot:
   # omitted then ./mach try auto will be used
   fuzzy-paths: ['media']
 
+  # Optional: Pass --artifact to ./mach try, so the try push uses artifact builds where
+  # possible. Only use this if the library's updates don't change compiled Gecko code:
+  # artifact builds reuse binaries built from mozilla-central, so compiled changes would
+  # not be tested. Defaults to False.
+  artifact-build: True
+
   # The tasks that Updatebot can run. Only one of each task is currently permitted
   # optional
   tasks:
@@ -282,7 +293,6 @@ updatebot:
       enabled: True
       filter: security
       frequency: every
-      platform: windows
       blocking: 1234
       options: ["option1", "option2"]
     - type: vendoring

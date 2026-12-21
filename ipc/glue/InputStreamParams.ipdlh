@@ -32,9 +32,6 @@ struct FileInputStreamParams
 struct MultiplexInputStreamParams
 {
   InputStreamParams[] streams;
-  uint32_t currentStream;
-  nsresult status;
-  bool startedReadingCurrent;
 };
 
 struct SlicedInputStreamParams
@@ -44,6 +41,7 @@ struct SlicedInputStreamParams
   uint64_t length;
   uint64_t curPos;
   bool closed;
+  bool exactLength;
 };
 
 struct RemoteLazyInputStreamParams
@@ -72,7 +70,8 @@ union InputStreamParams
 
 struct EncryptedFileInputStreamParams
 {
-  InputStreamParams inputStreamParams;
+  // Nothing if the stream was closed when it was serialized.
+  InputStreamParams? inputStreamParams;
   uint8_t[] key;
   uint32_t blockSize;
 };
@@ -94,7 +93,6 @@ struct InputStreamLengthWrapperParams
 {
   InputStreamParams stream;
   int64_t length;
-  bool consumed;
 };
 
 } // namespace ipc

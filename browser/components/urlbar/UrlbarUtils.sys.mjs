@@ -10,10 +10,11 @@
 /**
  * @import {UrlbarLoadRequest, URIFixupPrimitives} from "chrome://browser/content/urlbar/UrlbarShared.mjs"
  * @import {Query} from "./UrlbarProvidersManager.sys.mjs"
- * @import {SearchEngine} from "moz-src:///toolkit/components/search/SearchEngine.sys.mjs"
+ * @import {SearchEngine, SearchSubmissionData} from "moz-src:///toolkit/components/search/SearchEngine.sys.mjs"
  * @import {SmartbarInput} from "chrome://browser/content/urlbar/SmartbarInput.mjs"
  */
 
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
@@ -54,6 +55,12 @@ const lazy = XPCOMUtils.declareLazy({
  * @type {Map<string, Promise<string|undefined>>}
  */
 const gEngineIconDataUrls = new Map();
+
+/*
+ * Factor applied to the previous `moz_inputhistory.use_count` each time a
+ * (url, input) tuple is picked.
+ */
+export const INPUT_HISTORY_USE_DECAY = 0.9;
 
 /**
  * Parses a URL and returns the origin parts needed for moz_origins lookups.
@@ -238,18 +245,26 @@ export var UrlbarUtils = {
    *
    * @param {UrlbarLoadRequest} loadRequest
    *   What to load.
-   * @returns {{url: ?string, postData: ?nsIInputStream}}
-   *   `url` will be null when the search engine wasn't found.
+   * @param {string} [sapSource]
+   *   The search access point, used to select the partner code for an engine
+   *   search.
+   * @returns {{url: ?string, postData: ?nsIInputStream, submission: ?SearchSubmissionData}}
+   *   `url` will be null when the search engine wasn't found. `submission` is
+   *   only set for engine searches.
    */
-  loadRequestToUrl(loadRequest) {
+  loadRequestToUrl(loadRequest, sapSource) {
     if (loadRequest.engineSearch) {
       let { engineName, query } = loadRequest.engineSearch;
       let engine = lazy.SearchService.getEngineByName(engineName);
       if (!engine) {
-        return { url: null, postData: null };
+        return { url: null, postData: null, submission: null };
       }
-      let [url, postData] = this.getSearchQueryUrl(engine, query);
-      return { url, postData };
+      let [url, postData, submission] = this.getSearchQueryUrl(
+        engine,
+        query,
+        sapSource
+      );
+      return { url, postData, submission };
     }
 
     return {
@@ -257,6 +272,7 @@ export var UrlbarUtils = {
       postData: loadRequest.urlLoad.postData
         ? this.getPostDataStream(loadRequest.urlLoad.postData)
         : null,
+      submission: null,
     };
   },
 
@@ -267,13 +283,15 @@ export var UrlbarUtils = {
    *   The engine to generate the query for.
    * @param {string} query
    *   The query string to search for.
-   * @returns {Array}
-   *   Returns an array containing the query url (string) and the
-   *    post data (object).
+   * @param {string} [sapSource]
+   *   The search access point, used to select the partner code.
+   * @returns {[string, ?nsIInputStream, SearchSubmissionData]}
+   *   Returns an array containing the query url, the post data and the
+   *   submission they were taken from.
    */
-  getSearchQueryUrl(engine, query) {
-    let submission = engine.getSubmission(query);
-    return [submission.uri.spec, submission.postData];
+  getSearchQueryUrl(engine, query, sapSource) {
+    let submission = engine.getSubmission(query, null, sapSource);
+    return [submission.uri.spec, submission.postData, submission];
   },
 
   /**
@@ -291,47 +309,55 @@ export var UrlbarUtils = {
   },
 
   /**
-   * Converts a given icon URL to a remote icon URL if it's not a trusted
+   * Converts a given image URL to a remote image URL if it's not a trusted
    * protocol, which keeps the decode out of the parent process (bug 2012436).
    *
-   * @param {string} iconUrl The URL of the icon.
-   * @param {number} size The desired size of the icon.
-   * @param {UrlbarParentController} [controller]
-   *   The controller the query runs on. It supplies the window the icon renders
-   *   in, and whether that window is in a content process, which decodes what
-   *   it displays itself and can't load the wrapper's scheme. Omitted in unit
-   *   tests.
-   * @returns {string|null} The URL of the remote icon or null if not available.
+   * @param {object} options
+   * @param {string} options.url
+   *   The URL of the image.
+   * @param {UrlbarParentController} options.controller
+   *   The controller the query runs on. It supplies the window the image
+   *   renders in, and whether that window is in a content process, which
+   *   decodes what it displays itself and can't load the wrapper's scheme.
+   *   Tests may omit this but otherwise it should always be passed in.
+   * @param {number} [options.size]
+   *   This param is relevant only if `url` is remote; it's unused otherwise. It
+   *   specifies the desired maximum width and height of the decoded image.
+   *   Leave undefined to decode the image at its intrinsic size no matter how
+   *   big it is. Note that SVGs without a `width` and `height` on their `<svg>`
+   *   have no intrinsic size, and not specifying a size will cause those image
+   *   loads to fail. See `getMozRemoteImageURL`.
+   * @returns {string|null}
+   *   A remote image URL or `url` itself if it uses a trusted protocol. Returns
+   *   null if `url` isn't a valid URL.
    */
-  getRemoteIconUrl(iconUrl, size, controller) {
-    let url = URL.parse(iconUrl);
-    if (!url) {
+  getRemoteImageUrl({ url, controller, size = undefined }) {
+    let parsedUrl = URL.parse(url);
+    if (!parsedUrl) {
       return null;
     }
-    let scheme = url.protocol.slice(0, -1);
+    let scheme = parsedUrl.protocol.slice(0, -1);
     if (
       !controller?.rendersInContentProcess &&
       !lazy.FaviconUtils.TRUSTED_FAVICON_SCHEMES.includes(scheme)
     ) {
-      if (Services.env.exists("XPCSHELL_TEST_PROFILE_DIR")) {
-        // XPCShell tests don't have a real window, just use fallback values.
-        return lazy.FaviconUtils.getMozRemoteImageURL(iconUrl, {
-          size,
-          stretch: false,
-          colorScheme: "light",
-        });
-      }
-      return lazy.FaviconUtils.getMozRemoteImageURL(iconUrl, {
-        size: Math.floor(size * controller.browserWindow.devicePixelRatio),
+      // XPCShell tests don't have a real window, just use fallback values.
+      let opts = {
         stretch: false,
-        colorScheme: controller.browserWindow.matchMedia(
+        colorScheme: controller?.browserWindow?.matchMedia?.(
           "(prefers-color-scheme: dark)"
         ).matches
           ? "dark"
           : "light",
-      });
+      };
+      if (size) {
+        opts.size = Math.floor(
+          size * (controller?.browserWindow?.devicePixelRatio ?? 1)
+        );
+      }
+      return lazy.FaviconUtils.getMozRemoteImageURL(url, opts);
     }
-    return iconUrl;
+    return url;
   },
 
   /**
@@ -383,7 +409,7 @@ export var UrlbarUtils = {
    *
    * @param {SearchEngine|nsIURI|URL|string} urlOrEngine
    *   The entity to initiate a speculative connection for.
-   * @param {window} window
+   * @param {BrowserWindow} window
    *   The window from where the connection is initialized.
    */
   setupSpeculativeConnection(urlOrEngine, window) {
@@ -515,6 +541,53 @@ export var UrlbarUtils = {
   },
 
   /**
+   * Retrieves clipboard data as text.
+   *
+   * @param {number} threshold
+   *   The approximate byte size past which the clipboard is left unread. The
+   *   count is platform-dependent; see `nsIClipboard.getDataIfSmallerThan`.
+   * @param {Window} win
+   *   The window reading the clipboard.
+   * @returns {Promise<?string>}
+   *   The text, or null if it exceeds the threshold, can't be read, or the
+   *   platform is Windows.
+   */
+  async getClipboardTextIfSmallerThan(threshold, win) {
+    // On Windows, reading the clipboard blocks the main thread until the app
+    // owning it responds, which can hang the browser if that app is
+    // unresponsive. Skip the read until getDataIfSmallerThan is non-blocking
+    // (bug 2097459, bug 1997915).
+    if (AppConstants.platform == "win") {
+      return null;
+    }
+
+    let transferable = Cc["@mozilla.org/widget/transferable;1"].createInstance(
+      Ci.nsITransferable
+    );
+    transferable.init(win.docShell.QueryInterface(Ci.nsILoadContext));
+    transferable.addDataFlavor("text/plain");
+
+    try {
+      if (
+        !(await Services.clipboard.getDataIfSmallerThan(
+          transferable,
+          threshold,
+          Services.clipboard.kGlobalClipboard,
+          win.browsingContext.currentWindowContext
+        ))
+      ) {
+        return null;
+      }
+
+      let data = {};
+      transferable.getTransferData("text/plain", data);
+      return data.value.QueryInterface(Ci.nsISupportsString).data;
+    } catch (e) {
+      return null;
+    }
+  },
+
+  /**
    * Add a (url, input) tuple to the input history table that drives adaptive
    * results.
    *
@@ -535,13 +608,18 @@ export var UrlbarUtils = {
         return db.executeCached(
           `
           INSERT OR REPLACE INTO moz_inputhistory
-          SELECT h.id, IFNULL(i.input, :input), IFNULL(i.use_count, 0) * .9 + 1
+          SELECT h.id, IFNULL(i.input, :input),
+                 IFNULL(i.use_count, 0) * :useDecay + 1
           FROM moz_places h
           LEFT JOIN moz_inputhistory i ON i.place_id = h.id AND i.input = :input
           WHERE url_hash = hash(:url) AND url = :url
           RETURNING place_id
           `,
-          { url, input: input.toLowerCase() }
+          {
+            url,
+            input: input.toLowerCase(),
+            useDecay: INPUT_HISTORY_USE_DECAY,
+          }
         );
       }
     );
@@ -936,8 +1014,8 @@ export var UrlbarUtils = {
    *
    * @param {string} url
    *   The URL whose block is being cleared.
-   * @returns {?{blockedAt: number, level: "origin" | "url"}}
-   *   The matching timestamp and level if a fresh block existed,
+   * @returns {?{blockedAt: number}}
+   *   The matching timestamp if a fresh block existed,
    *   null otherwise.
    */
   getBackspaceBlock(url) {
@@ -959,9 +1037,7 @@ export var UrlbarUtils = {
     if (ageHours > this._BACKSPACE_BLOCK_MAX_AGE_HOURS) {
       return null;
     }
-    /** @type {"origin" | "url"} */
-    let level = UrlbarShared.isOriginUrl(url) ? "origin" : "url";
-    return { blockedAt: entry.blockedAt, level };
+    return { blockedAt: entry.blockedAt };
   },
 
   /**
@@ -1011,7 +1087,7 @@ export var UrlbarUtils = {
    *
    * @param {string} url
    *   The URL being re-integrated.
-   * @returns {Promise<{wasBlocked: boolean, level: "origin" | "url", backspaceBlock: ?{blockedAt: number, level: "origin" | "url"}}>}
+   * @returns {Promise<{wasBlocked: boolean, level: "origin" | "url", backspaceBlock: ?{blockedAt: number}}>}
    *   `wasBlocked` is whether a database block was actually cleared, `level`
    *   the scope it was cleared at, and `backspaceBlock` the consumed backspace
    *   block, if the URL had one.
@@ -1275,7 +1351,7 @@ export var UrlbarUtils = {
    * Returns window.gURLBar for regular browser windows, or the smartbar
    * for AI windows in immersive view.
    *
-   * @param {Window} window
+   * @param {BrowserWindow} window
    *   The window to get the URL bar for.
    * @returns {UrlbarInput | SmartbarInput }
    *   The URL bar element that should be focused.
@@ -1418,6 +1494,9 @@ UrlbarUtils.RESULT_PAYLOAD_SCHEMA = {
         type: "boolean",
       },
       lastVisit: {
+        type: "number",
+      },
+      semanticDistance: {
         type: "number",
       },
       tabGroup: {
@@ -1587,8 +1666,8 @@ UrlbarUtils.RESULT_PAYLOAD_SCHEMA = {
       requestId: {
         type: "string",
       },
-      sendAttributionRequest: {
-        type: "boolean",
+      semanticDistance: {
+        type: "number",
       },
       shouldShowUrl: {
         type: "boolean",
@@ -1931,18 +2010,17 @@ export class UrlbarProvider {
   }
 
   /**
-   * @type {Query}
-   *   This can be used by the provider to check the query is still running
-   *   after executing async tasks:
+   * This can be used by the provider to check the query is still running
+   * after executing async tasks::
    *
-   * ```
    *   let instance = this.queryInstance;
    *   await ...
    *   if (instance != this.queryInstance) {
    *     // Query was canceled or a new one started.
    *     return;
    *   }
-   * ```
+   *
+   * @type {Query}
    */
   queryInstance;
 
@@ -2063,14 +2141,16 @@ export class UrlbarProvider {
    *   {number} selIndex
    *       The index of the picked result.
    *   {string} selType
-   *       The type of the selected result.  See TelemetryEvent.record() in
-   *       UrlbarParentController.sys.mjs.
+   *       The type of the selected result.  See UrlbarSession.record() in
+   *       UrlbarSession.sys.mjs.
    *   {string} provider
    *       The name of the provider that produced the picked result.
    *
    *   For "abandonment", only `searchString` is defined.
    *
-   * onEngagement(_queryContext, _controller, _details) {}
+   * @function onEngagement
+   * @memberof UrlbarProvider
+   * @instance
    */
 
   /**
@@ -2085,7 +2165,9 @@ export class UrlbarProvider {
    * @param {UrlbarParentController} _controller
    * The associated controller.
    *
-   * onAbandonment(_queryContext, _controller) {}
+   * @function onAbandonment
+   * @memberof UrlbarProvider
+   * @instance
    */
 
   /**
@@ -2104,7 +2186,7 @@ export class UrlbarProvider {
    *    The current query context.
    * @param {UrlbarParentController} _controller
    *    The associated controller.
-   * @param {{index: number, result: UrlbarResult}[]} _providerVisibleResults
+   * @param {Array<{index: number, result: UrlbarResult}>} _providerVisibleResults
    *    Array of visible results at the time of either an engagement or
    *    abandonment event relevant to the provider. Each object in the array
    *    contains:
@@ -2116,8 +2198,9 @@ export class UrlbarProvider {
    *    object that's also passed to `onEngagement()`. Otherwise it will be
    *    null. See `onEngagement()` documentation for info.
    *
-   * onImpression(_state, _queryContext, _controller, _providerVisibleResults, _details)
-   * {}
+   * @function onImpression
+   * @memberof UrlbarProvider
+   * @instance
    */
 
   /**
@@ -2130,7 +2213,9 @@ export class UrlbarProvider {
    * @param {UrlbarParentController} _controller
    *    The associated controller.
    *
-   * onSearchSessionEnd(_queryContext, _controller) {}
+   * @function onSearchSessionEnd
+   * @memberof UrlbarProvider
+   * @instance
    */
 
   /**
@@ -2139,12 +2224,9 @@ export class UrlbarProvider {
    *
    * @param {UrlbarResult} _result
    *   The result being selected.
-   * @param {Element} [_element]
-   *   The selected element. Undefined in the message path.
-   *   New providers should not use this parameter!
    * @abstract
    */
-  onBeforeSelection(_result, _element) {}
+  onBeforeSelection(_result) {}
 
   /**
    * Called when a result from the provider is selected. "Selected" refers to
@@ -2241,7 +2323,7 @@ export class UrlbarProvider {
 
   /**
    * This is called only for dynamic result types by the providers manager. It
-   * should return an object describing the view update that looks like this:
+   * should return an object describing the view update that looks like this::
    *
    *   {
    *     nodeNameFoo: {
@@ -2278,6 +2360,8 @@ export class UrlbarProvider {
    *
    * @param {UrlbarResult} _result
    *   The result whose view will be updated.
+   * @param {UrlbarParentController} _controller
+   *   The controller.
    * @returns {object}
    *   A view update object as described above.  The names of properties are the
    *   the names of elements declared in the view template.  The values of
@@ -2306,7 +2390,7 @@ export class UrlbarProvider {
    *   {string} [textContent]
    *     A string that will be set as `element.textContent`.
    */
-  getViewUpdate(_result) {
+  getViewUpdate(_result, _controller) {
     return null;
   }
 
@@ -2335,7 +2419,6 @@ export class UrlbarProvider {
    *
    * @returns {boolean} Whether the provider wants to defer user selection
    *          events.
-   * @see {@link UrlbarEventBufferer}
    */
   get deferUserSelection() {
     return false;

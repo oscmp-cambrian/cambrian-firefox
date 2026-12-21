@@ -12,6 +12,7 @@
 #include "mozilla/IntegerRange.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/ScopeExit.h"
 #include "mozilla/Utf16.h"
 #include "mozilla/dom/Text.h"
 #include "mozilla/intl/Bidi.h"
@@ -342,8 +343,8 @@ struct MOZ_STACK_CLASS BidiParagraphData {
     }
   }
 
-  nsresult SetPara() {
-    if (mPresContext->BidiEngine().SetParagraph(mBuffer, mParaLevel).isErr()) {
+  nsresult SetPara(BidiEngine& aBidiEngine) {
+    if (aBidiEngine.SetParagraph(mBuffer, mParaLevel).isErr()) {
       return NS_ERROR_FAILURE;
     };
     return NS_OK;
@@ -356,21 +357,22 @@ struct MOZ_STACK_CLASS BidiParagraphData {
    * which is always either BidiDirection::LTR or
    * BidiDirection::RTL
    */
-  BidiEmbeddingLevel GetParagraphEmbeddingLevel() {
+  BidiEmbeddingLevel GetParagraphEmbeddingLevel(BidiEngine& aBidiEngine) {
     BidiEmbeddingLevel paraLevel = mParaLevel;
     if (paraLevel == BidiEmbeddingLevel::DefaultLTR() ||
         paraLevel == BidiEmbeddingLevel::DefaultRTL()) {
-      paraLevel = mPresContext->BidiEngine().GetParagraphEmbeddingLevel();
+      paraLevel = aBidiEngine.GetParagraphEmbeddingLevel();
     }
     return paraLevel;
   }
 
-  BidiEngine::ParagraphDirection GetParagraphDirection() {
-    return mPresContext->BidiEngine().GetParagraphDirection();
+  BidiEngine::ParagraphDirection GetParagraphDirection(
+      BidiEngine& aBidiEngine) {
+    return aBidiEngine.GetParagraphDirection();
   }
 
-  nsresult CountRuns(int32_t* runCount) {
-    auto result = mPresContext->BidiEngine().CountRuns();
+  nsresult CountRuns(int32_t* runCount, BidiEngine& aBidiEngine) {
+    auto result = aBidiEngine.CountRuns();
     if (result.isErr()) {
       return NS_ERROR_FAILURE;
     }
@@ -379,11 +381,10 @@ struct MOZ_STACK_CLASS BidiParagraphData {
   }
 
   void GetLogicalRun(int32_t aLogicalStart, int32_t* aLogicalLimit,
-                     BidiEmbeddingLevel* aLevel) {
-    mPresContext->BidiEngine().GetLogicalRun(aLogicalStart, aLogicalLimit,
-                                             aLevel);
+                     BidiEmbeddingLevel* aLevel, BidiEngine& aBidiEngine) {
+    aBidiEngine.GetLogicalRun(aLogicalStart, aLogicalLimit, aLevel);
     if (mIsVisual) {
-      *aLevel = GetParagraphEmbeddingLevel();
+      *aLevel = GetParagraphEmbeddingLevel(aBidiEngine);
     }
   }
 
@@ -588,14 +589,17 @@ static bool IsBidiSplittable(nsIFrame* aFrame) {
          frameType == LayoutFrameType::Text;
 }
 
+// Does this frame require bidi resolution of its children?
+static bool RequiresBidiResolution(const nsIFrame* aFrame) {
+  return aFrame->IsBidiInlineContainer() ||
+         RubyUtils::IsRubyBox(aFrame->Type());
+}
+
 // Should this frame be treated as a leaf (e.g. when building mLogicalFrames)?
 static bool IsBidiLeaf(const nsIFrame* aFrame) {
   nsIFrame* kid = aFrame->PrincipalChildList().FirstChild();
-  if (kid) {
-    if (aFrame->IsBidiInlineContainer() ||
-        RubyUtils::IsRubyBox(aFrame->Type())) {
-      return false;
-    }
+  if (kid && RequiresBidiResolution(aFrame)) {
+    return false;
   }
   return true;
 }
@@ -883,12 +887,19 @@ nsresult nsBidiPresUtils::ResolveParagraph(BidiParagraphData* aBpd) {
 
   int32_t runCount;
 
-  nsresult rv = aBpd->SetPara();
+  UniquePtr<BidiEngine> bidiEngine = aBpd->mPresContext->GetBidiEngine();
+  ScopeExit e([aBpd, &bidiEngine]() {
+    aBpd->mPresContext->ReleaseBidiEngine(std::move(bidiEngine));
+  });
+
+  BidiEngine& bidi = *bidiEngine;
+
+  nsresult rv = aBpd->SetPara(bidi);
   NS_ENSURE_SUCCESS(rv, rv);
 
-  BidiEmbeddingLevel embeddingLevel = aBpd->GetParagraphEmbeddingLevel();
+  BidiEmbeddingLevel embeddingLevel = aBpd->GetParagraphEmbeddingLevel(bidi);
 
-  rv = aBpd->CountRuns(&runCount);
+  rv = aBpd->CountRuns(&runCount, bidi);
   NS_ENSURE_SUCCESS(rv, rv);
 
   int32_t runLength = 0;     // the length of the current run of text
@@ -919,8 +930,9 @@ nsresult nsBidiPresUtils::ResolveParagraph(BidiParagraphData* aBpd) {
 #endif
 
   if (runCount == 1 && frameCount == 1 &&
-      aBpd->GetParagraphDirection() == BidiEngine::ParagraphDirection::LTR &&
-      aBpd->GetParagraphEmbeddingLevel() == 0) {
+      aBpd->GetParagraphDirection(bidi) ==
+          BidiEngine::ParagraphDirection::LTR &&
+      aBpd->GetParagraphEmbeddingLevel(bidi) == 0) {
     // We have a single left-to-right frame in a left-to-right paragraph,
     // without bidi isolation from the surrounding text.
     // Make sure that the embedding level and base level frame properties aren't
@@ -948,7 +960,7 @@ nsresult nsBidiPresUtils::ResolveParagraph(BidiParagraphData* aBpd) {
   auto storeBidiDataToFrame = [&]() {
     FrameBidiData bidiData;
     bidiData.embeddingLevel = embeddingLevel;
-    bidiData.baseLevel = aBpd->GetParagraphEmbeddingLevel();
+    bidiData.baseLevel = aBpd->GetParagraphEmbeddingLevel(bidi);
     // If a control character doesn't have a lower embedding level than
     // both the preceding and the following frame, it isn't something
     // needed for getting the correct result. This optimization should
@@ -1012,7 +1024,7 @@ nsresult nsBidiPresUtils::ResolveParagraph(BidiParagraphData* aBpd) {
         break;
       }
       int32_t lineOffset = logicalLimit;
-      aBpd->GetLogicalRun(lineOffset, &logicalLimit, &embeddingLevel);
+      aBpd->GetLogicalRun(lineOffset, &logicalLimit, &embeddingLevel, bidi);
       runLength = logicalLimit - lineOffset;
     }  // if (runLength <= 0)
 
@@ -1218,7 +1230,7 @@ void nsBidiPresUtils::TraverseFrames(nsIFrame* aCurrentFrame,
     char16_t controlChar = 0;
     char16_t overrideChar = 0;
     LayoutFrameType frameType = frame->Type();
-    if (frame->IsBidiInlineContainer() || RubyUtils::IsRubyBox(frameType)) {
+    if (RequiresBidiResolution(frame)) {
       if (!frame->HasAnyStateBits(NS_FRAME_FIRST_REFLOW)) {
         nsContainerFrame* c = static_cast<nsContainerFrame*>(frame);
         MOZ_ASSERT(c == do_QueryFrame(frame),
@@ -1355,6 +1367,10 @@ void nsBidiPresUtils::TraverseFrames(nsIFrame* aCurrentFrame,
                 aBpd->mCurrentTraverseLine.GetLine()->MarkDirty();
               }
               ResolveParagraphWithinBlock(aBpd);
+              // Resolving reset mPrevContent, but this loop still appends the
+              // rest of this text node, so a later continuation of it under
+              // another parent must not append it again.
+              aBpd->mPrevContent = content;
 
               if (!nextSibling && !createdContinuation) {
                 break;
@@ -1550,10 +1566,121 @@ BidiEmbeddingLevel nsBidiPresUtils::GetFrameEmbeddingLevel(nsIFrame* aFrame) {
   return GetFirstLeaf(aFrame)->GetEmbeddingLevel();
 }
 
+// Returns the frame that will be the first child of aFrame once it is reflowed,
+// for the purpose of finding its first bidi leaf.
+//
+// GetFrameBaseLevel is called from line layout before the first frame on the
+// line is reflowed. An inline continuation's child list may not be up to date
+// at that point: children may still be on its prev-in-flow's overflow list, or
+// still in its next-in-flows (if line breaks were removed), or its existing
+// children may be stale. So look in the places nsInlineFrame::Reflow will
+// take children from, in the same order.
+static const nsIFrame* FirstChildForBidiLeafSearch(const nsIFrame* aFrame) {
+  if (const nsIFrame* prevInFlow = aFrame->GetPrevInFlow()) {
+    if (const nsIFrame* kid =
+            prevInFlow->GetChildList(FrameChildListID::Overflow).FirstChild()) {
+      return kid;
+    }
+  }
+  if (const nsIFrame* kid = aFrame->PrincipalChildList().FirstChild()) {
+    return kid;
+  }
+  for (const nsIFrame* next = aFrame->GetNextInFlow(); next;
+       next = next->GetNextInFlow()) {
+    if (const nsIFrame* kid = next->PrincipalChildList().FirstChild()) {
+      return kid;
+    }
+    if (const nsIFrame* kid =
+            next->GetChildList(FrameChildListID::Overflow).FirstChild()) {
+      return kid;
+    }
+  }
+  return nullptr;
+}
+
+static bool IsEmptyTextFrame(const nsIFrame* aFrame) {
+  if (!aFrame->IsTextFrame()) {
+    return false;
+  }
+  auto [start, end] = aFrame->GetOffsets();
+  return start == end;
+}
+
+// Returns the first bidi leaf in aFrame's subtree that will actually hold
+// content on the line, or null if there isn't one. Empty text frames are
+// skipped: they can be left over (e.g. after text-wrap: balance trial layouts
+// or removed line breaks) until they are reflowed and removed, and they carry
+// the base level of the *preceding* paragraph rather than the one that the
+// line's real content belongs to. Likewise for inline continuations that are
+// about to be emptied, and for out-of-flow placeholders.
+static const nsIFrame* FindFirstNonEmptyBidiLeaf(const nsIFrame* aFrame) {
+  if (aFrame->IsPlaceholderFrame()) {
+    const nsIFrame* real =
+        nsPlaceholderFrame::GetRealFrameForPlaceholder(aFrame);
+    return real && real->IsLetterFrame() ? FindFirstNonEmptyBidiLeaf(real)
+                                         : nullptr;
+  }
+  if (!RequiresBidiResolution(aFrame)) {
+    return IsEmptyTextFrame(aFrame) ? nullptr : aFrame;
+  }
+  auto searchList = [](const nsIFrame* aFirst) -> const nsIFrame* {
+    for (const nsIFrame* f = aFirst; f; f = f->GetNextSibling()) {
+      if (const nsIFrame* leaf = FindFirstNonEmptyBidiLeaf(f)) {
+        return leaf;
+      }
+    }
+    return nullptr;
+  };
+  // Same places, in the same order, as FirstChildForBidiLeafSearch.
+  if (const nsIFrame* prevInFlow = aFrame->GetPrevInFlow()) {
+    if (const nsIFrame* leaf =
+            searchList(prevInFlow->GetChildList(FrameChildListID::Overflow)
+                           .FirstChild())) {
+      return leaf;
+    }
+  }
+  if (const nsIFrame* leaf =
+          searchList(aFrame->PrincipalChildList().FirstChild())) {
+    return leaf;
+  }
+  for (const nsIFrame* next = aFrame->GetNextInFlow(); next;
+       next = next->GetNextInFlow()) {
+    if (const nsIFrame* leaf =
+            searchList(next->PrincipalChildList().FirstChild())) {
+      return leaf;
+    }
+    if (const nsIFrame* leaf = searchList(
+            next->GetChildList(FrameChildListID::Overflow).FirstChild())) {
+      return leaf;
+    }
+  }
+  return nullptr;
+}
+
+BidiEmbeddingLevel nsBidiPresUtils::GetLineBaseLevel(
+    const nsIFrame* aFirstFrameOnLine) {
+  for (const nsIFrame* f = aFirstFrameOnLine; f; f = f->GetNextSibling()) {
+    if (const nsIFrame* leaf = FindFirstNonEmptyBidiLeaf(f)) {
+      return leaf->GetBaseLevel();
+    }
+  }
+  // Nothing with content; fall back to the first frame.
+  return GetFrameBaseLevel(aFirstFrameOnLine);
+}
+
 BidiEmbeddingLevel nsBidiPresUtils::GetFrameBaseLevel(const nsIFrame* aFrame) {
+  // Same notion of "bidi leaf" as IsBidiLeaf(), but also looking through the
+  // pending overflow children of fresh continuations (see above).
   const nsIFrame* firstLeaf = aFrame;
-  while (!IsBidiLeaf(firstLeaf)) {
-    firstLeaf = firstLeaf->PrincipalChildList().FirstChild();
+  for (;;) {
+    if (!RequiresBidiResolution(firstLeaf)) {
+      break;
+    }
+    const nsIFrame* kid = FirstChildForBidiLeafSearch(firstLeaf);
+    if (!kid) {
+      break;
+    }
+    firstLeaf = kid;
   }
   return firstLeaf->GetBaseLevel();
 }
@@ -2502,18 +2629,24 @@ nsresult nsBidiPresUtils::ProcessTextForRenderingContext(
   nsDependentSubstring text(aText, aLength);
   auto separatorIndex = text.FindCharInSet(kSeparators);
   if (separatorIndex == kNotFound) {
-    return ProcessText(text.BeginReading(), text.Length(), aBaseLevel,
-                       aPresContext, processor, aMode, aPosResolve,
-                       aPosResolveCount, aWidth, aPresContext->BidiEngine());
+    UniquePtr bidiEngine = aPresContext->GetBidiEngine();
+    auto rv = ProcessText(text.BeginReading(), text.Length(), aBaseLevel,
+                          aPresContext, processor, aMode, aPosResolve,
+                          aPosResolveCount, aWidth, *bidiEngine);
+    aPresContext->ReleaseBidiEngine(std::move(bidiEngine));
+    return rv;
   }
 
   // We need to replace any block or segment separators with space for bidi
   // processing, so make a local copy.
   nsAutoString localText(text);
   ReplaceSeparators(localText, separatorIndex);
-  return ProcessText(localText.BeginReading(), localText.Length(), aBaseLevel,
-                     aPresContext, processor, aMode, aPosResolve,
-                     aPosResolveCount, aWidth, aPresContext->BidiEngine());
+  UniquePtr bidiEngine = aPresContext->GetBidiEngine();
+  auto rv = ProcessText(localText.BeginReading(), localText.Length(),
+                        aBaseLevel, aPresContext, processor, aMode, aPosResolve,
+                        aPosResolveCount, aWidth, *bidiEngine);
+  aPresContext->ReleaseBidiEngine(std::move(bidiEngine));
+  return rv;
 }
 
 /* static */

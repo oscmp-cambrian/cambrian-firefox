@@ -11,7 +11,7 @@ const lazy = XPCOMUtils.declareLazy({
   console: () => {
     return console.createInstance({
       maxLogLevelPref: "browser.ml.logLevel",
-      prefix: "MLModelHubService",
+      logModule: "MLModelHubService",
     });
   },
 });
@@ -268,7 +268,7 @@ export class MLModelHubService {
           file,
           progressCallback: progressWrapper,
           abortSignal: abortController.signal,
-          featureId: "ml-model-hub-service",
+          featureId: taskName,
           sessionId,
         });
 

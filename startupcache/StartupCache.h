@@ -119,8 +119,8 @@ struct StartupCacheEntry {
     KeyValuePair(const nsCString* aKeyPtr, StartupCacheEntry* aValuePtr)
         : first(aKeyPtr), second(aValuePtr) {}
   };
-  static_assert(std::is_trivially_move_assignable<KeyValuePair>::value);
-  static_assert(std::is_trivially_move_constructible<KeyValuePair>::value);
+  static_assert(std::is_trivially_move_assignable_v<KeyValuePair>);
+  static_assert(std::is_trivially_move_constructible_v<KeyValuePair>);
 
   struct Comparator {
     using Value = KeyValuePair;
@@ -245,8 +245,7 @@ class StartupCache : public nsIMemoryReporter {
 
   static nsresult InitSingleton();
   static void WriteTimeout(nsITimer* aTimer, void* aClosure);
-  void MaybeWriteOffMainThread(WriteType aWriteType,
-                               bool aUseLowPriorityIO = true);
+  void MaybeWriteOffMainThread(WriteType aWriteType);
   void ThreadedPrefetch(const uint8_t* aStart, size_t aSize);
 
   Monitor mPrefetchComplete{"StartupCachePrefetch"};

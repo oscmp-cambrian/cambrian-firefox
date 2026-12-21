@@ -247,6 +247,7 @@ class GeckoEngineTest {
         whenever(runtimeSettings.fontSizeFactor).thenReturn(1.0F)
         whenever(runtimeSettings.forceUserScalableEnabled).thenReturn(false)
         whenever(runtimeSettings.loginAutofillEnabled).thenReturn(false)
+        whenever(runtimeSettings.creditCardSecurityCodeEnabled).thenReturn(false)
         whenever(runtimeSettings.enterpriseRootsEnabled).thenReturn(false)
         whenever(runtimeSettings.contentBlocking).thenReturn(contentBlockingSettings)
         whenever(runtimeSettings.preferredColorScheme).thenReturn(GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM)
@@ -260,6 +261,10 @@ class GeckoEngineTest {
         assertFalse(engine.settings.loginAutofillEnabled)
         engine.settings.loginAutofillEnabled = true
         verify(runtimeSettings).loginAutofillEnabled = true
+
+        assertFalse(engine.settings.creditCardSecurityCodeEnabled)
+        engine.settings.creditCardSecurityCodeEnabled = true
+        verify(runtimeSettings).creditCardSecurityCodeEnabled = true
 
         assertFalse(engine.settings.enterpriseRootsEnabled)
         engine.settings.enterpriseRootsEnabled = true
@@ -481,7 +486,7 @@ class GeckoEngineTest {
     }
 
     @Test
-    fun `WHEN a recommended tracking protection policy is set THEN Bounce Tracking Protection must be in standby mode`() {
+    fun `WHEN a recommended tracking protection policy is set THEN Bounce Tracking Protection must be in dry run mode`() {
         val mockRuntime = mock<GeckoRuntime>()
         whenever(mockRuntime.settings).thenReturn(mock())
         whenever(mockRuntime.settings.contentBlocking).thenReturn(mock())
@@ -491,7 +496,7 @@ class GeckoEngineTest {
         engine.settings.trackingProtectionPolicy = TrackingProtectionPolicy.recommended()
 
         verify(mockRuntime.settings.contentBlocking)
-            .setBounceTrackingProtectionMode(EngineSession.BounceTrackingProtectionMode.ENABLED_STANDBY.mode)
+            .setBounceTrackingProtectionMode(EngineSession.BounceTrackingProtectionMode.ENABLED_DRY_RUN.mode)
     }
 
     @Test
@@ -551,7 +556,7 @@ class GeckoEngineTest {
     }
 
     @Test
-    fun `WHEN a custom tracking protection policy is set THEN Bounce Tracking Protection must be in standby mode`() {
+    fun `WHEN a custom tracking protection policy is set THEN Bounce Tracking Protection must be in dry run mode`() {
         val mockRuntime = mock<GeckoRuntime>()
         whenever(mockRuntime.settings).thenReturn(mock())
         whenever(mockRuntime.settings.contentBlocking).thenReturn(mock())
@@ -565,7 +570,7 @@ class GeckoEngineTest {
             )
 
         verify(mockRuntime.settings.contentBlocking)
-            .setBounceTrackingProtectionMode(EngineSession.BounceTrackingProtectionMode.ENABLED_STANDBY.mode)
+            .setBounceTrackingProtectionMode(EngineSession.BounceTrackingProtectionMode.ENABLED_DRY_RUN.mode)
     }
 
     @Test

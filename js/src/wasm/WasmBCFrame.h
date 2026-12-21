@@ -540,6 +540,8 @@ class BaseStackFrame final : public BaseStackFrameAllocator {
   void checkStack(Register tmp1, Register tmp2, Label* stackOverflowTrap) {
     masm.loadPtr(Address(InstanceReg, wasm::Instance::offsetOfCx()), tmp2);
     stackAddOffset_ = masm.sub32FromStackPtrWithPatch(tmp1);
+    // If the subtraction wrapped around, tmp1 will be above the stack pointer.
+    masm.branchStackPtr(Assembler::Below, tmp1, stackOverflowTrap);
     masm.branchPtr(Assembler::AboveOrEqual,
                    Address(tmp2, JSContext::offsetOfWasm() +
                                      wasm::Context::offsetOfStackLimit()),
@@ -669,7 +671,15 @@ class BaseStackFrame final : public BaseStackFrameAllocator {
     masm.store32(src, addressOfLocal(dest));
   }
 
+  void storeLocalI32(Imm32 src, const Local& dest) {
+    masm.store32(src, addressOfLocal(dest));
+  }
+
   void storeLocalI64(RegI64 src, const Local& dest) {
+    masm.store64(src, addressOfLocal(dest));
+  }
+
+  void storeLocalI64(Imm64 src, const Local& dest) {
     masm.store64(src, addressOfLocal(dest));
   }
 

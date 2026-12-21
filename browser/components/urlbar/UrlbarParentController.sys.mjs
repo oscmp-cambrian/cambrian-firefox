@@ -2,23 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import { UrlbarSession } from "moz-src:///browser/components/urlbar/UrlbarSession.sys.mjs";
 
 /**
  * @import {BrowserSearchTelemetry} from "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs"
  * @import {ProvidersManager} from "moz-src:///browser/components/urlbar/UrlbarProvidersManager.sys.mjs"
- * @import {SearchEngine} from "moz-src:///toolkit/components/search/SearchEngine.sys.mjs"
- * @import {SapLocation} from "moz-src:///browser/components/urlbar/content/SmartbarInput.mjs"
+ * @import {SearchEngine, SearchSubmissionData} from "moz-src:///toolkit/components/search/SearchEngine.sys.mjs"
  * @import {UrlbarView} from "chrome://browser/content/urlbar/UrlbarView.mjs"
- * @import {WindowMode} from "moz-src:///browser/components/urlbar/content/UrlbarInputBase.mjs"
  * @import {SearchEngineInfo} from "chrome://browser/content/urlbar/SearchEngineStore.mjs"
- * @import {UrlbarLoadRequest} from "chrome://browser/content/urlbar/UrlbarShared.mjs"
- * @import {UrlbarChildControllerProxy, UrlbarInputProxy, UrlbarViewProxy} from "moz-src:///browser/components/urlbar/actors/UrlbarParent.sys.mjs"
+ * @import {UrlbarLoadRequest, LoadURLParams} from "chrome://browser/content/urlbar/UrlbarShared.mjs"
+ * @import {UrlbarChildControllerProxy, UrlbarInputProxy, UrlbarParent, UrlbarViewProxy} from "moz-src:///browser/components/urlbar/actors/UrlbarParent.sys.mjs"
+ * @import {BuiltBounce} from "moz-src:///browser/components/urlbar/UrlbarSession.sys.mjs"
  */
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
   AppProvidedConfigEngine:
     "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
@@ -27,16 +25,16 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
   BrowserSearchTelemetry:
     "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
-  ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
-  Interactions: "moz-src:///browser/components/places/Interactions.sys.mjs",
+  ContainerCreationPanel:
+    "chrome://browser/content/usercontext/ContainerCreationPanel.mjs",
   ProvidersManager:
     "moz-src:///browser/components/urlbar/UrlbarProvidersManager.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
+  SitePermissions: "resource:///modules/SitePermissions.sys.mjs",
+  URILoadingHelper: "resource:///modules/URILoadingHelper.sys.mjs",
   UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
   UrlbarProviderOpenTabs:
     "moz-src:///browser/components/urlbar/UrlbarProviderOpenTabs.sys.mjs",
-  UrlbarProviderSemanticHistorySearch:
-    "moz-src:///browser/components/urlbar/UrlbarProviderSemanticHistorySearch.sys.mjs",
   UrlbarProviderTopSites:
     "moz-src:///browser/components/urlbar/UrlbarProviderTopSites.sys.mjs",
   UrlbarQueryContext: "chrome://browser/content/urlbar/UrlbarQueryContext.mjs",
@@ -44,11 +42,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   UrlbarTelemetryUtils:
     "chrome://browser/content/urlbar/UrlbarTelemetryUtils.mjs",
   UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
+  logger: () => lazy.UrlbarShared.getLogger({ prefix: "Controller" }),
 });
-
-ChromeUtils.defineLazyGetter(lazy, "logger", () =>
-  lazy.UrlbarShared.getLogger({ prefix: "Controller" })
-);
 
 /**
  * Serializes a search engine into a plain SearchEngineInfo object.
@@ -113,14 +108,19 @@ export class UrlbarParentController {
    */
   #child = null;
 
-  // The owning JSWindowActor, used to resolve the chrome window parent-side
-  // (see `browserWindow`). Unlike the input and view, the browser window is a
-  // parent-process object, so we don't reach through the content-side child
-  // for it.
+  /**
+   * The associated UrlbarParent actor.
+   * Null in unit tests.
+   *
+   * @type {?UrlbarParent}
+   */
   #actor = null;
 
   // Whether the controller serves the address bar.
   #isAddressbar = false;
+
+  /** @type {BrowserWindow} */
+  #browserWindow;
 
   /**
    * Initialises the controller from standalone data; the live input/view are
@@ -128,11 +128,11 @@ export class UrlbarParentController {
    *
    * @param {object} options
    *   The initial options for UrlbarParentController.
-   * @param {string} options.sapName
-   *   The search access point name, e.g. `urlbar`, `searchbar`.
+   * @param {UrlbarSapName} options.sapName
+   *   The search access point name.
    * @param {boolean} [options.isPrivate]
    *   Whether the controller serves a private-browsing input.
-   * @param {object} [options.actor]
+   * @param {UrlbarParent} [options.actor]
    *   The owning `UrlbarParent` JSWindowActor, used to resolve the chrome
    *   window. Omitted in unit tests.
    * @param {object} [options.manager]
@@ -148,6 +148,9 @@ export class UrlbarParentController {
     this.#isAddressbar = sapName == "urlbar";
     this.isPrivate = isPrivate;
     this.#actor = actor;
+    this.#browserWindow = /** @type {BrowserWindow} */ (
+      actor?.browsingContext.topChromeWindow
+    );
 
     /**
      * @type {ProvidersManager}
@@ -155,18 +158,9 @@ export class UrlbarParentController {
     this.manager =
       manager || lazy.ProvidersManager.getInstanceForSap(this.sapName);
 
-    this.engagementEvent = new TelemetryEvent(this);
+    this.session = new UrlbarSession(this);
     lazy.UrlbarProviderTopSites.addTopSitesListener(this.#topSitesListener);
     Services.obs.addObserver(this, "intl:app-locales-changed", true);
-  }
-
-  /**
-   * The platform constant.
-   *
-   * @type {string}
-   */
-  get platform() {
-    return AppConstants.platform;
   }
 
   /**
@@ -179,14 +173,12 @@ export class UrlbarParentController {
   }
 
   /**
-   * The chrome window the urlbar lives in, resolved parent-side from the actor.
-   * Parent-side providers read this (icons, speculative connect, opening help
-   * links), so it can't come from the content-side child.
+   * The chrome window the urlbar lives in.
    *
-   * @type {ChromeWindow}
+   * @type {BrowserWindow}
    */
   get browserWindow() {
-    return this.#actor?.browsingContext?.topChromeWindow;
+    return this.#browserWindow;
   }
 
   /**
@@ -236,14 +228,11 @@ export class UrlbarParentController {
    *
    * @param {UrlbarResult} result
    *   The result being selected.
-   * @param {Element} [element]
-   *   The selected element. Undefined in the message path.
-   *   New providers should not use this parameter!
    */
-  onBeforeSelection(result, element) {
+  onBeforeSelection(result) {
     this.manager
       .getProvider(result?.providerName)
-      ?.tryMethod("onBeforeSelection", result, element);
+      ?.tryMethod("onBeforeSelection", result);
   }
 
   /**
@@ -326,7 +315,7 @@ export class UrlbarParentController {
         sapName: this.sapName,
         maxResults: 1,
         searchString,
-        userContextId: parseInt(browser.getAttribute("usercontextid") || 0),
+        userContextId: parseInt(browser.getAttribute("usercontextid") || "0"),
         tabGroup: gBrowser.getTabForBrowser(browser)?.group?.id ?? null,
         prohibitRemoteResults: true,
         providers: [
@@ -444,7 +433,7 @@ export class UrlbarParentController {
    *   The payload from `UrlbarTelemetryUtils.recordedEngagementToWire()`.
    */
   recordEngagement(wire) {
-    this.engagementEvent.recordFromChild(
+    this.session.recordFromChild(
       lazy.UrlbarTelemetryUtils.recordedEngagementFromWire(
         wire,
         this.liveResults
@@ -457,7 +446,7 @@ export class UrlbarParentController {
    * proxy's `resetEngagement()`.
    */
   resetEngagement() {
-    this.engagementEvent.reset();
+    this.session.reset();
   }
 
   /**
@@ -469,7 +458,7 @@ export class UrlbarParentController {
    * @returns {Promise<void>}
    */
   startTrackingBuiltBounce(payload) {
-    return this.engagementEvent.startTrackingBuiltBounce(payload);
+    return this.session.startTrackingBuiltBounce(payload);
   }
 
   /**
@@ -565,7 +554,7 @@ export class UrlbarParentController {
 
     // For backspace-induced blocks, record the unblock delay: fast unblocks
     // suggest the original block was accidental.
-    if (backspaceBlock?.level === level) {
+    if (backspaceBlock) {
       Glean.urlbarAutofill.reintegrationAfterBackspace[
         level
       ].accumulateSingleSample(Date.now() - backspaceBlock.blockedAt);
@@ -589,40 +578,20 @@ export class UrlbarParentController {
   /**
    * Records that a search is being loaded: bumps the search-count prefs,
    * informs ASRouter, records search telemetry and adds the search query
-   * to form history. The parent-side counterpart to the content-side
-   * `_recordSearch()`.
+   * to form history.
    *
-   * @param {object} searchData
-   * @param {string} searchData.engineId
-   *   The id of the engine handling the search.
-   * @param {string} searchData.query
-   * @param {string} searchData.searchSource
-   *   Where the search originated from.
-   * @param {object} searchData.details
-   *   The search action details, per `BrowserSearchTelemetry.recordSearch()`.
-   * @param {boolean} [searchData.opensInPrivateWindow]
-   *   Whether the search opens in a new private window, in which case it's
-   *   not added to form history. If this is false but the current window
-   *   is private, it's not added either.
+   * @param {UrlbarSearchData & {browser: MozBrowser, submission?: SearchSubmissionData}} searchData
+   *   The search data, the browser where the search is loading and, if known,
+   *   the submission that is being loaded.
    */
-  recordSearch(searchData) {
-    let browser = this.browserWindow.gBrowser.selectedBrowser;
-    this.#recordSearchForBrowser({ ...searchData, browser });
-  }
-
-  /**
-   * See this.recordSearch().
-   *
-   * @param {Parameters<typeof this.recordSearch>[0] & {browser: MozBrowser}} searchData
-   *   The data for `recordSearch` and the browser where the search is loading.
-   */
-  #recordSearchForBrowser({
+  #recordSearch({
     browser,
     engineId,
     query,
     searchSource,
     details,
     opensInPrivateWindow,
+    submission,
   }) {
     // Record when the user uses the search bar to be used for message
     // targeting. This is arbitrarily capped at 100, only to prevent the number
@@ -634,15 +603,6 @@ export class UrlbarParentController {
       Services.prefs.setIntPref(
         "browser.search.totalSearches",
         totalSearches + 1
-      );
-    }
-
-    // Record when the user uses the search bar so SearchWidgetTracker can
-    // remove the search bar when it hasn't been used in a long time.
-    if (this.sapName == "searchbar") {
-      Services.prefs.setStringPref(
-        "browser.search.widget.lastUsed",
-        new Date().toISOString()
       );
     }
 
@@ -665,7 +625,7 @@ export class UrlbarParentController {
       browser,
       engineId,
       searchSource,
-      details
+      submission ? { ...details, submission } : details
     );
 
     let engine = lazy.SearchService.getEngineById(engineId);
@@ -683,20 +643,66 @@ export class UrlbarParentController {
    * load opens the tab right after this call; TabOpen fires synchronously, so
    * the next-opened tab is the search tab. Reaching its browser is parent-only.
    *
-   * @param {Parameters<typeof this.recordSearch>[0]} searchData
-   *   The data for `recordSearch`.
+   * @param {UrlbarSearchData & {submission?: SearchSubmissionData}} searchData
+   *   The search data and, if known, the submission being loaded.
+   * @returns {() => void}
+   *   Removes the listener, for when the load fails before opening the tab.
    */
-  recordSearchInOpenedTab(searchData) {
-    this.browserWindow.gBrowser.tabContainer.addEventListener(
-      "TabOpen",
-      tabEvent => {
-        this.#recordSearchForBrowser({
-          ...searchData,
-          browser: tabEvent.target.linkedBrowser,
-        });
-      },
-      { once: true }
-    );
+  #recordSearchInOpenedTab(searchData) {
+    let { tabContainer } = this.browserWindow.gBrowser;
+    let listener = tabEvent => {
+      this.#recordSearch({
+        ...searchData,
+        browser: tabEvent.target.linkedBrowser,
+      });
+    };
+    tabContainer.addEventListener("TabOpen", listener, { once: true });
+    return () => tabContainer.removeEventListener("TabOpen", listener);
+  }
+
+  /**
+   * Opens a URL via `openTrustedLinkIn` and, for a search, records it only once
+   * the load has gone ahead.
+   *
+   * @param {string} url
+   * @param {string} where
+   * @param {object} params
+   *   The `openTrustedLinkIn` params.
+   * @param {object} search
+   * @param {MozBrowser} search.browser
+   *   The browser the search is recorded against, unless it opens in a new tab.
+   * @param {?UrlbarSearchData} [search.searchData]
+   *   The search data, or null if this isn't a search to record.
+   * @param {?SearchSubmissionData} [search.submission]
+   *   The submission being loaded.
+   */
+  #openTrustedLinkAndRecordSearch(
+    url,
+    where,
+    params,
+    { browser, searchData = null, submission = null }
+  ) {
+    let removeTabOpenListener;
+    if (searchData && where.startsWith("tab")) {
+      removeTabOpenListener = this.#recordSearchInOpenedTab({
+        ...searchData,
+        submission,
+      });
+    }
+    try {
+      lazy.URILoadingHelper.openTrustedLinkIn(
+        this.browserWindow,
+        url,
+        where,
+        params
+      );
+    } catch (ex) {
+      removeTabOpenListener?.();
+      throw ex;
+    }
+    if (searchData && !removeTabOpenListener) {
+      this.#recordSearch({ ...searchData, browser, submission });
+    }
   }
 
   /**
@@ -707,6 +713,19 @@ export class UrlbarParentController {
    */
   recordZeroPrefix(kind) {
     Glean.urlbarZeroprefix2[kind][this.sapName].add(1);
+  }
+
+  /**
+   * Counts a URL canonization, unless this input is in a private window.
+   */
+  recordCanonization() {
+    if (this.isPrivate) {
+      return;
+    }
+    lazy.UrlbarPrefs.set(
+      "canonizedURLCount",
+      lazy.UrlbarPrefs.get("canonizedURLCount") + 1
+    );
   }
 
   /**
@@ -805,7 +824,7 @@ export class UrlbarParentController {
    * Opens a search engine result page (SERP) for the specified
    * search engine and search query.
    *
-   * Does not record telemetry, so it should be recorded by the caller.
+   * Only records search telemetry if `searchData` is passed.
    *
    * @param {string} engineId
    * @param {string} searchTerms
@@ -815,31 +834,45 @@ export class UrlbarParentController {
    *   The target browser's id. Only used if `where == current` and the call
    *   isn't coming from a content process. If it's not specified and
    *   `where == current`, the currently selected tab is used.
+   * @param {?UrlbarSearchData} [searchData]
+   *   The search data, recorded with the submission's partner
+   *   code once the SERP is loading.
    */
   openSERP(
     engineId,
     searchTerms,
     where,
     inBackground = false,
-    browserId = null
+    browserId = null,
+    searchData = null
   ) {
     let searchEngine = lazy.SearchService.getEngineById(engineId);
 
-    let [url, postData] = lazy.UrlbarUtils.getSearchQueryUrl(
+    let [url, postData, submission] = lazy.UrlbarUtils.getSearchQueryUrl(
       searchEngine,
-      searchTerms
+      searchTerms,
+      searchData?.searchSource
     );
 
-    this.browserWindow.openTrustedLinkIn(url, where, {
-      inBackground,
-      postData,
-      targetBrowser:
-        where == "current" ? this.resolveTargetBrowser(browserId) : null,
-      globalHistoryOptions: {
-        triggeringSource: this.sapName,
-        triggeringSearchEngine: searchEngine.name,
+    let browser =
+      this.resolveTargetBrowser(browserId) ??
+      this.browserWindow.gBrowser.selectedBrowser;
+    this.#openTrustedLinkAndRecordSearch(
+      url,
+      where,
+      {
+        inBackground,
+        postData,
+        resolveOnContentBrowserCreated:
+          UrlbarSession.claimBounceForLoad(browser),
+        targetBrowser: where == "current" ? browser : null,
+        globalHistoryOptions: {
+          triggeringSource: this.sapName,
+          triggeringSearchEngine: searchEngine.name,
+        },
       },
-    });
+      { browser, searchData, submission }
+    );
   }
 
   /**
@@ -858,7 +891,7 @@ export class UrlbarParentController {
     let searchEngine = lazy.SearchService.getEngineById(engineId);
     lazy.BrowserSearchTelemetry.recordSearchForm(searchEngine, this.sapName);
     let url = searchEngine.searchForm;
-    this.browserWindow.openTrustedLinkIn(url, where, {
+    lazy.URILoadingHelper.openTrustedLinkIn(this.browserWindow, url, where, {
       inBackground,
       targetBrowser:
         where == "current" ? this.resolveTargetBrowser(browserId) : null,
@@ -872,9 +905,22 @@ export class UrlbarParentController {
    *
    * @param {string} paneID
    *   The preferences pane to open, per `openPreferences`.
+   * @param {object} [extraArgs]
+   *   Extra arguments, per `openPreferences`.
    */
-  openPreferences(paneID) {
-    this.browserWindow.openPreferences(paneID);
+  openPreferences(paneID, extraArgs) {
+    this.browserWindow.openPreferences(paneID, extraArgs);
+  }
+
+  /**
+   * Opens the panel that adds a container, anchored in the browser window for
+   * the same reason `openPreferences` is called here.
+   *
+   * @param {string} entrypoint
+   *   The UI entry point the request came from.
+   */
+  openContainerCreationPanel(entrypoint) {
+    lazy.ContainerCreationPanel.open(this.browserWindow, entrypoint);
   }
 
   /**
@@ -925,9 +971,8 @@ export class UrlbarParentController {
    * @param {string} reason Reason for the speculative connect request.
    */
   speculativeConnect(result, context, reason) {
-    // browserWindow is null only during teardown. Never speculative connect in
-    // private contexts.
-    if (!this.browserWindow || context.isPrivate || !context.results.length) {
+    // Never speculative connect in private contexts.
+    if (context.isPrivate || !context.results.length) {
       return;
     }
 
@@ -996,12 +1041,17 @@ export class UrlbarParentController {
    *   What to load.
    * @param {string} loadData.where
    *   Where to open, per `openTrustedLinkIn`.
-   * @param {object} loadData.params
+   * @param {LoadURLParams} loadData.params
    *   The serializable `openTrustedLinkIn` params.
    * @param {number} [loadData.browserId]
-   *   The target browser's id; defaults to the selected browser.
+   *   The target browser's id; defaults to the selected browser. A content
+   *   sender always targets its own tab. A `current` load is dropped if its
+   *   target browser has gone away.
    * @param {string} [loadData.userTypedValue]
    *   The value to record as the browser's typed value, for a `current` load.
+   * @param {?UrlbarSearchData} [loadData.searchData]
+   *   For an engine search, the search data. It is recorded with
+   *   the submission's partner code once the load has gone ahead.
    * @returns {{reverted: boolean, browserId: number}}
    *   Whether the load threw without showing an error page, so the input should
    *   revert, and the id of the browser the load resolved to. The latter is not
@@ -1010,12 +1060,31 @@ export class UrlbarParentController {
    *   browser to hand `focusBrowser` on the deferred-Enter keyup -- a
    *   content-process input can't resolve the selected browser itself.
    */
-  loadURL({ loadRequest, where, params, browserId, userTypedValue }) {
-    let browser =
-      this.resolveTargetBrowser(browserId) ||
-      this.browserWindow.gBrowser.selectedBrowser;
+  loadURL({
+    loadRequest,
+    where,
+    params,
+    browserId,
+    userTypedValue,
+    searchData = null,
+  }) {
+    // TODO(bug 2076823): Simplify how the target browser is picked.
+    let browser = this.resolveTargetBrowser(browserId);
+    if (!browser) {
+      // The tab was closed before the load got here; don't hand its load to
+      // whichever tab is selected now.
+      if ((browserId || this.rendersInContentProcess) && where == "current") {
+        return { reverted: false, browserId };
+      }
+      browser = this.browserWindow.gBrowser.selectedBrowser;
+    }
+    params.resolveOnContentBrowserCreated =
+      UrlbarSession.claimBounceForLoad(browser);
 
-    let { url, postData } = lazy.UrlbarUtils.loadRequestToUrl(loadRequest);
+    let { url, postData, submission } = lazy.UrlbarUtils.loadRequestToUrl(
+      loadRequest,
+      searchData?.searchSource
+    );
     if (!url) {
       return { reverted: true, browserId: browser.browserId };
     }
@@ -1048,7 +1117,11 @@ export class UrlbarParentController {
     }
 
     try {
-      this.browserWindow.openTrustedLinkIn(url, where, params);
+      this.#openTrustedLinkAndRecordSearch(url, where, params, {
+        browser,
+        searchData,
+        submission,
+      });
     } catch (ex) {
       // This load can throw in certain cases; unless an error page was shown,
       // the input should revert to the loaded URL.
@@ -1111,7 +1184,8 @@ export class UrlbarParentController {
     let { gBrowser } = this.browserWindow;
     let prevTab = gBrowser.selectedTab;
     let activeSplitView = prevTab.splitview;
-    let switched = this.browserWindow.switchToTabHavingURI(
+    let switched = lazy.URILoadingHelper.switchToTabHavingURI(
+      this.browserWindow,
       Services.io.newURI(url),
       true,
       {
@@ -1187,7 +1261,7 @@ export class UrlbarParentController {
    *   The URL being loaded.
    * @param {string} loadData.where
    *   Where to open, per `openTrustedLinkIn`.
-   * @param {object} loadData.params
+   * @param {LoadURLParams} loadData.params
    *   The `openTrustedLinkIn` params.
    * @param {string} [loadData.userTypedValue]
    *   The value to record as the browser's typed value, for a `current` load.
@@ -1226,9 +1300,7 @@ export class UrlbarParentController {
         browser.currentURI &&
         url === browser.currentURI.spec
       ) {
-        this.browserWindow.SitePermissions.clearTemporaryBlockPermissions(
-          browser
-        );
+        lazy.SitePermissions.clearTemporaryBlockPermissions(browser);
       }
     }
   }
@@ -1462,1130 +1534,20 @@ export class UrlbarParentController {
 }
 
 /**
- * A bounce a message-path child collector built at engagement time.
+ * The data for recording a search, which the parent records once the search's
+ * URL is being loaded.
  *
- * @typedef {object} BuiltBounce
- * @property {object} built
- *   The Glean event from `UrlbarTelemetryUtils.buildEventInfo()`, minus
- *   `view_time`, which only the parent knows and only at trigger time.
- * @property {string} searchSource
- *   The engagement's search source, which the SAP is resolved from.
- * @property {?number} browserId
- *   The stable browser id of the tab the engagement happened in, or null when
- *   the input has no chrome window to read one from.
+ * @typedef {object} UrlbarSearchData
+ * @property {string} engineId
+ *   The id of the engine handling the search.
+ * @property {string} query
+ *   The search query, which is added to form history.
+ * @property {keyof typeof lazy.BrowserSearchTelemetry.KNOWN_SEARCH_SOURCES} searchSource
+ *   Where the search originated from.
+ * @property {Parameters<typeof lazy.BrowserSearchTelemetry.recordSearch>[3]} details
+ *   The search action details, per `BrowserSearchTelemetry.recordSearch()`.
+ * @property {boolean} [opensInPrivateWindow]
+ *   Whether the search opens in a new private window, in which case it's
+ *   not added to form history. If this is false but the current window
+ *   is private, it's not added either.
  */
-
-/**
- * Bounces still being tracked, keyed by the browser of the tab they happened
- * in. In module scope because a bounce outlives the collector that started it:
- * the New Tab search bar's page -- and with it its actor and parent controller
- * -- is gone by the time the tab navigates back or closes, so the trigger
- * arrives from a chrome window input. `record` closes over the collector that
- * resolves the SAP and makes the Glean call, and the map is weak so a tab that
- * never sees a trigger doesn't keep that collector's window alive.
- *
- * @type {WeakMap<MozBrowser, {startTime: number, record: (viewTime: number) => void}>}
- */
-const gTrackedBounces = new WeakMap();
-
-/**
- * Handle a bounce event trigger.
- * These include closing the tab/window and navigating away via
- * browser chrome (this includes clicking on history or bookmark entries,
- * and engaging with the URL bar).
- *
- * @param {MozBrowser} browser
- *   The browser of the tab the trigger happened in.
- */
-export async function handleBounceEventTrigger(browser) {
-  let tracking = gTrackedBounces.get(browser);
-  if (!tracking) {
-    return;
-  }
-
-  const interactions =
-    (await lazy.Interactions.getRecentInteractionsForBrowser(browser)) ?? [];
-
-  // handleBounceEventTrigger() can run concurrently, so we bail out
-  // if a prior async invocation has already cleared the tracking.
-  if (!gTrackedBounces.has(browser)) {
-    return;
-  }
-
-  let totalViewTime = 0;
-  for (let interaction of interactions) {
-    if (interaction.created_at >= tracking.startTime) {
-      totalViewTime += interaction.totalViewTime || 0;
-    }
-  }
-
-  // If the total view time when the user navigates away after a
-  // URL bar interaction is less than the threshold of
-  // events.bounce.maxSecondsFromLastSearch, we record a bounce event.
-  // If totalViewTime is 0, that means the page didn't load yet, so
-  // we wouldn't record a bounce event.
-  if (
-    totalViewTime != 0 &&
-    totalViewTime <
-      lazy.UrlbarPrefs.get("events.bounce.maxSecondsFromLastSearch") * 1000
-  ) {
-    tracking.record(totalViewTime);
-  }
-
-  gTrackedBounces.delete(browser);
-}
-
-/**
- * Tracks and records telemetry events for the given category, if provided,
- * otherwise it's a no-op.
- * It is currently designed around the "urlbar" category, even if it can
- * potentially be extended to other categories.
- * To record an event, invoke start() with a starting event, then either
- * invoke record() with a final event, or discard() to drop the recording.
- *
- * @see Events.yaml
- */
-export class TelemetryEvent {
-  /**
-   * @param {UrlbarParentController} controller
-   *  The associated UrlbarParentController.
-   */
-  constructor(controller) {
-    this._controller = controller;
-    lazy.UrlbarPrefs.addObserver(this);
-    this.#readPingPrefs();
-    this._lastSearchDetailsForDisableSuggestTracking = null;
-  }
-
-  /**
-   * Start measuring the elapsed time from a user-generated event.
-   * After this has been invoked, any subsequent calls to start() are ignored,
-   * until either record() or discard() are invoked. Thus, it is safe to keep
-   * invoking this on every input event as the user is typing, for example.
-   *
-   * @param {event} event A DOM event.
-   * @param {UrlbarQueryContext} queryContext A queryContext.
-   * @param {string} [searchString] Pass a search string related to the event if
-   *        you have one.  The event by itself sometimes isn't enough to
-   *        determine the telemetry details we should record.
-   * @param {string} [interactionType] An explicit interaction type for the
-   *        session, used in preference to one derived from the event. The view
-   *        passes this when reopening a prior search ("returned").
-   * @throws This should never throw, or it may break the urlbar.
-   * @see {@link https://firefox-source-docs.mozilla.org/browser/urlbar/telemetry.html}
-   */
-  start(event, queryContext, searchString = null, interactionType = null) {
-    if (this._startEventInfo) {
-      if (this._startEventInfo.interactionType == "topsites") {
-        // If the most recent event came from opening the results pane with an
-        // empty string replace the interactionType (that would be "topsites")
-        // with one for the current event to better measure the user flow.
-        this._startEventInfo.interactionType =
-          interactionType ||
-          lazy.UrlbarTelemetryUtils.startInteractionType(event, searchString);
-        this._startEventInfo.searchString = searchString;
-      } else if (
-        this._startEventInfo.interactionType == "returned" &&
-        (!searchString ||
-          this._startEventInfo.searchString[0] != searchString[0])
-      ) {
-        // In case of a "returned" interaction ongoing, the user may either
-        // continue the search, or restart with a new search string. In that case
-        // we want to change the interaction type to "restarted".
-        // Detecting all the possible ways of clearing the input would be tricky,
-        // thus this makes a guess by just checking the first char matches; even if
-        // the user backspaces a part of the string, we still count that as a
-        // "returned" interaction.
-        this._startEventInfo.interactionType = "restarted";
-      }
-
-      // start is invoked on a user-generated event, but we only count the first
-      // one.  Once an engagement or abandonment happens, we clear _startEventInfo.
-      return;
-    }
-
-    if (!event) {
-      console.error("Must always provide an event");
-      return;
-    }
-    const validEvents = [
-      "click",
-      "command",
-      "drop",
-      "input",
-      "keydown",
-      "mousedown",
-      "paste",
-      "tabswitch",
-      "focus",
-    ];
-    if (!validEvents.includes(event.type)) {
-      console.error("Can't start recording from event type: ", event.type);
-      return;
-    }
-
-    this._startEventInfo = {
-      timeStamp: event.timeStamp,
-      interactionType:
-        interactionType ||
-        lazy.UrlbarTelemetryUtils.startInteractionType(event, searchString),
-      searchString,
-    };
-
-    // Engagements that run no query would otherwise reach the provider
-    // notifications with no context at all.
-    if (!this._controller._lastQueryContextWrapper) {
-      this._controller.setLastQueryContextCache(queryContext);
-    }
-  }
-
-  /**
-   * @typedef {object} ActionDetails
-   *   An object describing action details that are recorded in an event.
-   * @property {HTMLElement} [element]
-   *   The picked view element.
-   * @property {UrlbarResult} [result]
-   *   The engaged result. This should be set to the result related to the
-   *   picked element.
-   * @property {UrlbarResult[]} [visibleResults]
-   *   The visible results captured when a deferred (disable/bounce) recording
-   *   is tracked, so `selIndex` indexes into the same set the recording reports.
-   * @property {boolean} [isSessionOngoing]
-   *   Set to true if the search session is still ongoing.
-   * @property {object} [searchMode]
-   *   The searchMode object to record.
-   * @property {string} searchSource
-   *   The source of the search event.
-   * @property {string} [searchString]
-   *   The user's search string. Note that this string is not sent with telemetry
-   *   data. It is only used locally to discern other data, such as the number
-   *   of characters and words in the string.
-   * @property {string} [selType]
-   *   The Type of the selected element, undefined for "blur".
-   *   One of "unknown", "autofill", "visiturl", "bookmark", "help", "history",
-   *   "keyword", "searchengine", "searchsuggestion", "switchtab", "remotetab",
-   *   "extension", "oneoff", "dismiss".
-   * @property {SapLocation} [location]
-   *   The location where the interaction occurred.
-   *   Required when sap is "smartbar".
-   * @property {WindowMode} [windowMode]
-   *   The window mode: classic, private, or smartwindow.
-   */
-
-  /**
-   * @typedef {object} AdditionalActionDetails
-   * @property {string} provider
-   *   The name of the `UrlbarProvider` that provided the selected result.
-   * @property {number} selIndex
-   *   The index of the selected result.
-   */
-
-  /**
-   * @typedef {ActionDetails & AdditionalActionDetails} InternalActionDetails
-   */
-
-  /**
-   * Record an engagement telemetry event.
-   * When the user picks a result from a search through the mouse or keyboard,
-   * an engagement event is recorded. If instead the user abandons a search, by
-   * blurring the input field, an abandonment event is recorded.
-   *
-   * On return, `details.isSessionOngoing` will be set to true if the engagement
-   * did not end the search session. Not all engagements end the session. The
-   * session remains ongoing when certain commands are picked (like dismissal)
-   * and results that enter search mode are picked.
-   *
-   * @param {?event} event
-   *   A DOM event. Note: event can be null, that usually happens for paste&go
-   *   or drop&go. If there's no _startEventInfo this is a no-op.
-   * @param {ActionDetails} details
-   */
-  record(event, details) {
-    // Prevent re-entering `record()`. This can happen because
-    // `#internalRecord()` will notify an engagement to the provider, that may
-    // execute an action blurring the input field. Then both an engagement
-    // and an abandonment would be recorded for the same session.
-    // Nulling out `_startEventInfo` doesn't save us in this case, because it
-    // happens after `#internalRecord()`, and `isSessionOngoing` must be
-    // calculated inside it.
-    if (this.#handlingRecord) {
-      return;
-    }
-
-    // This should never throw, or it may break the urlbar.
-    try {
-      this.#handlingRecord = true;
-      this.#internalRecord(event, details);
-    } catch (ex) {
-      console.error("Could not record event: ", ex);
-    } finally {
-      this.#handlingRecord = false;
-
-      // Reset the start event info except for engagements that do not end the
-      // search session. In that case, the view stays open and further
-      // engagements are possible and should be recorded when they occur.
-      // (`details.isSessionOngoing` is not a param; rather, it's set by
-      // `#internalRecord()`.)
-      if (!details.isSessionOngoing) {
-        this._startEventInfo = null;
-      }
-    }
-  }
-
-  /**
-   * Internal record method, see the record function. Builds the engagement the
-   * same way the content-side collector does, then records it through the shared
-   * `recordFromChild()`; the only in-process difference is that exposures are
-   * resolved here from the parent's own queue rather than shipped.
-   *
-   * @param {Event} event
-   * @param {ActionDetails} details
-   */
-  #internalRecord(event, details) {
-    let snapshot = lazy.UrlbarTelemetryUtils.collectSnapshot(
-      event,
-      details,
-      this._startEventInfo
-    );
-    if (!snapshot) {
-      return;
-    }
-
-    // `details.isSessionOngoing` was set by collectSnapshot() above.
-    let engagementData = this.#engagementData;
-    let { built, previousSearchWords } =
-      lazy.UrlbarTelemetryUtils.buildRecordedEngagement(
-        snapshot,
-        engagementData,
-        this.#smartbarData,
-        this.#previousSearchWordsSet
-      );
-    this.#previousSearchWordsSet = previousSearchWords;
-
-    let disableBuilt = engagementData.visibleResults.some(
-      r => r.providerName == "UrlbarProviderQuickSuggest"
-    )
-      ? lazy.UrlbarTelemetryUtils.buildRecordedDisableCandidate(
-          snapshot,
-          engagementData,
-          this.#smartbarData,
-          this.#previousSearchWordsSet
-        )
-      : null;
-
-    let { queryContext } = this._controller._lastQueryContextWrapper || {};
-    let exposures = details.isSessionOngoing
-      ? null
-      : this.#resolveExposureList(queryContext, engagementData.visibleResults);
-
-    this.recordFromChild({
-      built,
-      disableBuilt,
-      method: snapshot.method,
-      searchSource: snapshot.internalDetails.searchSource,
-      internalDetails: snapshot.internalDetails,
-      exposures,
-      visibleResults: engagementData.visibleResults,
-    });
-  }
-
-  /**
-   * Converts a search source string to a sap string.
-   * Both are the same concept but they have slightly different values.
-   * The sap string is used in urlbar.* telemetry.
-   *
-   * @see {BrowserSearchTelemetry.KNOWN_SEARCH_SOURCES} For an overview
-   * of the available values of search source and which telemetry uses it.
-   *
-   * @param {string} searchSource
-   *   The search source string to convert.
-   * @returns {null|"urlbar"|"newtab_searchbar"|"searchbar"|"smartbar"|"handoff"|"urlbar_newtab"|"urlbar_addonpage"}
-   *   The sap value for urlbar.* telemetry or null if the browser window
-   *   already started closing. In that case, no telemetry should be recorded.
-   */
-  #searchSourceToSap(searchSource) {
-    if (searchSource === "urlbar_handoff") {
-      return "handoff";
-    }
-    // TODO (bug 2024630): Ideally, we would not add every new SAP here.
-    if (searchSource === "searchbar") {
-      return "searchbar";
-    }
-    if (searchSource === "newtab_searchbar") {
-      return "newtab_searchbar";
-    }
-    if (searchSource === "smartbar") {
-      return "smartbar";
-    }
-    let browserWindow = this._controller.browserWindow;
-    if (browserWindow.closed) {
-      // If the browser window has already started closing, then we bail-out.
-      // We would rather return no telemetry than have telemetry with an
-      // incorrect SAP. Generally, this should only happen in tests, since
-      // the timing would need to be very close for the code not to have got
-      // here before the user started closing the window.
-      return null;
-    }
-    if (browserWindow.isBlankPageURL(browserWindow.gBrowser.currentURI.spec)) {
-      return "urlbar_newtab";
-    }
-    if (lazy.ExtensionUtils.isExtensionUrl(browserWindow.gBrowser.currentURI)) {
-      return "urlbar_addonpage";
-    }
-    return "urlbar";
-  }
-
-  /**
-   * The input/view state the engagement-telemetry recording needs. Read from
-   * the live input/view: only the direct path and the parent-side bounce/disable
-   * recording reach this getter, and both have the live objects. (Message-path
-   * engagement builds its event content-side, so nothing is injected here.)
-   *
-   * @type {{searchMode: object, visibleResults: UrlbarResult[], viewIsOpen: boolean, searchSource: string}}
-   */
-  get #engagementData() {
-    return lazy.UrlbarTelemetryUtils.engagementData(
-      this._controller.input,
-      this._controller.view
-    );
-  }
-
-  /**
-   * The smartbar-only telemetry fields, from the live input.
-   *
-   * @type {{chatId: string, intent: string, model: string}}
-   */
-  get #smartbarData() {
-    return lazy.UrlbarTelemetryUtils.smartbarData(this._controller.input);
-  }
-
-  /**
-   * Records an engagement a message-path child collector built and shipped via
-   * `RecordEngagement`. The child already built the Glean event; the parent
-   * fills the fields that need parent-only services and makes the `Glean` call,
-   * records the shipped exposures, and runs the parent-side provider steps
-   * (disable-tracking and `notifyEngagementChange`) from the shipped result.
-   *
-   * @param {object} data
-   *   The deserialized `recordedEngagementToWire()` payload.
-   * @param {?{metric: string, eventInfo: object}} data.built
-   *   The built Glean event (metric + partial event), or null.
-   * @param {?object} data.disableBuilt
-   *   The built disable-suggest candidate event when a Suggest result showed, or
-   *   null.
-   * @param {"engagement"|"abandonment"} data.method
-   *   The engagement method.
-   * @param {string} data.searchSource
-   *   The search source.
-   * @param {object} data.internalDetails
-   *   The interaction details; `event` and `element` are null on the message
-   *   path.
-   * @param {?object[]} data.exposures
-   *   The resolved exposure list, or null when the session stays open.
-   * @param {?UrlbarResult[]} data.visibleResults
-   *   The results shown at engagement, for the provider impression/abandonment
-   *   hooks (the parent's own view has none on the message path).
-   */
-  recordFromChild({
-    built,
-    disableBuilt,
-    method,
-    searchSource,
-    internalDetails,
-    exposures,
-    visibleResults,
-  }) {
-    try {
-      let { queryContext } = this._controller._lastQueryContextWrapper || {};
-      if (!queryContext) {
-        // start() caches one for every session, so this means a caller ended a
-        // session it never started.
-        console.error(`Recording a ${method} with no query context`);
-      }
-      let sap = this.#searchSourceToSap(searchSource);
-
-      if (built && sap) {
-        this.#fillAndRecord(built, sap);
-      }
-
-      if (sap && exposures?.length) {
-        this.#recordExposureList(exposures, sap);
-      }
-
-      // Start tracking for a disable event if a Suggest result showed during
-      // this engagement or abandonment (the candidate was built content-side).
-      if (disableBuilt) {
-        this.startTrackingDisableSuggest(disableBuilt, searchSource);
-      }
-
-      this._controller.manager.notifyEngagementChange(
-        method,
-        queryContext,
-        internalDetails,
-        this._controller,
-        visibleResults
-      );
-    } catch (ex) {
-      console.error("Could not record engagement: ", ex);
-    }
-  }
-
-  /**
-   * Fills the fields a built Glean event needs from parent-only services and
-   * records it. Shared by the engagement/abandonment recorder, the disable and
-   * bounce recorders, and the message-path bounce trigger.
-   *
-   * @param {{metric: string, eventInfo: object}} built
-   *   The built event from `UrlbarTelemetryUtils.buildEventInfo()`.
-   * @param {string} sap
-   *   The already-resolved search access point.
-   */
-  #fillAndRecord(built, sap) {
-    let { metric, eventInfo } = built;
-    eventInfo.sap = sap;
-    eventInfo.search_engine_default_id =
-      lazy.SearchService.defaultEngine.telemetryId;
-    if (metric === "engagement" || metric === "abandonment") {
-      eventInfo.available_semantic_sources =
-        this.#getAvailableSemanticSources().join();
-    }
-    lazy.logger.info(`${metric} event:`, eventInfo);
-    Glean.urlbar[metric].record(eventInfo);
-
-    if (metric === "engagement" && eventInfo.search_mode) {
-      this.#maybeRecordSearchModeUrlLikeQuery();
-    }
-  }
-
-  /**
-   * Records the `urlbar.searchmode.url_like_query` rate for a search-mode
-   * engagement. The denominator counts engagements whose heuristic result is a
-   * search result -- the only case where changing the behavior to navigate
-   * instead of search could take effect -- and the numerator counts those whose
-   * typed string parses as a URL per URIFixup. Local search modes have no search
-   * heuristic result and are therefore excluded.
-   */
-  #maybeRecordSearchModeUrlLikeQuery() {
-    let { queryContext } = this._controller._lastQueryContextWrapper || {};
-    let heuristicResult = queryContext?.heuristicResult;
-    if (
-      !heuristicResult?.heuristic ||
-      heuristicResult.type !== lazy.UrlbarShared.RESULT_TYPE.SEARCH
-    ) {
-      return;
-    }
-    Glean.urlbarSearchmode.urlLikeQuery.addToDenominator(1);
-    let { fixupInfo } = queryContext;
-    if (fixupInfo?.href && !fixupInfo.isSearch) {
-      Glean.urlbarSearchmode.urlLikeQuery.addToNumerator(1);
-    }
-  }
-
-  /**
-   * Records the relevant telemetry information for the given parameters.
-   *
-   * @param {"abandonment" | "engagement" | "disable" | "bounce"} method
-   * @param {{interactionType: any, searchString: string }} startEventInfo
-   * @param {object} details
-   * @param {string} details.action
-   *   The type of action that caused this event. This may be recorded in the
-   *   engagement_type field of the event.
-   * @param {number} details.numWords
-   *   The length of words used for the search.
-   * @param {number} details.numChars
-   *   The length of string used for the search. It includes whitespaces.
-   * @param {string} details.provider
-   *   The name of the `UrlbarProvider` that provided the selected result.
-   * @param {string[]} details.searchWords
-   *   The search words entered, used to determine if the search has been refined.
-   * @param {string} details.searchSource
-   *   The source of the search event.
-   * @param {object} details.searchMode
-   *   The searchMode object to record.
-   * @param {number} details.selIndex
-   *   The index of the selected result.
-   * @param {UrlbarResult[]} details.visibleResults
-   *   The results shown when the engagement was captured. Passed in (rather than
-   *   read fresh here) so a deferred recording indexes `selIndex` into the same
-   *   results it was captured against.
-   * @param {string} details.selType
-   *   The Type of the selected element, undefined for "blur".
-   *   One of "unknown", "autofill", "visiturl", "bookmark", "help", "history",
-   *   "keyword", "searchengine", "searchsuggestion", "switchtab", "remotetab",
-   *   "extension", "oneoff", "dismiss".
-   * @param {string|null} [details.pickedActionKey]
-   *   The `data-action` of the action button the user picked, when selType is
-   *   "action". Used to disambiguate which action was picked in the global
-   *   actions row, which can contain multiple action buttons.
-   * @param {number} [details.viewTime]
-   *   The length of the view time in milliseconds.
-   * @param {SapLocation} [details.location]
-   *   The location where the interaction occurred.
-   *   Required when sap is "smartbar".
-   * @param {WindowMode} [details.windowMode]
-   *   The window mode: classic, private, or smartwindow.
-   * @param {string} [details.chatId]
-   *   UUID for this smart window session. Unique identifier for each chat
-   *   conversation. Only set when sap is `smartbar`.
-   * @param {string} [details.intent]
-   *   The detected intent for the input. Only set when sap is `smartbar`.
-   * @param {string} [details.model]
-   *   Model selected by the user. Only set when sap is `smartbar`.
-   * @param {?string} [details.engagementSap]
-   *   The search access point. The address bar's `urlbar`, `urlbar_newtab` and
-   *   `urlbar_addonpage` depend on the page loaded at the time the search was
-   *   made. The engagement itself loads a new page, so a recording deferred
-   *   past it passes the sap resolved when the engagement happened. A recording
-   *   made at engagement time omits it, so the sap resolves from `searchSource`
-   *   here.
-   */
-  #recordSearchEngagementTelemetry(
-    method,
-    startEventInfo,
-    {
-      action,
-      numWords,
-      numChars,
-      provider,
-      searchWords,
-      searchSource,
-      searchMode,
-      selIndex,
-      visibleResults,
-      selType,
-      pickedActionKey = null,
-      viewTime = 0,
-      location = null,
-      chatId = "",
-      intent = "",
-      model = "",
-      windowMode,
-      engagementSap,
-    }
-  ) {
-    let sap = engagementSap ?? this.#searchSourceToSap(searchSource);
-    if (!sap) {
-      return;
-    }
-    let engagementData = this.#engagementData;
-    // The extra_key `location` is optional, but required for the smartbar.
-    // TODO (bug 2024631): Support location for all SAPs.
-    if (this._controller.sapName === "smartbar" && !location) {
-      throw new Error(
-        "Telemetry extra_key `location` is required for smartbar"
-      );
-    }
-    searchMode = searchMode ?? engagementData.searchMode;
-
-    // Distinguish user typed search strings from persisted search terms. The
-    // "refined" check compares against the previous session's search words, so
-    // thread that state through and store what comes back.
-    let { interaction, previousSearchWords } =
-      lazy.UrlbarTelemetryUtils.getInteractionType(
-        method,
-        startEventInfo,
-        searchSource,
-        searchWords,
-        searchMode,
-        this.#previousSearchWordsSet
-      );
-    this.#previousSearchWordsSet = previousSearchWords;
-
-    let built = lazy.UrlbarTelemetryUtils.buildEventInfo({
-      method,
-      action,
-      interaction,
-      numChars,
-      numWords,
-      provider,
-      searchSource,
-      searchMode,
-      selIndex,
-      visibleResults,
-      viewIsOpen: engagementData.viewIsOpen,
-      selType,
-      pickedActionKey,
-      viewTime,
-      location,
-      chatId,
-      intent,
-      model,
-      windowMode,
-    });
-    if (built) {
-      this.#fillAndRecord(built, sap);
-    }
-  }
-
-  /**
-   * Returns Smart Window telemetry data for SAP `smartbar`.
-   *
-   * @param {string} searchSource
-   *   The search source identifier.
-   * @returns {{ chatId: string, intent: string, model: string } | null}
-   *   Telemetry for the smartbar.
-   */
-  #getOptionalSmartbarTelemetry(searchSource) {
-    const isSmartbar = this.#searchSourceToSap(searchSource) === "smartbar";
-    if (!isSmartbar) {
-      return null;
-    }
-    return this.#smartbarData;
-  }
-
-  /**
-   * Retrieves available semantic search sources.
-   * Ensure it is the provider initializing the semantic manager, since it
-   * provides the right configuration for the singleton.
-   *
-   * @returns {Array<string>} Array of found sources, will contain just "none"
-   *   if no sources were found.
-   */
-  #getAvailableSemanticSources() {
-    let sources = [];
-    try {
-      const semanticManager =
-        lazy.UrlbarProviderSemanticHistorySearch.semanticManager;
-      const isSmartbar = this._controller.sapName === "smartbar";
-      if (
-        isSmartbar
-          ? semanticManager.isEnabledForSmartWindow
-          : semanticManager.canUseSemanticSearch
-      ) {
-        sources.push("history");
-      }
-    } catch (e) {
-      lazy.logger.error("Error getting the semantic manager:", e);
-    }
-    if (!sources.length) {
-      sources.push("none");
-    }
-    return sources;
-  }
-
-  /**
-   * Resolves the queued exposures to their recordable form (computing the
-   * terminal flag against the live results and query context) and clears the
-   * queues. `recordFromChild()` records the returned list, so the direct and
-   * message paths record exposures the same way.
-   *
-   * @param {UrlbarQueryContext} queryContext
-   *   The query the exposures belong to.
-   * @param {UrlbarResult[]} visibleResults
-   *   The results shown at session end.
-   * @returns {Array<{resultType: string, keyword: ?string, terminal: boolean}>}
-   *   The resolved exposures (empty when none were queued).
-   */
-  #resolveExposureList(queryContext, visibleResults) {
-    let exposures = this.#exposures;
-    this.#exposures = [];
-    this.#tentativeExposures = [];
-    return exposures.map(({ weakResult, resultType, keyword }) => {
-      let result = weakResult.get();
-      let terminal = false;
-      if (result) {
-        this.#exposureResults.delete(result);
-        terminal = lazy.UrlbarTelemetryUtils.exposureTerminal(
-          result,
-          queryContext,
-          visibleResults
-        );
-      }
-      return { resultType, keyword, terminal };
-    });
-  }
-
-  /**
-   * Records the `exposure` Glean event (and any `keyword_exposure` events and
-   * the `urlbar-keyword-exposure` ping) from a resolved exposure list. The
-   * parent-side recording half of exposure telemetry; fed either by
-   * `#recordExposures()` on the direct path or by the list a child collector
-   * ships on the message path.
-   *
-   * @param {Array<{resultType: string, keyword: ?string, terminal: boolean}>} list
-   *   The resolved exposures.
-   * @param {string} sap
-   *   The search access point.
-   */
-  #recordExposureList(list, sap) {
-    let terminalByType = new Map();
-    let keywordExposureRecorded = false;
-    for (let { resultType, keyword, terminal } of list) {
-      terminalByType.set(resultType, terminal);
-
-      // Record the `keyword_exposure` event if there's a keyword.
-      if (keyword) {
-        let data = {
-          keyword,
-          terminal: terminal.toString(),
-          result: resultType,
-          sap,
-        };
-        lazy.logger.debug("Recording keyword_exposure event", data);
-        Glean.urlbar.keywordExposure.record(data);
-        keywordExposureRecorded = true;
-      }
-    }
-
-    // Record the `exposure` event.
-    let tuples = [...terminalByType].sort((a, b) => a[0].localeCompare(b[0]));
-    let exposure = {
-      results: tuples.map(t => t[0]).join(","),
-      terminal: tuples.map(t => t[1]).join(","),
-      sap,
-    };
-    lazy.logger.debug("Recording exposure event", exposure);
-    Glean.urlbar.exposure.record(exposure);
-
-    // Submit the `urlbar-keyword-exposure` ping if any keyword exposure events
-    // were recorded above.
-    if (keywordExposureRecorded) {
-      GleanPings.urlbarKeywordExposure.submit();
-    }
-  }
-
-  /**
-   * Registers an exposure for a result in the current urlbar session, if the
-   * result should record exposure telemetry. All exposures that are added
-   * during a session are recorded in the `exposure` event at the end of the
-   * session. If keyword exposures are enabled, they will be recorded in the
-   * `urlbar-keyword-exposure` ping at the end of the session as well. Exposures
-   * are cleared at the end of each session and do not carry over.
-   *
-   * @param {UrlbarResult} result An exposure will be added for this result if
-   *        exposures are enabled for its result type.
-   * @param {UrlbarQueryContext} queryContext The query context associated with
-   *        the result.
-   */
-  addExposure(result, queryContext) {
-    if (result.exposureTelemetry) {
-      this.#addExposureInternal(result, queryContext);
-    }
-  }
-
-  /**
-   * Registers a tentative exposure for a result in the current urlbar session.
-   * Exposures that remain tentative at the end of the session are discarded and
-   * are not recorded in the exposure event.
-   *
-   * @param {UrlbarResult} result A tentative exposure will be added for this
-   *        result if exposures are enabled for its result type.
-   * @param {UrlbarQueryContext} queryContext The query context associated with
-   *        the result.
-   */
-  addTentativeExposure(result, queryContext) {
-    if (result.exposureTelemetry) {
-      this.#tentativeExposures.push({
-        weakResult: Cu.getWeakReference(result),
-        weakQueryContext: Cu.getWeakReference(queryContext),
-      });
-    }
-  }
-
-  /**
-   * Converts all tentative exposures that were added and not yet discarded
-   * during the current urlbar session into actual exposures that will be
-   * recorded at the end of the session.
-   */
-  acceptTentativeExposures() {
-    if (this.#tentativeExposures.length) {
-      for (let { weakResult, weakQueryContext } of this.#tentativeExposures) {
-        let result = weakResult.get();
-        let queryContext = weakQueryContext.get();
-        if (result && queryContext) {
-          this.#addExposureInternal(result, queryContext);
-        }
-      }
-      this.#tentativeExposures = [];
-    }
-  }
-
-  /**
-   * Discards all tentative exposures that were added and not yet accepted
-   * during the current urlbar session.
-   */
-  discardTentativeExposures() {
-    if (this.#tentativeExposures.length) {
-      this.#tentativeExposures = [];
-    }
-  }
-
-  #addExposureInternal(result, queryContext) {
-    // If we haven't added an exposure for this result, add it now. The view can
-    // add exposures for the same results again and again due to the nature of
-    // its update process, but we should record at most one exposure per result.
-    if (!this.#exposureResults.has(result)) {
-      this.#exposureResults.add(result);
-      let { resultType, keyword } = lazy.UrlbarTelemetryUtils.exposureEntry(
-        result,
-        queryContext
-      );
-      this.#exposures.push({
-        resultType,
-        keyword,
-        weakResult: Cu.getWeakReference(result),
-      });
-    }
-  }
-
-  /**
-   * Resets the currently tracked user-generated event that was registered via
-   * start(), so it won't be recorded.  If there's no tracked event, this is a
-   * no-op.
-   */
-  discard() {
-    if (this._startEventInfo) {
-      this._startEventInfo = null;
-    }
-  }
-
-  /**
-   * Reset the internal state. This function is used for only when testing.
-   */
-  reset() {
-    this.#previousSearchWordsSet = null;
-    this._lastSearchDetailsForDisableSuggestTracking = null;
-  }
-
-  /**
-   * Prefs to record in telemetry.
-   *
-   * If a pref is a `fallbackPref` for a Nimbus variable, list the variable
-   * instead of the pref. That way, the metric will record the variable value
-   * when the variable is defined and the pref value otherwise.
-   */
-  #PING_PREFS = {
-    maxRichResults: Glean.urlbar.prefMaxResults,
-    quickSuggestOnlineAvailable: Glean.urlbar.prefSuggestOnlineAvailable,
-    "quicksuggest.online.enabled": Glean.urlbar.prefSuggestOnlineEnabled,
-    "suggest.quicksuggest.all": Glean.urlbar.prefSuggestAll,
-    "suggest.quicksuggest.sponsored": Glean.urlbar.prefSuggestSponsored,
-    "suggest.topsites": Glean.urlbar.prefSuggestTopsites,
-  };
-
-  #readPingPrefs() {
-    for (const p of Object.keys(this.#PING_PREFS)) {
-      this.#recordPref(p);
-    }
-  }
-
-  #recordPref(pref) {
-    const metric = this.#PING_PREFS[pref];
-    if (metric) {
-      metric.set(lazy.UrlbarPrefs.get(pref));
-    }
-
-    switch (pref) {
-      case "suggest.quicksuggest.all":
-      case "suggest.quicksuggest.sponsored":
-      case "quicksuggest.enabled":
-        if (!lazy.UrlbarPrefs.get(pref)) {
-          this.handleDisableSuggest();
-        }
-        break;
-    }
-  }
-
-  onPrefChanged(pref) {
-    this.#recordPref(pref);
-  }
-
-  onNimbusChanged(variable) {
-    this.#recordPref(variable);
-  }
-
-  // Used to avoid re-entering `record()`.
-  #handlingRecord = false;
-
-  #previousSearchWordsSet = null;
-
-  // These properties are used to record exposure telemetry. For general info on
-  // exposures, see [1]. For keyword exposures, see [2] and [3]. Here's a
-  // summary of how a result flows through the exposure telemetry code path:
-  //
-  // 1. The view makes the result's row visible and calls `addExposure()` for
-  //    it. (Or, if the result is a hidden exposure, the view would have made
-  //    its row visible.)
-  // 2. If exposure telemetry should be recorded for the result, we push its
-  //    telemetry type and some other data onto `#exposures`. If keyword
-  //    exposures are enabled, we also include the search string in the data. We
-  //    use `#exposureResults` to efficiently make sure we add at most one
-  //    exposure per result to `#exposures`.
-  // 3. At the end of a session, we record a single `exposure` event that
-  //    includes all unique telemetry types in the `#exposures` data. We also
-  //    record one `keyword_exposure` event per search string in the data, with
-  //    each search string recorded as the `keyword` for that exposure. We clear
-  //    `#exposures` so that the data does not carry over into the next session.
-  //
-  // `#tentativeExposures` supports hidden exposures and is necessary due to how
-  // the view updates itself. When the view creates a row for a normal result,
-  // the row can start out hidden, and it's only unhidden if the query finishes
-  // without being canceled. When the view encounters a hidden-exposure result,
-  // it doesn't actually create a row for it, but if the hypothetical row would
-  // have started out visible, the view will call `addExposure()`. If the
-  // hypothetical row would have started out hidden, the view will call
-  // `addTentativeExposure()` and we'll add the result to `#tentativeExposures`.
-  // Once the query finishes and the view unhides its rows, it will call
-  // `acceptTentativeExposures()`, finally registering exposures for all such
-  // hidden-exposure results in the query. If instead the query is canceled, the
-  // view will remove its hidden rows and call `discardTentativeExposures()`.
-  //
-  // [1] https://dictionary.telemetry.mozilla.org/apps/firefox_desktop/metrics/urlbar_exposure
-  // [2] https://dictionary.telemetry.mozilla.org/apps/firefox_desktop/pings/urlbar-keyword-exposure
-  // [3] https://dictionary.telemetry.mozilla.org/apps/firefox_desktop/metrics/urlbar_keyword_exposure
-  #exposures = [];
-  #tentativeExposures = [];
-  #exposureResults = new WeakSet();
-
-  /**
-   * Start tracking a potential disable suggest event after the user has seen a
-   * suggest result. The candidate event is built content-side at engagement
-   * time, so the deferred recording needs neither the DOM event nor an
-   * in-process input.
-   *
-   * @param {{metric: string, eventInfo: object}} built
-   *   The built disable event from `buildRecordedDisableCandidate()`.
-   * @param {string} searchSource
-   *   The search source, resolved to a sap when the event is recorded.
-   */
-  startTrackingDisableSuggest(built, searchSource) {
-    this._lastSearchDetailsForDisableSuggestTracking = {
-      // The time when a user interacts a suggest result, either through
-      // an engagement or an abandonment.
-      interactionTime: this.getCurrentTime(),
-      built,
-      searchSource,
-    };
-  }
-
-  handleDisableSuggest() {
-    let state = this._lastSearchDetailsForDisableSuggestTracking;
-    this._lastSearchDetailsForDisableSuggestTracking = null;
-    if (
-      !state ||
-      this.getCurrentTime() - state.interactionTime >
-        lazy.UrlbarPrefs.get("events.disableSuggest.maxSecondsFromLastSearch") *
-          1000
-    ) {
-      return;
-    }
-
-    let sap = this.#searchSourceToSap(state.searchSource);
-    if (sap) {
-      this.#fillAndRecord(state.built, sap);
-    }
-  }
-
-  getCurrentTime() {
-    return ChromeUtils.now();
-  }
-
-  /**
-   * Start tracking a potential bounce event after the user has engaged
-   * with a URL bar result. The direct path's counterpart to
-   * `startTrackingBuiltBounce()`, which takes an event a child collector has
-   * already built.
-   *
-   * @param {?number} browserId
-   *   The stable browser id of the tab the engagement happened in, or null when
-   *   the input has no chrome window to read one from.
-   * @param {event} event
-   *   A DOM event.
-   * @param {ActionDetails} details
-   *   An object describing interaction details.
-   */
-  async startTrackingBounceEvent(browserId, event, details) {
-    let snapshot = lazy.UrlbarTelemetryUtils.collectBounceSnapshot(
-      event,
-      details,
-      this._startEventInfo,
-      this.#engagementData.visibleResults
-    );
-    let sap = snapshot && this.#searchSourceToSap(snapshot.searchSource);
-    await this.#startTrackingBounce(browserId, viewTime =>
-      this.#recordBounce(snapshot, viewTime, sap)
-    );
-  }
-
-  /**
-   * Tracks a potential bounce a message-path child collector built. The
-   * collector builds the event at engagement time, since its page can be gone
-   * by the time the bounce triggers: the New Tab search bar navigates the very
-   * tab it lives in, and the trigger then reaches us through a chrome window
-   * input.
-   *
-   * @param {BuiltBounce} payload
-   *   The bounce the child collector built.
-   */
-  async startTrackingBuiltBounce(payload) {
-    let { built, searchSource, browserId } = payload;
-    let sap = this.#searchSourceToSap(searchSource);
-    if (!sap) {
-      return;
-    }
-    await this.#startTrackingBounce(browserId, viewTime => {
-      // view_time is only known now, once Interactions has reported it.
-      built.eventInfo.view_time = (viewTime / 1000).toString();
-      this.#fillAndRecord(built, sap);
-    });
-  }
-
-  /**
-   * Tracks a bounce for the tab the engagement happened in, first triggering
-   * any bounce already tracked for that tab: another engagement there could
-   * itself be a bounce.
-   *
-   * @param {?number} browserId
-   *   The stable browser id of the tab the engagement happened in, or null when
-   *   the input has no chrome window to read one from. The tab is then the one
-   *   hosting the input.
-   * @param {(viewTime: number) => void} record
-   *   Records the bounce, given the view time in milliseconds.
-   */
-  async #startTrackingBounce(browserId, record) {
-    let browser = this._controller.resolveTargetBrowser(browserId);
-    if (!browser) {
-      return;
-    }
-    if (gTrackedBounces.has(browser)) {
-      await handleBounceEventTrigger(browser);
-    }
-    gTrackedBounces.set(browser, { startTime: Date.now(), record });
-  }
-
-  /**
-   * Records a bounce telemetry event from a bounce snapshot, the direct path's
-   * recording half.
-   *
-   * @param {?object} snapshot
-   *   The bounce snapshot from `UrlbarTelemetryUtils.collectBounceSnapshot()`.
-   * @param {number} viewTime
-   *   The time spent on the tab before navigating away, in milliseconds.
-   * @param {?string} sap
-   *   The sap resolved when the engagement happened, or null when it couldn't
-   *   be. A bounce never resolves its own, so it goes unrecorded then.
-   */
-  #recordBounce(snapshot, viewTime, sap) {
-    if (!snapshot || !sap) {
-      return;
-    }
-
-    this.#recordSearchEngagementTelemetry("bounce", snapshot.startEventInfo, {
-      engagementSap: sap,
-      action: snapshot.action,
-      numChars: snapshot.numChars,
-      numWords: snapshot.numWords,
-      searchWords: snapshot.searchWords,
-      provider: snapshot.provider,
-      searchSource: snapshot.searchSource,
-      searchMode: snapshot.searchMode,
-      selIndex: snapshot.selIndex,
-      visibleResults: snapshot.visibleResults,
-      selType: snapshot.selType,
-      viewTime: viewTime / 1000,
-      location: snapshot.location,
-      windowMode: snapshot.windowMode,
-      ...this.#getOptionalSmartbarTelemetry(snapshot.searchSource),
-    });
-  }
-}

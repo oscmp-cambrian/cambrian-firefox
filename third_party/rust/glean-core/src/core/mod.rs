@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, SecondsFormat};
+use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use malloc_size_of_derive::MallocSizeOf;
 use once_cell::sync::OnceCell;
 use uuid::Uuid;
 
+#[cfg(feature = "sqlite")]
+use crate::database::sqlite::MigrationResult;
 use crate::database::Database;
 use crate::debug::DebugOptions;
 use crate::error::ClientIdFileError;
@@ -30,10 +32,12 @@ use crate::ping::PingMaker;
 use crate::session::{self, EventSessionContext, SessionManager, SessionMode, SessionState};
 use crate::storage::{StorageManager, INTERNAL_STORAGE};
 use crate::upload::{PingUploadManager, PingUploadTask, UploadResult, UploadTaskAction};
+#[cfg(feature = "sqlite")]
+use crate::util::truncate_string_at_boundary;
 use crate::util::{local_now_with_offset, sanitize_application_id};
 use crate::{
     scheduler, system, AttributionMetrics, CommonMetricData, DistributionMetrics, ErrorKind,
-    InternalConfiguration, Lifetime, PingRateLimit, Result, DEFAULT_MAX_EVENTS,
+    ExternalBackup, InternalConfiguration, Lifetime, PingRateLimit, Result, DEFAULT_MAX_EVENTS,
     GLEAN_SCHEMA_VERSION, GLEAN_VERSION, KNOWN_CLIENT_ID,
 };
 
@@ -145,8 +149,10 @@ where
 ///     session_mode: glean_core::SessionMode::Auto,
 ///     session_sample_rate: 1.0,
 ///     session_inactivity_timeout_ms: 1_800_000,
+///     events_ping_acceleration_factor: None,
+///     enable_store_submitted_pings: false,
 /// };
-/// let mut glean = Glean::new(cfg).unwrap();
+/// let mut glean = Glean::new(cfg, None).unwrap();
 /// let ping = PingType::new("sample", true, false, true, true, true, vec![], vec![], true, vec![]);
 /// glean.register_ping_type(&ping);
 ///
@@ -194,6 +200,9 @@ pub struct Glean {
     pub(crate) ping_schedule: HashMap<String, Vec<String>>,
     #[ignore_malloc_size_of = "TODO: Expose session memory allocations (bug 2043355)"]
     pub(crate) session_manager: SessionManager,
+    events_ping_acceleration_factor: Option<usize>,
+    pub(crate) store_submitted_pings_enabled: bool,
+    backup: Option<Box<dyn ExternalBackup>>,
 }
 
 impl Glean {
@@ -274,6 +283,11 @@ impl Glean {
                 cfg.session_sample_rate,
                 std::time::Duration::from_millis(cfg.session_inactivity_timeout_ms),
             ),
+            events_ping_acceleration_factor: cfg
+                .events_ping_acceleration_factor
+                .map(|x| x as usize),
+            store_submitted_pings_enabled: cfg.enable_store_submitted_pings,
+            backup: None,
         };
 
         // Ensuring these pings are registered.
@@ -292,8 +306,12 @@ impl Glean {
     /// This will create the necessary directories and files in
     /// [`cfg.data_path`](InternalConfiguration::data_path). This will also initialize
     /// the core metrics.
-    pub fn new(cfg: InternalConfiguration) -> Result<Self> {
+    pub fn new(
+        cfg: InternalConfiguration,
+        backup: Option<Box<dyn ExternalBackup>>,
+    ) -> Result<Self> {
         let mut glean = Self::new_for_subprocess(&cfg, false)?;
+        glean.backup = backup;
 
         // Creating the data store creates the necessary path as well.
         // If that fails we bail out and don't initialize further.
@@ -306,6 +324,33 @@ impl Glean {
             ping_lifetime_threshold,
             ping_lifetime_max_time,
         )?);
+
+        #[cfg(feature = "sqlite")]
+        if let Some(state) = glean.data_store.as_mut().unwrap().migration_state.take() {
+            glean
+                .database_metrics
+                .migrated_metrics
+                .add_sync(&glean, state.migrated_metrics);
+            glean
+                .database_metrics
+                .metrics_in_sqlite
+                .add_sync(&glean, state.metrics_in_sql);
+            glean
+                .database_metrics
+                .failed_metrics
+                .add_sync(&glean, state.failed_metrics);
+
+            let duration_ns = state.duration.as_nanos().try_into().unwrap_or(u64::MAX);
+            glean
+                .database_metrics
+                .migration_duration
+                .accumulate_raw_samples_nanos_sync(&glean, &[duration_ns]);
+        }
+
+        #[cfg(feature = "sqlite")]
+        if glean.data_store.as_mut().unwrap().migration_error == MigrationResult::Error {
+            glean.database_metrics.migration_error.add_sync(&glean, 1);
+        }
 
         glean.restore_session_state_from_storage();
 
@@ -369,7 +414,7 @@ impl Glean {
 
         {
             let data_store = glean.data_store.as_ref().unwrap();
-            let file_size = data_store.file_size.map(|n| n.get()).unwrap_or(0);
+            let file_size = data_store.file_size().map(|n| n.get()).unwrap_or(0);
 
             // If we have a client ID on disk, we check the database
             if let Some(stored_client_id) = stored_client_id {
@@ -478,6 +523,100 @@ impl Glean {
             }
         }
 
+        {
+            // state (j): Load the backup ID.
+            let backup_client_id = glean
+                .backup
+                .as_ref()
+                .and_then(|b| b.load("client_id".into()));
+            if let Some(backup_client_id) = backup_client_id {
+                let backup_client_id = Uuid::try_parse(&backup_client_id);
+                let client_id = glean
+                    .core_metrics
+                    .client_id
+                    .get_value(&glean, Some("glean_client_info"));
+                match backup_client_id {
+                    Err(_) => {
+                        log::trace!("Backup client_id not a parseable UUID");
+                        glean
+                            .health_metrics
+                            .backup_client_id_status
+                            .get("parse")
+                            .add_sync(&glean, 1);
+                    }
+                    Ok(backup_client_id) if backup_client_id == *KNOWN_CLIENT_ID => {
+                        log::trace!("c0ffee in backup client_id. But how?");
+                        glean
+                            .health_metrics
+                            .backup_client_id_status
+                            .get("c0ffee")
+                            .add_sync(&glean, 1);
+                    }
+                    Ok(backup_client_id) => {
+                        if let Some(client_id) = client_id {
+                            if backup_client_id == client_id {
+                                log::trace!("Backup client_id matches chosen client_id");
+                                glean
+                                    .health_metrics
+                                    .backup_client_id_status
+                                    .get("match")
+                                    .add_sync(&glean, 1);
+                            } else {
+                                log::trace!("Backup client_id mismatch with chosen client_id");
+                                glean
+                                    .health_metrics
+                                    .backup_client_id_status
+                                    .get("mismatch")
+                                    .add_sync(&glean, 1);
+                                glean.backup_client_id(client_id);
+                            }
+                        } else {
+                            // state (k): Here we go, the one case where the backup is used.
+                            log::trace!("No current client_id, but a valid backup client_id.");
+                            glean
+                                .health_metrics
+                                .backup_client_id_status
+                                .get("backup_only")
+                                .add_sync(&glean, 1);
+                            if glean
+                                .backup
+                                .as_ref()
+                                .is_some_and(|b| b.should_apply_stored_client_id())
+                            {
+                                log::trace!("Applying backup client_id.");
+                                glean
+                                    .health_metrics
+                                    .recovered_client_id
+                                    .set_from_uuid_sync(&glean, backup_client_id);
+                                glean.store_client_id_with_reporting(
+                                    backup_client_id,
+                                    "will have to hope backup keeps working.",
+                                );
+                                glean
+                                    .core_metrics
+                                    .client_id
+                                    .set_from_uuid_sync(&glean, backup_client_id);
+                            }
+                        }
+                    }
+                }
+            } else {
+                log::trace!("No backup or no backup-stored client_id.");
+                glean
+                    .health_metrics
+                    .backup_client_id_status
+                    .get("none")
+                    .add_sync(&glean, 1);
+                if let Some(client_id) = glean
+                    .core_metrics
+                    .client_id
+                    .get_value(&glean, Some("glean_client_info"))
+                {
+                    glean.backup_client_id(client_id);
+                }
+            }
+        }
+
         // Set experimentation identifier (if any)
         if let Some(experimentation_id) = &cfg.experimentation_id {
             glean
@@ -485,6 +624,8 @@ impl Glean {
                 .experimentation_id
                 .set_sync(&glean, experimentation_id.to_string());
         }
+
+        glean.set_early_metrics();
 
         // The upload enabled flag may have changed since the last run, for
         // example by the changing of a config file.
@@ -507,6 +648,9 @@ impl Glean {
                 Some(uuid) => {
                     if let Err(e) = glean.remove_stored_client_id() {
                         log::error!("Couldn't remove client ID on disk. This might lead to a resurrection of this client ID later. Error: {e}");
+                    }
+                    if let Some(backup) = glean.backup.as_ref() {
+                        backup.clear("client_id".into());
                     }
                     if uuid == *KNOWN_CLIENT_ID {
                         // Previously Glean kept the KNOWN_CLIENT_ID stored.
@@ -573,9 +717,11 @@ impl Glean {
             session_mode: SessionMode::Auto,
             session_sample_rate: 1.0,
             session_inactivity_timeout_ms: 1_800_000,
+            events_ping_acceleration_factor: None,
+            enable_store_submitted_pings: false,
         };
 
-        let mut glean = Self::new(cfg).unwrap();
+        let mut glean = Self::new(cfg, None).unwrap();
 
         // Disable all upload manager policies for testing
         glean.upload_manager = PingUploadManager::no_policy(data_path);
@@ -583,10 +729,10 @@ impl Glean {
         glean
     }
 
-    /// Destroys the database.
+    /// Close the database connection.
     ///
     /// After this Glean needs to be reinitialized.
-    pub fn destroy_db(&mut self) {
+    pub fn close_db(&mut self) {
         self.data_store = None;
     }
 
@@ -667,6 +813,19 @@ impl Glean {
         }
     }
 
+    /// Backup the client ID to ExternalBackup (if available).
+    fn backup_client_id(&self, client_id: Uuid) {
+        if let Some(backup) = self.backup.as_ref() {
+            backup.store(
+                "client_id".into(),
+                client_id
+                    .hyphenated()
+                    .encode_lower(&mut Uuid::encode_buffer())
+                    .into(),
+            )
+        }
+    }
+
     /// Initializes the core metrics managed by Glean's Rust core.
     fn initialize_core_metrics(&mut self) {
         let need_new_client_id = match self
@@ -678,24 +837,11 @@ impl Glean {
             Some(uuid) => uuid == *KNOWN_CLIENT_ID,
         };
         if need_new_client_id {
+            log::trace!("Generating new client_id");
             let new_clientid = self.core_metrics.client_id.generate_and_set_sync(self);
             self.store_client_id_with_reporting(new_clientid, "New client in database only.");
+            self.backup_client_id(new_clientid);
         }
-
-        if self
-            .core_metrics
-            .first_run_date
-            .get_value(self, "glean_client_info")
-            .is_none()
-        {
-            self.core_metrics.first_run_date.set_sync(self, None);
-            // The `first_run_date` field is generated on the very first run
-            // and persisted across upload toggling. We can assume that, the only
-            // time it is set, that's indeed our "first run".
-            self.is_first_run = true;
-        }
-
-        self.set_application_lifetime_core_metrics();
     }
 
     /// Initializes the database metrics managed by Glean's Rust core.
@@ -713,6 +859,18 @@ impl Glean {
                 .accumulate_sync(self, size.get() as i64)
         }
 
+        #[cfg(feature = "sqlite")]
+        if let Some(load_state) = self
+            .data_store
+            .as_ref()
+            .and_then(|database| database.load_state())
+        {
+            use crate::metrics::string::MAX_LENGTH_VALUE;
+            let load_state = truncate_string_at_boundary(load_state, MAX_LENGTH_VALUE);
+            self.database_metrics.load_error.set_sync(self, load_state)
+        }
+
+        #[cfg(not(feature = "sqlite"))]
         if let Some(rkv_load_state) = self
             .data_store
             .as_ref()
@@ -720,7 +878,7 @@ impl Glean {
         {
             self.database_metrics
                 .rkv_load_error
-                .set_sync(self, rkv_load_state)
+                .set_sync(self, rkv_load_state);
         }
     }
 
@@ -786,6 +944,16 @@ impl Glean {
         }
     }
 
+    /// Sets whether storing submitted pings is enabled or not.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - When true, enables storing submitted pings.
+    ///
+    pub fn set_store_submitted_pings_enabled(&mut self, enabled: bool) {
+        self.store_submitted_pings_enabled = enabled;
+    }
+
     /// Enable or disable a ping.
     ///
     /// Disabling a ping causes all data for that ping to be removed from storage
@@ -801,6 +969,10 @@ impl Glean {
                 _ = data.clear_lifetime_storage(Lifetime::User, ping.name());
                 _ = data.clear_lifetime_storage(Lifetime::Application, ping.name());
             }
+            if let Err(err) = self.event_storage().clear_for_ping(ping.name()) {
+                log::warn!("Error clearing event storage for ping: {}", err);
+            }
+
             let ping_maker = PingMaker::new();
             let disabled_pings = &[ping.name()][..];
             if let Err(err) = ping_maker.clear_pending_pings(self.get_data_path(), disabled_pings) {
@@ -906,24 +1078,58 @@ impl Glean {
         if let Err(e) = self.remove_stored_client_id() {
             log::error!("Couldn't remove client ID on disk. This might lead to a resurrection of this client ID later. Error: {e}");
         }
+        if let Some(backup) = self.backup.as_ref() {
+            backup.clear_all();
+        }
 
         // Delete all stored metrics.
         // Note that this also includes the ping sequence numbers, so it has
         // the effect of resetting those to their initial values.
         if let Some(data) = self.data_store.as_ref() {
-            _ = data.clear_lifetime_storage(Lifetime::User, "glean_internal_info");
-            _ = data.remove_single_metric(Lifetime::User, "glean_client_info", "client_id");
+            let warn_on_error = |result, msg| {
+                if let Err(e) = result {
+                    log::warn!("{msg}: {e}");
+                }
+            };
+
+            warn_on_error(
+                data.clear_lifetime_storage(Lifetime::User, INTERNAL_STORAGE),
+                "failed to clear internal storage",
+            );
+            warn_on_error(
+                data.remove_single_metric(Lifetime::User, "glean_client_info", "client_id"),
+                "failed to clear internal client info storage",
+            );
             for (ping_name, ping) in &self.ping_registry {
                 if ping.follows_collection_enabled() {
-                    _ = data.clear_ping_lifetime_storage(ping_name);
-                    _ = data.clear_lifetime_storage(Lifetime::User, ping_name);
-                    _ = data.clear_lifetime_storage(Lifetime::Application, ping_name);
+                    warn_on_error(
+                        data.clear_ping_lifetime_storage(ping_name),
+                        "failed to clear ping lifetime storage",
+                    );
+                    warn_on_error(
+                        data.clear_lifetime_storage(Lifetime::User, ping_name),
+                        "failed to clear user lifetime storage",
+                    );
+                    warn_on_error(
+                        data.clear_lifetime_storage(Lifetime::Application, ping_name),
+                        "failed to clear application lifetime storage",
+                    );
                 }
             }
         }
         if let Err(err) = self.event_data_store.clear_all() {
             log::warn!("Error clearing pending events: {}", err);
         }
+
+        // The persisted `session#*` keys were cleared with internal storage above.
+        // Reset the in-memory session state to match, so a later opt-in can't
+        // continue the pre-opt-out session. No `session_end` is recorded, since
+        // upload is being disabled.
+        self.session_manager = SessionManager::new(
+            self.session_manager.mode,
+            self.session_manager.configured_sample_rate,
+            self.session_manager.inactivity_timeout,
+        );
 
         // This does not clear the experiments store (which isn't managed by the
         // StorageEngineManager), since doing so would mean we would have to have the
@@ -974,6 +1180,17 @@ impl Glean {
             max_events as usize
         } else {
             self.max_events as usize
+        }
+    }
+
+    /// Gets the number of "events" pings to accelerate each session, plus one.
+    pub fn get_events_ping_acceleration_factor(&self) -> usize {
+        let remote_settings_config = self.remote_settings_config.lock().unwrap();
+
+        if let Some(factor) = remote_settings_config.events_ping_acceleration_factor {
+            factor
+        } else {
+            self.events_ping_acceleration_factor.unwrap_or(1)
         }
     }
 
@@ -1203,6 +1420,9 @@ impl Glean {
                 clamped
             });
 
+            remote_settings_config.events_ping_acceleration_factor =
+                cfg.events_ping_acceleration_factor;
+
             // Store the Server Knobs configuration as an ObjectMetric
             // Since RemoteSettingsConfig only contains maps with string keys and primitives,
             // serialization via the derived Serialize impl cannot fail so it is safe to unwrap.
@@ -1228,6 +1448,26 @@ impl Glean {
         }
 
         Ok(())
+    }
+
+    /// Set early metrics unconditionally.
+    ///
+    /// This covers e.g. the `first_run_date` and application lifetime metrics known at build time.
+    fn set_early_metrics(&mut self) {
+        // We set the first_run_date unconditionally nowadays
+        if self
+            .core_metrics
+            .first_run_date
+            .get_value(self, "glean_client_info")
+            .is_none()
+        {
+            self.core_metrics.first_run_date.set_sync(self, None);
+            // The `first_run_date` field is generated on the very first run
+            // and persisted across upload toggling. We can assume that, the only
+            // time it is set, that's indeed our "first run".
+            self.is_first_run = true;
+        }
+        self.set_application_lifetime_core_metrics();
     }
 
     /// Sets internally-handled application lifetime metrics.
@@ -1355,11 +1595,11 @@ impl Glean {
     /// Checks the stored value of the "dirty flag".
     pub fn is_dirty_flag_set(&self) -> bool {
         let dirty_bit_metric = self.get_dirty_bit_metric();
-        match StorageManager.snapshot_metric(
-            self.storage(),
+        match self.storage().get_metric(
+            #[cfg(not(feature = "sqlite"))]
+            self,
+            dirty_bit_metric.meta(),
             INTERNAL_STORAGE,
-            &dirty_bit_metric.meta().identifier(self),
-            dirty_bit_metric.meta().inner.lifetime,
         ) {
             Some(Metric::Boolean(b)) => b,
             _ => false,
@@ -1448,15 +1688,12 @@ impl Glean {
 
     /// Injects a `glean_timestamp` key into `extra` when event timestamps are enabled.
     ///
-    /// Takes the already-computed `timestamp_ms` so the glean_timestamp extra and
-    /// the event's main timestamp are both derived from the same clock sample.
-    fn maybe_inject_glean_timestamp(
-        &self,
-        extra: &mut std::collections::HashMap<String, String>,
-        timestamp_ms: u64,
-    ) {
+    /// Uses the wall clock, matching `EventMetric::record`. The event's main
+    /// `timestamp` stays on the monotonic clock.
+    fn maybe_inject_glean_timestamp(&self, extra: &mut std::collections::HashMap<String, String>) {
         if self.with_timestamps {
-            extra.insert("glean_timestamp".to_string(), timestamp_ms.to_string());
+            let precise_timestamp = Utc::now().timestamp_millis() as u64;
+            extra.insert("glean_timestamp".to_string(), precise_timestamp.to_string());
         }
     }
 
@@ -1484,7 +1721,7 @@ impl Glean {
             start_time.to_rfc3339_opts(SecondsFormat::Millis, true),
         );
         extra.insert("sampled_in".to_string(), sampled_in.to_string());
-        self.maybe_inject_glean_timestamp(&mut extra, timestamp);
+        self.maybe_inject_glean_timestamp(&mut extra);
         self.event_data_store.record(
             self,
             &meta.into(),
@@ -1510,7 +1747,7 @@ impl Glean {
         if let Some(r) = reason {
             extra.insert("reason".to_string(), r.to_string());
         }
-        self.maybe_inject_glean_timestamp(&mut extra, timestamp);
+        self.maybe_inject_glean_timestamp(&mut extra);
         self.event_data_store.record(
             self,
             &meta.into(),
@@ -1847,7 +2084,7 @@ impl Glean {
                 _ = data.remove_single_metric(
                     meta.inner.lifetime,
                     &meta.storage_names()[0],
-                    &meta.identifier(self),
+                    &meta.base_identifier(),
                 );
             });
         }
@@ -1856,24 +2093,34 @@ impl Glean {
     /// Updates attribution fields with new values.
     /// AttributionMetrics fields with `None` values will not overwrite older values.
     pub fn update_attribution(&self, attribution: AttributionMetrics) {
+        const MAX_ATTRIBUTION_LENGTH: usize = 512;
+
         if let Some(source) = attribution.source {
-            self.core_metrics.attribution_source.set_sync(self, source);
+            self.core_metrics
+                .attribution_source
+                .set_sync_with_max_length(self, source, MAX_ATTRIBUTION_LENGTH);
         }
         if let Some(medium) = attribution.medium {
-            self.core_metrics.attribution_medium.set_sync(self, medium);
+            self.core_metrics
+                .attribution_medium
+                .set_sync_with_max_length(self, medium, MAX_ATTRIBUTION_LENGTH);
         }
         if let Some(campaign) = attribution.campaign {
             self.core_metrics
                 .attribution_campaign
-                .set_sync(self, campaign);
+                .set_sync_with_max_length(self, campaign, MAX_ATTRIBUTION_LENGTH);
         }
         if let Some(term) = attribution.term {
-            self.core_metrics.attribution_term.set_sync(self, term);
+            self.core_metrics.attribution_term.set_sync_with_max_length(
+                self,
+                term,
+                MAX_ATTRIBUTION_LENGTH,
+            );
         }
         if let Some(content) = attribution.content {
             self.core_metrics
                 .attribution_content
-                .set_sync(self, content);
+                .set_sync_with_max_length(self, content, MAX_ATTRIBUTION_LENGTH);
         }
     }
 
@@ -1913,7 +2160,7 @@ impl Glean {
             _ = data.remove_single_metric(
                 meta.inner.lifetime,
                 &meta.storage_names()[0],
-                &meta.identifier(self),
+                &meta.base_identifier(),
             );
         }
     }

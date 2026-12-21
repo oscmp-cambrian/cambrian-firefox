@@ -16,6 +16,7 @@ use crate::values::generics::{
 use crate::values::specified::svg_path::{PathCommand, SVGPathData};
 use std::fmt::{self, Write};
 use style_traits::{CssWriter, ToCss};
+use thin_vec::ThinVec;
 
 /// <https://drafts.fxtf.org/css-masking-1/#typedef-geometry-box>
 #[allow(missing_docs)]
@@ -166,6 +167,120 @@ pub enum GenericShapeOutside<BasicShape, I> {
 
 pub use self::GenericShapeOutside as ShapeOutside;
 
+/// The reference box for a `border-shape` component.
+///
+/// <https://drafts.csswg.org/css-borders-4/#border-shape>
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum BorderShapeGeometryBox {
+    /// The path runs along the middle of the border area.
+    HalfBorderBox,
+    MarginBox,
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+    FillBox,
+    StrokeBox,
+    ViewBox,
+}
+
+/// One `<basic-shape> <geometry-box>?` component of `border-shape`.
+/// An omitted `<geometry-box>` is resolved to its positional default at
+/// parse time.
+#[derive(
+    Clone,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[repr(C)]
+pub struct GenericBorderShapeComponent<BasicShape> {
+    /// The `<basic-shape>` of this component.
+    pub shape: BasicShape,
+    /// The `<geometry-box>` the shape is resolved against.
+    pub geometry_box: BorderShapeGeometryBox,
+}
+
+pub use self::GenericBorderShapeComponent as BorderShapeComponent;
+
+/// A value for the `border-shape` property: `none` or one or two
+/// `<basic-shape> <geometry-box>?` components in one buffer.
+///
+/// <https://drafts.csswg.org/css-borders-4/#border-shape>
+#[derive(
+    Clone,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(C)]
+#[typed(todo_derive_fields)]
+pub struct GenericBorderShape<BasicShape>(pub ThinVec<GenericBorderShapeComponent<BasicShape>>);
+
+pub use self::GenericBorderShape as BorderShape;
+
+/// Resolves an omitted `<geometry-box>`: `half-border-box` for a lone
+/// component, `border-box` / `padding-box` for the first / second of a pair.
+pub fn border_shape_default_geometry_box(index: usize, len: usize) -> BorderShapeGeometryBox {
+    if len == 1 {
+        BorderShapeGeometryBox::HalfBorderBox
+    } else if index == 0 {
+        BorderShapeGeometryBox::BorderBox
+    } else {
+        BorderShapeGeometryBox::PaddingBox
+    }
+}
+
+// A box matching the positional default is omitted (shortest serialization).
+impl<BasicShape: ToCss> ToCss for GenericBorderShape<BasicShape> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        if self.0.is_empty() {
+            return dest.write_str("none");
+        }
+        for (i, component) in self.0.iter().enumerate() {
+            if i != 0 {
+                dest.write_char(' ')?;
+            }
+            component.shape.to_css(dest)?;
+            if component.geometry_box != border_shape_default_geometry_box(i, self.0.len()) {
+                dest.write_char(' ')?;
+                component.geometry_box.to_css(dest)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The <basic-shape>.
 ///
 /// https://drafts.csswg.org/css-shapes-1/#supported-basic-shapes
@@ -186,7 +301,7 @@ pub use self::GenericShapeOutside as ShapeOutside;
     ToShmem,
 )]
 #[repr(C, u8)]
-pub enum GenericBasicShape<Angle, Position, LengthPercentage, BasicShapeRect> {
+pub enum GenericBasicShape<Angle, AxisPosition, Position, LengthPercentage, BasicShapeRect> {
     /// The <basic-shape-rect>.
     Rect(BasicShapeRect),
     /// Defines a circle with a center and a radius.
@@ -210,7 +325,7 @@ pub enum GenericBasicShape<Angle, Position, LengthPercentage, BasicShapeRect> {
         #[animation(field_bound)]
         #[css(field_bound)]
         #[compute(field_bound)]
-        GenericPathOrShapeFunction<Angle, Position, LengthPercentage>,
+        GenericPathOrShapeFunction<Angle, AxisPosition, Position, LengthPercentage>,
     ),
 }
 
@@ -404,14 +519,14 @@ pub struct PolygonCoord<LengthPercentage>(pub LengthPercentage, pub LengthPercen
     ToShmem,
 )]
 #[repr(C, u8)]
-pub enum GenericPathOrShapeFunction<Angle, Position, LengthPercentage> {
+pub enum GenericPathOrShapeFunction<Angle, AxisPosition, Position, LengthPercentage> {
     /// Defines a path with SVG path syntax.
     Path(Path),
     /// Defines a shape function, which is identical to path() but it uses the CSS syntax.
     Shape(
         #[css(field_bound)]
         #[compute(field_bound)]
-        Shape<Angle, Position, LengthPercentage>,
+        Shape<Angle, AxisPosition, Position, LengthPercentage>,
     ),
 }
 
@@ -640,27 +755,34 @@ fn is_default<T: Default + PartialEq>(fill: &T) -> bool {
     ToShmem,
 )]
 #[repr(C)]
-pub struct Shape<Angle, Position, LengthPercentage> {
+pub struct Shape<Angle, AxisPosition, Position, LengthPercentage> {
     /// The filling rule for this shape.
     pub fill: FillRule,
     /// The shape command data. Note that the starting point will be the first command in this
     /// slice.
     // Note: The first command is always GenericShapeCommand::Move.
     #[compute(field_bound)]
-    pub commands: crate::OwnedSlice<GenericShapeCommand<Angle, Position, LengthPercentage>>,
+    pub commands:
+        crate::OwnedSlice<GenericShapeCommand<Angle, AxisPosition, Position, LengthPercentage>>,
 }
 
-impl<Angle, Position, LengthPercentage> Shape<Angle, Position, LengthPercentage> {
+impl<Angle, AxisPosition, Position, LengthPercentage>
+    Shape<Angle, AxisPosition, Position, LengthPercentage>
+{
     /// Returns the slice of GenericShapeCommand<..>.
     #[inline]
-    pub fn commands(&self) -> &[GenericShapeCommand<Angle, Position, LengthPercentage>] {
+    pub fn commands(
+        &self,
+    ) -> &[GenericShapeCommand<Angle, AxisPosition, Position, LengthPercentage>] {
         &self.commands
     }
 }
 
-impl<Angle, Position, LengthPercentage> Animate for Shape<Angle, Position, LengthPercentage>
+impl<Angle, AxisPosition, Position, LengthPercentage> Animate
+    for Shape<Angle, AxisPosition, Position, LengthPercentage>
 where
     Angle: Animate,
+    AxisPosition: Animate,
     Position: Animate,
     LengthPercentage: Animate,
 {
@@ -677,10 +799,11 @@ where
     }
 }
 
-impl<Angle, Position, LengthPercentage> ComputeSquaredDistance
-    for Shape<Angle, Position, LengthPercentage>
+impl<Angle, AxisPosition, Position, LengthPercentage> ComputeSquaredDistance
+    for Shape<Angle, AxisPosition, Position, LengthPercentage>
 where
     Angle: ComputeSquaredDistance,
+    AxisPosition: ComputeSquaredDistance,
     Position: ComputeSquaredDistance,
     LengthPercentage: ComputeSquaredDistance,
 {
@@ -692,9 +815,11 @@ where
     }
 }
 
-impl<Angle, Position, LengthPercentage> ToCss for Shape<Angle, Position, LengthPercentage>
+impl<Angle, AxisPosition, Position, LengthPercentage> ToCss
+    for Shape<Angle, AxisPosition, Position, LengthPercentage>
 where
     Angle: ToCss + Zero,
+    AxisPosition: ToCss,
     Position: ToCss,
     LengthPercentage: PartialEq + ToCss,
 {
@@ -756,7 +881,7 @@ where
 )]
 #[allow(missing_docs)]
 #[repr(C, u8)]
-pub enum GenericShapeCommand<Angle, Position, LengthPercentage> {
+pub enum GenericShapeCommand<Angle, AxisPosition, Position, LengthPercentage> {
     /// The move command.
     Move {
         point: CommandEndPoint<Position, LengthPercentage>,
@@ -767,13 +892,11 @@ pub enum GenericShapeCommand<Angle, Position, LengthPercentage> {
     },
     /// The hline command.
     HLine {
-        #[compute(field_bound)]
-        x: AxisEndPoint<LengthPercentage>,
+        x: AxisEndPoint<AxisPosition, LengthPercentage>,
     },
     /// The vline command.
     VLine {
-        #[compute(field_bound)]
-        y: AxisEndPoint<LengthPercentage>,
+        y: AxisEndPoint<AxisPosition, LengthPercentage>,
     },
     /// The cubic Bézier curve command.
     CubicCurve {
@@ -809,9 +932,11 @@ pub enum GenericShapeCommand<Angle, Position, LengthPercentage> {
 
 pub use self::GenericShapeCommand as ShapeCommand;
 
-impl<Angle, Position, LengthPercentage> ToCss for ShapeCommand<Angle, Position, LengthPercentage>
+impl<Angle, AxisPosition, Position, LengthPercentage> ToCss
+    for ShapeCommand<Angle, AxisPosition, Position, LengthPercentage>
 where
     Angle: ToCss + Zero,
+    AxisPosition: ToCss,
     Position: ToCss,
     LengthPercentage: PartialEq + ToCss,
 {
@@ -983,12 +1108,12 @@ impl<Position, LengthPercentage> CommandEndPoint<Position, LengthPercentage> {
     ToShmem,
 )]
 #[repr(u8)]
-pub enum AxisEndPoint<LengthPercentage> {
-    ToPosition(#[compute(field_bound)] AxisPosition<LengthPercentage>),
+pub enum AxisEndPoint<AxisPosition, LengthPercentage> {
+    ToPosition(AxisPosition),
     ByCoordinate(LengthPercentage),
 }
 
-impl<LengthPercentage> AxisEndPoint<LengthPercentage> {
+impl<AxisPosition, LengthPercentage> AxisEndPoint<AxisPosition, LengthPercentage> {
     /// Return true if it is absolute, i.e. it is To.
     #[inline]
     pub fn is_abs(&self) -> bool {
@@ -996,7 +1121,9 @@ impl<LengthPercentage> AxisEndPoint<LengthPercentage> {
     }
 }
 
-impl<LengthPercentage: ToCss> ToCss for AxisEndPoint<LengthPercentage> {
+impl<AxisPosition: ToCss, LengthPercentage: ToCss> ToCss
+    for AxisEndPoint<AxisPosition, LengthPercentage>
+{
     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
     where
         W: Write,

@@ -164,11 +164,8 @@ class NativeLayerRootCA final : public NativeLayerRoot {
       bool aIsOpaque) override;
   already_AddRefed<NativeLayer> CreateLayerForColor(
       gfx::DeviceColor aColor) override;
-
-  // A macOS-specific layer creation method, which uses no
-  // SurfacePoolHandle, because it will be handed surfaces directly.
-  already_AddRefed<NativeLayerCA> CreateLayerForSurfacePresentation(
-      const gfx::IntSize& aSize, bool aIsOpaque);
+  already_AddRefed<NativeLayer> CreateLayerForSurfacePresentation(
+      const gfx::IntSize& aSize, bool aIsOpaque) override;
 
   void SetWindowIsFullscreen(bool aFullscreen);
 
@@ -331,6 +328,11 @@ struct NativeLayerCARepresentation {
   CALayer* mRoundedClipCALayer = nullptr;   // strong
   CALayer* mContentCALayer = nullptr;       // strong
   CALayer* mOpaquenessTintLayer = nullptr;  // strong
+  // Opaque black layer under a DRM video's content layer. Compositions that
+  // leave out the capture-protected content layer (OS snapshots, including
+  // the one macOS animates for the fullscreen transition) show it instead of
+  // whatever lies behind the video. It never holds video pixels.
+  CALayer* mProtectedBackingLayer = nullptr;  // strong
 
 #ifdef NIGHTLY_BUILD
   bool mLogNextVideoSurface = false;
@@ -406,7 +408,7 @@ class NativeLayerCA : public NativeLayer {
                          CMVideoFormatDescriptionRef aFormat);
 
   void AttachExternalImage(wr::RenderTextureHost* aExternalImage) override;
-  GpuFence* GetGpuFence() override;
+  RefPtr<GpuFence> GetGpuFence() override;
 
   void SetRootWindowIsFullscreen(bool aFullscreen);
 

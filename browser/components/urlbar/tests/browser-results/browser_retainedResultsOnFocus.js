@@ -76,6 +76,7 @@ add_setup(async function () {
       ["browser.urlbar.scotchBonnet.enableOverride", false],
     ],
   });
+  UrlbarTestUtils.registerZeroPrefixProvider();
   // Add some history for the empty panel and autofill.
   await PlacesTestUtils.addVisits([
     {
@@ -89,6 +90,7 @@ add_setup(async function () {
   ]);
   registerCleanupFunction(async function () {
     await PlacesUtils.history.clear();
+    UrlbarUtils._backspaceBlocks.clear();
   });
 });
 

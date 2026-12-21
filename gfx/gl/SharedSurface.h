@@ -25,7 +25,6 @@
 #include "mozilla/UniquePtr.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/gfx/Point.h"
-#include "mozilla/layers/GpuFence.h"
 
 class nsIThread;
 
@@ -156,10 +155,9 @@ class SharedSurface {
 
   // Returns true if the surface is still valid to use. If false, the underlying
   // resource has been released and we must allocate a new surface instead.
-  virtual bool IsValid() const { return true; };
+  virtual bool IsValid() const { return bool(mDesc.gl); };
 
   virtual Maybe<layers::SurfaceDescriptor> ToSurfaceDescriptor() = 0;
-  virtual RefPtr<layers::GpuFence> TakeGpuFence() { return nullptr; }
 
   void BeginWrite() {
     WaitForBufferOwnership();
@@ -212,12 +210,16 @@ class SurfaceFactory {
  public:
   virtual bool SupportsCspaces() const { return false; }
 
-  UniquePtr<SharedSurface> CreateShared(const gfx::IntSize& size,
-                                        gfx::ColorSpace2 cs) {
+  gfx::ColorSpace2 GetFactoryCspace(const gfx::ColorSpace2 cs) const {
     if (!SupportsCspaces()) {
-      cs = gfx::ColorSpace2::Display;
+      return gfx::ColorSpace2::Display;
     }
-    return CreateSharedImpl({mDesc, size, cs});
+    return cs;
+  }
+
+  UniquePtr<SharedSurface> CreateShared(const gfx::IntSize& size,
+                                        const gfx::ColorSpace2 cs) {
+    return CreateSharedImpl({mDesc, size, GetFactoryCspace(cs)});
   }
 };
 

@@ -277,35 +277,17 @@ static TimeStamp EnsurePaintIsScheduled(Document& aDoc) {
   return rd->MostRecentRefresh();
 }
 
-void Animation::RemovedNamedTimelineReferenceFromJS(const nsAtom* aName) {
-  if (!AsCSSAnimation()) {
-    MOZ_ASSERT_UNREACHABLE("How?");
-    return;
-  }
-  auto* animationManager = [&]() -> nsAnimationManager* {
-    auto* doc = GetRenderedDocument();
-    if (!doc) {
-      return nullptr;
-    }
-    auto* presContext = doc->GetPresContext();
-    if (!presContext) {
-      return nullptr;
-    }
-    return presContext->AnimationManager();
-  }();
-  if (!animationManager) {
-    return;
-  }
-  animationManager->RemoveNamedTimelineAnimation(aName, AsCSSAnimation());
-}
-
 void Animation::SetTimelineFromJS(AnimationTimeline* aTimeline) {
   PropertiesWillSetFromJS(CSSAnimationProperties::Timeline);
   // Can't refer to timeline by name from JS side.
   const auto prevTimelineName = GetTimelineName();
   SetTimeline(aTimeline, {}, FromJS::Yes);
   if (prevTimelineName.mName) {
-    RemovedNamedTimelineReferenceFromJS(prevTimelineName.mName);
+    // Only CSS animations are tracked by name in nsAnimationManager. Other
+    // animations get the name from the timeline they share with one.
+    if (auto* cssAnimation = AsCSSAnimation()) {
+      cssAnimation->RemovedNamedTimelineReference(prevTimelineName.mName);
+    }
   }
 }
 
@@ -448,7 +430,7 @@ bool Animation::SetTimelineNoUpdate(AnimationTimeline* aTimeline,
           mStartTime.IsNull()) {
         // If we don't have the start time aligned, and no valid (normalized)
         // time.
-        return Some(TimeDuration::FromMilliseconds(0.0));
+        return Some(TimeDuration::Zero());
       }
 
       if (previousProgress.IsNull()) {
@@ -1231,6 +1213,12 @@ static void RangeBoundaryToTimelineRangeValue(
   }
   // else: a bare <length-percentage>, so rangeName is left null.
 
+  // If CSS Typed OM is disabled, we are not able to set the CSSNumericValue,
+  // i.e. TimelineRangeOffset.offset below, so return early.
+  if (!StaticPrefs::layout_css_typed_om_enabled()) {
+    return;
+  }
+
   // Serialize the computed offset and re-parse it into a CSSNumericValue so
   // percentages, absolute lengths and calc() (including length/percentage
   // mixes) all round-trip. The text came from the style system, so parsing it
@@ -1424,6 +1412,24 @@ TimeStamp Animation::ElapsedTimeToTimeStamp(
     const StickyTimeDuration& aElapsedTime) const {
   TimeDuration delay =
       mEffect ? mEffect->NormalizedTiming().Delay() : TimeDuration();
+  if (MOZ_UNLIKELY((delay == -TimeDuration::Forever() &&
+                    aElapsedTime == TimeDuration::Forever()) ||
+                   (delay == TimeDuration::Forever() &&
+                    aElapsedTime == -TimeDuration::Forever()))) {
+    // It's possible to have a negative infinite delay, e.g. using an extreme
+    // small value like -1e18s, or use calc() like
+    // `animation-delay: calc(-infinity * 1s)`. Also, it's possible to have a
+    // positive infinite |aElaspedTime| by specifying the infinite iteration
+    // count or the infinite duration. In these cases, we may try to calculate
+    // "inf + -inf", which results in an unexpected behavior, so here we just
+    // return the current timeline time to avoid breaking the sorting of events
+    // (this is the same as the cancel event to make sure we sort cancel first).
+    // Note: The return TimeStamp of this function is used as
+    // AnimationEventInfo::mScheduledEventTimeStamp for event sorting, and we
+    // also use GetTimelineCurrentTimeAsTimeStamp() for some events. It should
+    // be fine to use it as the fallback way.
+    return GetTimelineCurrentTimeAsTimeStamp();
+  }
   return AnimationTimeToTimeStamp(aElapsedTime + delay);
 }
 
@@ -1647,14 +1653,18 @@ int32_t Animation::CompareCompositeOrder(
   // 2. CSS Animations sort next
   {
     auto asCSSAnimationForSorting =
-        [](const Animation& anim) -> const CSSAnimation* {
+        [](const Animation& anim,
+           const Maybe<EventContext>& aContext) -> const CSSAnimation* {
       const CSSAnimation* animation = anim.AsCSSAnimation();
-      return animation && animation->IsTiedToMarkup() ? animation : nullptr;
+      return animation && (aContext || animation->IsTiedToMarkup()) ? animation
+                                                                    : nullptr;
     };
-    auto thisAnimation = asCSSAnimationForSorting(*this);
-    auto otherAnimation = asCSSAnimationForSorting(aOther);
+    const auto* const thisAnimation = asCSSAnimationForSorting(*this, aContext);
+    const auto* const otherAnimation =
+        asCSSAnimationForSorting(aOther, aOtherContext);
     if (thisAnimation && otherAnimation) {
-      return thisAnimation->CompareCompositeOrder(*otherAnimation, aCache);
+      return thisAnimation->CompareCompositeOrder(aContext, *otherAnimation,
+                                                  aOtherContext, aCache);
     }
     if (thisAnimation || otherAnimation) {
       return thisAnimation ? -1 : 1;

@@ -592,11 +592,7 @@ class JS_PUBLIC_API AutoEnterPolicy {
   typedef BaseProxyHandler::Action Action;
   AutoEnterPolicy(JSContext* cx, const BaseProxyHandler* handler,
                   JS::HandleObject wrapper, JS::HandleId id, Action act,
-                  bool mayThrow)
-#ifdef JS_DEBUG
-      : context(nullptr)
-#endif
-  {
+                  bool mayThrow) {
     allow = handler->hasSecurityPolicy()
                 ? handler->enter(cx, wrapper, id, act, mayThrow, &rv)
                 : true;
@@ -612,6 +608,16 @@ class JS_PUBLIC_API AutoEnterPolicy {
   }
 
   virtual ~AutoEnterPolicy() { recordLeave(); }
+
+  // This operator needs to be deleted explicitly, otherwise Visual C++ will
+  // create it automatically when it is part of the export JS API. In that
+  // case, compile would fail because HandleId is not allowed to be assigned
+  // and consequently instantiation of assign operator of mozilla::Maybe
+  // would fail. See bug 1325351 comment 16. Copy constructor is removed at
+  // the same time for consistency.
+  AutoEnterPolicy(const AutoEnterPolicy&) = delete;
+  AutoEnterPolicy& operator=(const AutoEnterPolicy&) = delete;
+
   inline bool allowed() { return allow; }
   inline bool returnValue() {
     MOZ_ASSERT(!allowed());
@@ -620,22 +626,16 @@ class JS_PUBLIC_API AutoEnterPolicy {
 
  protected:
   // no-op constructor for subclass
-  AutoEnterPolicy()
-#ifdef JS_DEBUG
-      : context(nullptr),
-        enteredAction(BaseProxyHandler::NONE)
-#endif
-  {
-  }
+  AutoEnterPolicy() = default;
   void reportErrorIfExceptionIsNotPending(JSContext* cx, JS::HandleId id);
   bool allow;
   bool rv;
 
 #ifdef JS_DEBUG
-  JSContext* context;
+  JSContext* context = nullptr;
   mozilla::Maybe<JS::HandleObject> enteredProxy;
   mozilla::Maybe<JS::HandleId> enteredId;
-  Action enteredAction;
+  Action enteredAction = BaseProxyHandler::NONE;
 
   // NB: We explicitly don't track the entered action here, because sometimes
   // set() methods do an implicit get() during their implementation, leading
@@ -652,16 +652,6 @@ class JS_PUBLIC_API AutoEnterPolicy {
   }
   inline void recordLeave() {}
 #endif
-
- private:
-  // This operator needs to be deleted explicitly, otherwise Visual C++ will
-  // create it automatically when it is part of the export JS API. In that
-  // case, compile would fail because HandleId is not allowed to be assigned
-  // and consequently instantiation of assign operator of mozilla::Maybe
-  // would fail. See bug 1325351 comment 16. Copy constructor is removed at
-  // the same time for consistency.
-  AutoEnterPolicy(const AutoEnterPolicy&) = delete;
-  AutoEnterPolicy& operator=(const AutoEnterPolicy&) = delete;
 };
 
 #ifdef JS_DEBUG

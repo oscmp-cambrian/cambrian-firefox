@@ -86,8 +86,9 @@ CodeGeneratorShared::CodeGeneratorShared(MIRGenerator* gen, LIRGraph* graph,
 
 #ifdef ENABLE_JIT_SIMD
 #  if defined(JS_CODEGEN_X64) || defined(JS_CODEGEN_X86) || \
-      defined(JS_CODEGEN_ARM64)
-    // On X64/x86 and ARM64, we don't need alignment for Wasm SIMD at this time.
+      defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_LOONG64)
+    // On X64/x86, ARM64 and loong64, we don't need alignment for Wasm SIMD at
+    // this time.
 #  else
 #    error \
         "we may need padding so that local slots are SIMD-aligned and the stack must be kept SIMD-aligned too."
@@ -142,12 +143,14 @@ bool CodeGeneratorShared::generatePrologue() {
   MOZ_ASSERT(masm.framePushed() == 0);
   MOZ_ASSERT(!gen->compilingWasm());
 
+  masm.indirectTarget(TargetKind::Call);
 #ifdef JS_USE_LINK_REGISTER
-  masm.pushReturnAddress();
-#endif
-
+  // LR, then FP for frame prologue.
+  masm.pushRegs(LinkRegister, FramePointer);
+#else
   // Frame prologue.
   masm.push(FramePointer);
+#endif
   masm.moveStackPtrTo(FramePointer);
 
   // Ensure that the Ion frame is properly aligned.
@@ -200,6 +203,11 @@ bool CodeGeneratorShared::generateOutOfLineCode() {
       return false;
     }
 
+    if (deoptJumpPending_) {
+      masm.jump(&deoptLabel_);
+      deoptJumpPending_ = false;
+    }
+
     // Add native => bytecode mapping entries for OOL->sites.
     // Not enabled on wasm yet since it doesn't contain bytecode mappings.
     if (!gen->compilingWasm()) {
@@ -221,6 +229,54 @@ bool CodeGeneratorShared::generateOutOfLineCode() {
   }
 
   return !masm.oom();
+}
+
+void CodeGeneratorShared::emitBailoutOOL(LSnapshot* snapshot) {
+  masm.push(Imm32(snapshot->snapshotOffset()));
+  jumpToDeoptLabel();
+}
+
+#if defined(JS_CODEGEN_X86) || defined(JS_CODEGEN_X64) || \
+    defined(JS_CODEGEN_ARM) || defined(JS_CODEGEN_ARM64)
+void CodeGeneratorShared::bailoutIf(Assembler::Condition condition,
+                                    LSnapshot* snapshot) {
+  encode(snapshot);
+
+  InlineScriptTree* tree = snapshot->mir()->block()->trackedTree();
+  auto* ool = new (alloc()) LambdaOutOfLineCode(
+      [=, this](OutOfLineCode& ool) { emitBailoutOOL(snapshot); });
+
+  // All bailout code is associated with the bytecodeSite of the block we are
+  // bailing out from.
+  addOutOfLineCode(ool,
+                   new (alloc()) BytecodeSite(tree, tree->script()->code()));
+
+  masm.j(condition, ool->entry());
+}
+#endif
+
+void CodeGeneratorShared::bailoutFrom(Label* label, LSnapshot* snapshot) {
+  MOZ_ASSERT_IF(!masm.oom(), label->used());
+  MOZ_ASSERT_IF(!masm.oom(), !label->bound());
+
+  encode(snapshot);
+
+  InlineScriptTree* tree = snapshot->mir()->block()->trackedTree();
+  auto* ool = new (alloc()) LambdaOutOfLineCode(
+      [=, this](OutOfLineCode& ool) { emitBailoutOOL(snapshot); });
+
+  // All bailout code is associated with the bytecodeSite of the block we are
+  // bailing out from.
+  addOutOfLineCode(ool,
+                   new (alloc()) BytecodeSite(tree, tree->script()->code()));
+
+  masm.retarget(label, ool->entry());
+}
+
+void CodeGeneratorShared::bailout(LSnapshot* snapshot) {
+  Label label;
+  masm.jump(&label);
+  bailoutFrom(&label, snapshot);
 }
 
 void CodeGeneratorShared::addOutOfLineCode(OutOfLineCode* code,
@@ -928,8 +984,7 @@ void CodeGeneratorShared::markSafepointAt(uint32_t offset, LInstruction* ins) {
     sp->setRecordedInSafepointIndices();
   }
 #endif
-  masm.propagateOOM(safepointIndices_.append(
-      CodegenSafepointIndex(offset, ins->safepoint())));
+  masm.propagateOOM(safepointIndices_.emplaceBack(offset, ins->safepoint()));
 }
 
 void CodeGeneratorShared::ensureOsiSpace() {
@@ -948,16 +1003,7 @@ void CodeGeneratorShared::ensureOsiSpace() {
   //
   // At points where we want to ensure that invalidation won't corrupt an
   // important instruction, we make sure to pad with nops.
-  if (masm.currentOffset() - lastOsiPointOffset_ <
-      Assembler::PatchWrite_NearCallSize()) {
-    int32_t paddingSize = Assembler::PatchWrite_NearCallSize();
-    paddingSize -= masm.currentOffset() - lastOsiPointOffset_;
-    for (int32_t i = 0; i < paddingSize; ++i) {
-      masm.nop();
-    }
-  }
-  MOZ_ASSERT_IF(!masm.oom(), masm.currentOffset() - lastOsiPointOffset_ >=
-                                 Assembler::PatchWrite_NearCallSize());
+  masm.ensureNearCallPatchSpace(lastOsiPointOffset_);
 }
 
 uint32_t CodeGeneratorShared::markOsiPoint(LOsiPoint* ins) {
@@ -966,7 +1012,7 @@ uint32_t CodeGeneratorShared::markOsiPoint(LOsiPoint* ins) {
 
   uint32_t offset = masm.currentOffset();
   SnapshotOffset so = ins->snapshot()->snapshotOffset();
-  masm.propagateOOM(osiIndices_.append(OsiIndex(offset, so)));
+  masm.propagateOOM(osiIndices_.emplaceBack(offset, so));
   lastOsiPointOffset_ = offset;
 
   return offset;
@@ -1060,14 +1106,6 @@ bool CodeGeneratorShared::omitOverRecursedStackCheck() const {
 
 bool CodeGeneratorShared::omitOverRecursedInterruptCheck() const {
   return !gen->needsOverrecursedCheck();
-}
-
-void CodeGeneratorShared::emitPreBarrier(Address address) {
-  masm.guardedCallPreBarrier(address, MIRType::Value);
-}
-
-void CodeGeneratorShared::emitPreBarrier(BaseObjectElementIndex address) {
-  masm.guardedCallPreBarrier(address, MIRType::Value);
 }
 
 void CodeGeneratorShared::jumpToBlock(MBasicBlock* mir) {

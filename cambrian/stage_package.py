@@ -13,7 +13,7 @@ import re
 import shlex
 from pathlib import Path
 
-UPSTREAM_SHA = "fdd757a2e09c9471cddf383e64e631e4ce178499"
+UPSTREAM_SHA = "ce6adfe35a9021167733ceda961c17a59df8928b"
 
 def safe_extract(archive: Path, destination: Path) -> None:
     with tarfile.open(archive, "r:*", errorlevel=2) as tar:
@@ -73,8 +73,8 @@ def main() -> int:
         raise SystemExit(f"native package has no app/firefox executable: {args.archive}")
     application_ini = app / "application.ini"
     version_match = re.search(r"^Version=(.+)$", application_ini.read_text(encoding="utf-8"), re.MULTILINE)
-    if not version_match or version_match.group(1).strip() != "157.0":
-        raise SystemExit(f"native package application.ini is not version 157.0: {application_ini}")
+    if not version_match or version_match.group(1).strip() != "162.0.1":
+        raise SystemExit(f"native package application.ini is not version 162.0.1: {application_ini}")
     merge_policy(app)
     actual_mozconfig = args.objdir / ".mozconfig"
     if not actual_mozconfig.is_file():
@@ -93,8 +93,8 @@ def main() -> int:
         except (OSError, subprocess.CalledProcessError, IndexError):
             compiler[f"{name}_version"] = "unavailable"
     manifest = {
-        "product": "CambrianFirefox", "version": "157.0",
-        "source_repository": "https://github.com/rileymat-codex/cambrian-firefox",
+        "product": "CambrianFirefox", "version": "162.0.1",
+        "source_repository": "https://github.com/oscmp-cambrian/cambrian-firefox",
         "upstream_source_sha": UPSTREAM_SHA,
         "source_revision": subprocess.check_output(["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True).strip(),
         "native_package": args.archive.name, "native_package_sha256": sha256(args.archive),
@@ -110,7 +110,7 @@ def main() -> int:
     if docs.is_dir():
         shutil.copytree(docs, bundle / "docs")
     tests = source_root / "cambrian" / "tests"
-    fixture_files = ("host_overrides_browser.py", "local_server.js", "README.md")
+    fixture_files = ("host_overrides_browser.py", "manager_profile.py", "local_server.js", "README.md")
     if all((tests / name).is_file() for name in fixture_files):
         (bundle / "tests").mkdir()
         for name in fixture_files:

@@ -4213,8 +4213,9 @@ var gCSSProperties = {
       "saturation",
       "color",
       "luminosity",
+      "plus-lighter",
     ],
-    invalid_values: ["none", "10px", "multiply multiply", "plus-lighter"],
+    invalid_values: ["none", "10px", "multiply multiply"],
   },
   "background-clip": {
     /*
@@ -5469,10 +5470,6 @@ var gCSSProperties = {
       "counters(bar, '.', none)",
       "counters(foo)",
       'counter(foo, ".")',
-      'attr("title")',
-      "attr('title')",
-      "attr(2)",
-      "attr(-2)",
       "counter(2)",
       "counters(-2, '.')",
       "-moz-alt-content",
@@ -7859,13 +7856,21 @@ var gCSSProperties = {
     domProp: "positionVisibility",
     inherited: false,
     type: CSS_TYPE_LONGHAND,
-    initial_values: ["anchors-visible"],
-    other_values: ["anchors-valid", "always", "no-overflow"],
+    initial_values: ["anchor-visible", "anchors-visible"],
+    other_values: [
+      "always",
+      "anchor-valid",
+      "anchors-valid",
+      "no-overflow",
+      "anchor-visible no-overflow",
+      "anchor-visible anchors-valid no-overflow",
+    ],
     invalid_values: [
       "none",
       "auto",
-      "always anchors-valid",
-      "anchors-visible always",
+      "always anchor-valid",
+      "anchor-visible always",
+      "anchor-valid anchors-valid",
     ],
   },
   quotes: {
@@ -8895,7 +8900,6 @@ var gCSSProperties = {
     type: CSS_TYPE_TRUE_SHORTHAND,
     subproperties: ["text-wrap-mode", "text-wrap-style"],
     applies_to_placeholder: true,
-    applies_to_cue: true,
     applies_to_marker: true,
     initial_values: ["wrap"],
     other_values: [
@@ -12805,18 +12809,29 @@ gCSSProperties["text-justify"] = {
   invalid_values: [],
 };
 
-var isGridTemplateMasonryValueEnabled = IsCSSPropertyPrefEnabled(
-  "layout.css.grid-template-masonry-value.enabled"
+var isDisplayGridLanesEnabled = IsCSSPropertyPrefEnabled(
+  "layout.css.display-grid-lanes.enabled"
 );
 
-if (isGridTemplateMasonryValueEnabled) {
-  gCSSProperties["masonry-auto-flow"] = {
-    domProp: "masonryAutoFlow",
+if (isDisplayGridLanesEnabled) {
+  gCSSProperties["display"].other_values.push(
+    "grid-lanes",
+    "inline-grid-lanes"
+  );
+  gCSSProperties["fit-tolerance"] = {
+    domProp: "fitTolerance",
     inherited: false,
     type: CSS_TYPE_LONGHAND,
-    initial_values: ["pack"],
-    other_values: ["pack ordered", "ordered next", "next definite-first"],
-    invalid_values: ["auto", "none", "10px", "row", "dense"],
+    initial_values: ["normal"],
+    other_values: ["infinite", "0", "1em", "4%", "calc(2px + 10%)"],
+    invalid_values: ["none", "-1px", "-1%", "1", "normal 1px", "1px infinite"],
+  };
+  gCSSProperties["flow-tolerance"] = {
+    domProp: "flowTolerance",
+    inherited: false,
+    type: CSS_TYPE_SHORTHAND_AND_LONGHAND,
+    alias_for: "fit-tolerance",
+    subproperties: ["fit-tolerance"],
   };
 }
 
@@ -13050,20 +13065,6 @@ gCSSProperties["grid-template-columns"] = {
   ],
   unbalanced_values: ["(foo] 40px"],
 };
-if (isGridTemplateMasonryValueEnabled) {
-  gCSSProperties["grid-template-columns"].other_values.push("masonry");
-  gCSSProperties["grid-template-columns"].invalid_values.push(
-    "masonry []",
-    "masonry [foo] 40px",
-    "masonry 40px",
-    "[foo] masonry",
-    "0px masonry",
-    "masonry masonry",
-    "subgrid masonry",
-    "masonry subgrid",
-    "masonry repeat(1, [])"
-  );
-}
 gCSSProperties["grid-template-rows"] = {
   domProp: "gridTemplateRows",
   inherited: false,
@@ -13146,22 +13147,6 @@ gCSSProperties["grid-template"] = {
     "subgrid / 'fizz'",
   ],
 };
-if (isGridTemplateMasonryValueEnabled) {
-  gCSSProperties["grid-template"].other_values.push(
-    "masonry / subgrid",
-    "subgrid / masonry",
-    "masonry / masonry" /* valid but behaves as 'masonry / none' */,
-    "masonry/40px 20px",
-    "subgrid [foo] [] [bar baz] / masonry",
-    "40px 20px/masonry",
-    "masonry/subgrid  [foo] [] repeat(3, [a] [b]) [bar baz]",
-    "subgrid [foo] [] [bar baz]/masonry"
-  );
-  gCSSProperties["grid-template"].invalid_values.push(
-    "masonry",
-    "masonry / 'fizz'"
-  );
-}
 
 gCSSProperties["grid"] = {
   domProp: "grid",
@@ -14431,7 +14416,6 @@ gCSSProperties["text-wrap-style"] = {
   inherited: true,
   type: CSS_TYPE_LONGHAND,
   applies_to_placeholder: true,
-  applies_to_cue: true,
   applies_to_marker: true,
   initial_values: ["auto"],
   other_values: ["stable", "balance"],
@@ -14527,6 +14511,22 @@ if (IsCSSPropertyPrefEnabled("layout.css.text-autospace.enabled")) {
         "-10%",
         "calc(10% + 1cm)",
       ],
+    },
+  });
+}
+
+if (IsCSSPropertyPrefEnabled("layout.css.text-autospace-size.enabled")) {
+  Object.assign(gCSSProperties, {
+    "text-autospace-size": {
+      domProp: "textAutospaceSize",
+      inherited: true,
+      type: CSS_TYPE_LONGHAND,
+      applies_to_first_letter: true,
+      applies_to_first_line: true,
+      applies_to_placeholder: true,
+      initial_values: ["0.125"],
+      other_values: ["0", "0.5", "-0.25", "calc(1 / 3)"],
+      invalid_values: ["normal", "auto", "10%", "2px", "calc(1em / 4)"],
     },
   });
 }
@@ -14642,6 +14642,39 @@ if (IsCSSPropertyPrefEnabled("layout.css.prefixes.transitions")) {
   });
 }
 
+if (IsCSSPropertyPrefEnabled("layout.css.margin-trim.enabled")) {
+  gCSSProperties["margin-trim"] = {
+    domProp: "marginTrim",
+    inherited: false,
+    type: CSS_TYPE_LONGHAND,
+    initial_values: ["none"],
+    other_values: [
+      "block",
+      "block-start",
+      "block-end",
+      "block-start block-end",
+      "block-end block-start",
+    ],
+    invalid_values: [
+      "block block",
+      "block block-start block-end",
+      "block-start block-end block",
+      "block-start block-start",
+      "block 10px",
+      "auto",
+      "left",
+      "none block",
+      "none block-start",
+      "inline",
+      "inline-start",
+      "inline-end",
+      "block inline",
+      "inline-start inline-end",
+      "block-start inline-start",
+    ],
+  };
+}
+
 if (IsCSSPropertyPrefEnabled("layout.css.field-sizing.enabled")) {
   Object.assign(gCSSProperties, {
     "field-sizing": {
@@ -14722,11 +14755,45 @@ if (IsCSSPropertyPrefEnabled("layout.css.text-decoration-inset.enabled")) {
   }
 }
 
+if (IsCSSPropertyPrefEnabled("layout.css.border-shape.enabled")) {
+  gCSSProperties["border-shape"] = {
+    domProp: "borderShape",
+    inherited: false,
+    type: CSS_TYPE_LONGHAND,
+    initial_values: ["none"],
+    other_values: [
+      "circle()",
+      "circle(closest-side at 25% 25%)",
+      "circle(closest-corner at 20px 50px)",
+      "ellipse(50px 60px)",
+      "polygon(10px 10px, 100px 10px, 10px 100px)",
+      "inset(10px round 5px)",
+      "circle() circle()",
+      "circle() polygon(10px 10px, 100px 10px, 10px 100px)",
+      "circle() border-box",
+      "circle() half-border-box",
+      "circle() margin-box circle() view-box",
+      "circle() border-box circle() content-box",
+    ],
+    invalid_values: [
+      "circle() none",
+      "none circle()",
+      "polygon(bla 10px 10px, 100px 10px, 10px 100px)",
+      "nonsense",
+      "1px",
+      "border-box",
+      "border-box circle()",
+      "circle() padding-box margin-box",
+      "circle() padding-box circle() margin-box circle()",
+    ],
+  };
+}
+
 if (IsCSSPropertyPrefEnabled("layout.css.corner-shape.enabled")) {
   const cornerShapeLonghand = {
     inherited: false,
     type: CSS_TYPE_LONGHAND,
-    initial_values: ["round"],
+    initial_values: ["round", "superellipse(1)"],
     other_values: [
       "scoop",
       "bevel",
@@ -14734,7 +14801,6 @@ if (IsCSSPropertyPrefEnabled("layout.css.corner-shape.enabled")) {
       "square",
       "squircle",
       "superellipse(0)",
-      "superellipse(1)",
       "superellipse(2)",
       "superellipse(-1)",
       "superellipse(0.5)",
@@ -14750,7 +14816,6 @@ if (IsCSSPropertyPrefEnabled("layout.css.corner-shape.enabled")) {
       "superellipse(round)",
       "superellipse(1, 2)",
       "superellipse 1",
-      "round scoop",
     ],
   };
   Object.assign(gCSSProperties, {

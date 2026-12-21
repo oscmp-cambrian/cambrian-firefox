@@ -5,13 +5,8 @@ padding, gaps, inset, etc.) use design token variables instead of hardcoded valu
 This ensures consistent spacing across the application and makes it easier to
 maintain design system consistency.
 
-This rule applies to the following properties:
-
-- `padding` and all of its longhand properties
-- `margin` and all of its longhand properties
-- `inset` and all of its longhand properties
-- `gap`, `column-gap`, `row-gap`
-- Positioning attributes: `left`, `right`, `top`, and `bottom`.
+{ref}`use-design-tokens-space` in the checked properties lists the properties it
+applies to.
 
 Note that the following properties accept both space and size tokens:
 
@@ -20,6 +15,18 @@ Note that the following properties accept both space and size tokens:
 
 Use space tokens when these properties represent spacing/positioning offsets, and size tokens
 when they represent element dimensions.
+
+Space tokens are rem-valued, and `rem` is not 16px in chrome. A chrome document's
+root font size is the system UI font size, which is roughly 11px on macOS, 12px on
+Windows and 14 to 15px on Linux; only content documents get 16px. The space scale is
+16px-based, so every space token comes out proportionally shorter in chrome - 25%
+shorter at a 12px root.
+
+A px value and the space token this rule suggests for it are therefore equal only at a
+16px root, autofixed replacements included. Where the quantity must not scale with the
+system font, such as a geometric bleed, an overlay inset or an icon box, use a fixed-px
+token instead: `--size-item-*`, `--icon-size-*`, `--size-image-*` and `--size-layout-*`
+are all literal px.
 
 ## Examples of incorrect code for this rule
 
@@ -103,42 +110,14 @@ when they represent element dimensions.
 }
 ```
 
-The rule also allows these values to be non-token values:
-
-```css
-.inherited-inset {
-  inset: inherit;
-}
-```
-
-```css
-.unset-padding {
-  padding: unset;
-}
-```
-
-```css
-.initial-row-gap {
-  row-gap: initial;
-}
-```
-
-```css
-.auto-margin {
-  margin-inline: auto;
-}
-```
-
-```css
-.zero-padding {
-  padding: 0;
-}
-```
+The rule also allows the non-token values listed for
+{ref}`use-design-tokens-space` in the checked properties.
 
 ## Autofix functionality
 
-This rule can automatically fix some violations by replacing common pixel values with
-appropriate space tokens. Examples of autofixable violations:
+This rule can automatically fix some violations by replacing common pixel values
+with appropriate space tokens. {ref}`use-design-tokens-space` in the checked
+properties lists every value it fixes. For example:
 
 ```css
 /* Before */

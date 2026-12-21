@@ -13,13 +13,14 @@ use std::{
     time::Instant,
 };
 
-use neqo_common::{Datagram, qtrace};
+use neqo_common::Datagram;
 use neqo_transport::{
-    ConnectionIdGenerator, Output, OutputBatch,
+    ConnectionIdGenerator, Output, OutputBatch, State,
     server::{ConnectionRef, Server, ValidateAddress},
 };
 use nss::{AntiReplay, Cipher, PrivateKey, PublicKey, ZeroRttChecker};
 use rustc_hash::FxHashMap as HashMap;
+use tracing::trace;
 
 use crate::{
     Http3Parameters, Http3StreamInfo, Res,
@@ -34,13 +35,18 @@ use crate::{
 
 type HandlerRef = Rc<RefCell<Http3ServerHandler>>;
 
-const MAX_EVENT_DATA_SIZE: usize = 1024;
+/// Maximum stream data per [`Http3ServerEvent::Data`], and the read buffer's size.
+///
+/// A tuning knob, kept in sync with `neqo_bin::STREAM_IO_BUFFER_SIZE`.
+const MAX_EVENT_DATA_SIZE: usize = 32 * 1024;
 
 pub struct Http3Server {
     server: Server,
     http3_parameters: Http3Parameters,
     http3_handlers: HashMap<ConnectionRef, HandlerRef>,
     events: Http3ServerEvents,
+    /// Reused across events, so only each event's exactly-sized copy is allocated.
+    read_buf: Vec<u8>,
 }
 
 impl Display for Http3Server {
@@ -77,6 +83,7 @@ impl Http3Server {
             http3_parameters,
             http3_handlers: HashMap::default(),
             events: Http3ServerEvents::default(),
+            read_buf: vec![0; MAX_EVENT_DATA_SIZE],
         })
     }
 
@@ -126,7 +133,7 @@ impl Http3Server {
         dgrams: I,
         now: Instant,
     ) -> Output {
-        self.process_multiple(dgrams, now, 1.try_into().expect(">0"))
+        self.process_multiple(dgrams, now, NonZeroUsize::MIN)
             .try_into()
             .expect("max_datagrams is 1")
     }
@@ -137,24 +144,35 @@ impl Http3Server {
         now: Instant,
         max_datagrams: NonZeroUsize,
     ) -> OutputBatch {
-        qtrace!("[{self}] Process");
+        trace!("[{self}] Process");
         let out = self.server.process_multiple_input(dgrams, now);
         self.process_http3(now);
-        // If we do not that a dgram already try again after process_http3.
-        match out {
-            OutputBatch::DatagramBatch(d) => {
-                qtrace!("[{self}] Send packet: {d:?}");
-                OutputBatch::DatagramBatch(d)
-            }
-            _ => self
+        // Try again if input processing did not already produce a datagram.
+        if let OutputBatch::DatagramBatch(d) = out {
+            trace!("[{self}] Send packet: {d:?}");
+            OutputBatch::DatagramBatch(d)
+        } else {
+            let out = self
                 .server
-                .process_multiple(Option::<Datagram>::None, now, max_datagrams),
+                .process_multiple(Option::<Datagram>::None, now, max_datagrams);
+            if !matches!(out, OutputBatch::DatagramBatch(_)) {
+                self.http3_handlers.retain(|c, _| {
+                    if let State::Closed(error) = c.borrow().state().clone() {
+                        self.events
+                            .connection_state_change(c.clone(), Http3State::Closed(error));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            out
         }
     }
 
     /// Process HTTP3 layer.
     fn process_http3(&mut self, now: Instant) {
-        qtrace!("[{self}] Process http3 internal");
+        trace!("[{self}] Process http3 internal");
         #[expect(
             clippy::mutable_key_type,
             reason = "ActiveConnectionRef::Hash doesn't access any of the interior mutable types."
@@ -217,6 +235,7 @@ impl Http3Server {
                             handler,
                             now,
                             &self.events,
+                            &mut self.read_buf,
                         );
                     }
                     Http3ServerConnEvent::DataWritable { stream_info } => self
@@ -244,6 +263,10 @@ impl Http3Server {
                         if let Http3State::Closed { .. } = state {
                             remove = true;
                         }
+                    }
+                    Http3ServerConnEvent::OutgoingDatagramSpaceAvailable { session_id } => {
+                        self.events
+                            .datagram_space_available(conn.clone(), session_id);
                     }
                     Http3ServerConnEvent::PriorityUpdate {
                         stream_id,
@@ -384,29 +407,25 @@ fn prepare_data(
     handler: &HandlerRef,
     now: Instant,
     events: &Http3ServerEvents,
+    read_buf: &mut [u8],
 ) {
+    debug_assert!(!read_buf.is_empty(), "read buffer must not be empty");
     loop {
-        let mut data = vec![0; MAX_EVENT_DATA_SIZE];
-        let res = handler_borrowed.read_data(
+        let Ok((amount, fin)) = handler_borrowed.read_data(
             &mut conn.borrow_mut(),
             now,
             stream_info.stream_id(),
-            &mut data,
-        );
-        if let Ok((amount, fin)) = res {
-            if amount > 0 || fin {
-                if amount < MAX_EVENT_DATA_SIZE {
-                    data.resize(amount, 0);
-                }
-
-                events.data(conn.clone(), Rc::clone(handler), stream_info, data, fin);
-            }
-            if amount < MAX_EVENT_DATA_SIZE || fin {
-                break;
-            }
-        } else {
+            read_buf,
+        ) else {
             // Any error will closed the handler, just ignore this event, the next event must
             // be a state change event.
+            break;
+        };
+        if amount > 0 || fin {
+            let data = read_buf[..amount].to_vec();
+            events.data(conn.clone(), Rc::clone(handler), stream_info, data, fin);
+        }
+        if amount < read_buf.len() || fin {
             break;
         }
     }
@@ -418,9 +437,10 @@ mod tests {
     use std::{
         collections::HashMap,
         ops::{Deref, DerefMut},
+        time::Duration,
     };
 
-    use neqo_common::{Encoder, event::Provider as _};
+    use neqo_common::{Datagram, Encoder, event::Provider as _};
     use neqo_qpack as qpack;
     use neqo_transport::{
         CloseReason, Connection, ConnectionEvent, State, StreamId, StreamType, ZeroRttState,
@@ -601,6 +621,78 @@ mod tests {
         (client, token.unwrap())
     }
 
+    /// `Closed` must fire once, even when another connection's traffic delays retirement.
+    #[test]
+    fn closed_event_fires_once_alongside_other_traffic() {
+        let mut server = default_server();
+        let (mut a, _) = connect_and_receive_settings_with_server(&mut server);
+        let (mut b, _) = connect_and_receive_settings_with_server(&mut server);
+
+        a.close(now(), 0, "done");
+        let out = a.process_output(now());
+        _ = server.process(out.dgram(), now());
+
+        // Give B something to send, so the server owes it an ACK on the next call.
+        let sid = b.stream_create(StreamType::BiDi).unwrap();
+        _ = b.stream_send(sid, b"ping");
+        let bout = b.process_output(now());
+
+        // Past A's drain period; B's ACK makes the output step return early, skipping retain.
+        let t = now() + Duration::from_secs(30);
+        _ = server.process(bout.dgram(), t);
+
+        let mut closed_count = 0;
+        for i in 0..5 {
+            _ = server.process_output(t + Duration::from_millis(i + 1));
+            closed_count += server
+                .events()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Http3ServerEvent::StateChange {
+                            state: Http3State::Closed(_),
+                            ..
+                        }
+                    )
+                })
+                .count();
+        }
+        assert_eq!(closed_count, 1, "Closed must be emitted exactly once");
+    }
+
+    /// A handler must not be retained once its connection is closed.
+    #[test]
+    fn handlers_do_not_accumulate() {
+        const CONNECTIONS: usize = 5;
+        let mut server = default_server();
+        for _ in 0..CONNECTIONS {
+            let (mut client, _) = connect_and_receive_settings_with_server(&mut server);
+            client.close(now(), 0, "done");
+            let out = client.process_output(now());
+            _ = server.process(out.dgram(), now());
+            // Past the draining period.
+            _ = server.process(Option::<Datagram>::None, now() + Duration::from_secs(30));
+        }
+        assert!(
+            server.http3_handlers.is_empty(),
+            "{} handlers left for {CONNECTIONS} closed connections",
+            server.http3_handlers.len()
+        );
+        let closed_count = server
+            .events()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Http3ServerEvent::StateChange {
+                        state: Http3State::Closed(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(closed_count, 1, "dropping a handler must deliver `Closed`");
+    }
+
     fn connect_and_receive_settings() -> (Http3Server, Connection, ResumptionToken) {
         // Create a server and connect it to a client.
         // We will have a http3 server on one side and a neqo_transport
@@ -663,7 +755,9 @@ mod tests {
                 .max_tracked_streams(4096),
             true,
         );
-        encoder.add_send_stream(neqo_trans_conn.stream_create(StreamType::UniDi).unwrap());
+        encoder
+            .add_send_stream(neqo_trans_conn.stream_create(StreamType::UniDi).unwrap())
+            .unwrap();
         encoder.send_encoder_updates(&mut neqo_trans_conn).unwrap();
         let decoder_stream = neqo_trans_conn.stream_create(StreamType::UniDi).unwrap();
         sent = neqo_trans_conn.stream_send(decoder_stream, &[0x3]);
@@ -828,6 +922,34 @@ mod tests {
         assert_not_closed(&hconn);
     }
 
+    // Server: a client GOAWAY carries a push ID (RFC 9114, Section 7.2.6).
+    #[test]
+    fn server_goaway_frame_accepted() {
+        let (mut hconn, mut peer_conn) = connect();
+        peer_conn.control_send(&[0x7, 0x1, 0x1]);
+        let out = peer_conn.process_output(now());
+        hconn.process(out.dgram(), now());
+        assert_not_closed(&hconn);
+    }
+
+    #[test]
+    fn server_goaway_push_id_not_increased() {
+        let (mut hconn, mut peer_conn) = connect();
+        peer_conn.control_send(&[0x7, 0x1, 0x2, 0x7, 0x1, 0x2, 0x7, 0x1, 0x1]);
+        let out = peer_conn.process_output(now());
+        hconn.process(out.dgram(), now());
+        assert_not_closed(&hconn);
+    }
+
+    #[test]
+    fn server_goaway_push_id_increased() {
+        let (mut hconn, mut peer_conn) = connect();
+        peer_conn.control_send(&[0x7, 0x1, 0x1, 0x7, 0x1, 0x2]);
+        let out = peer_conn.process_output(now());
+        hconn.process(out.dgram(), now());
+        assert_closed(&hconn, &Error::HttpId);
+    }
+
     // Server: receive unknown stream type
     // also test getting stream id that does not fit into a single byte.
     #[test]
@@ -948,6 +1070,9 @@ mod tests {
 
     const RESPONSE_BODY: &[u8] = &[0x67, 0x68, 0x69];
 
+    // HEADERS frame carrying only `:method: GET`.
+    const REQUEST_METHOD_ONLY: &[u8] = &[0x01, 0x03, 0x00, 0x00, 0xd1];
+
     fn check_request_header(header: &[Header]) {
         let expected_request_header = &[
             Header::new(":method", "GET"),
@@ -1014,11 +1139,39 @@ mod tests {
                 | Http3ServerEvent::StateChange { .. }
                 | Http3ServerEvent::PriorityUpdate { .. }
                 | Http3ServerEvent::WebTransport(_)
+                | Http3ServerEvent::OutgoingDatagramSpaceAvailable { .. }
                 | Http3ServerEvent::ConnectUdp(_) => {}
             }
         }
         assert_eq!(headers_frames, 1);
         assert_eq!(data_received, 1);
+    }
+
+    #[test]
+    fn server_malformed_request_reset() {
+        let (mut hconn, mut peer_conn) = connect();
+
+        let stream_id = peer_conn.stream_create(StreamType::BiDi).unwrap();
+        peer_conn
+            .stream_send(stream_id, REQUEST_METHOD_ONLY)
+            .unwrap();
+        let out = peer_conn.process_output(now());
+        let out = hconn.process(out.dgram(), now());
+        drop(peer_conn.process(out.dgram(), now()));
+
+        let app_error = Error::HttpMessage.code();
+        let events = peer_conn.events().collect::<Vec<_>>();
+        assert!(events.contains(&ConnectionEvent::SendStreamStopSending {
+            stream_id,
+            app_error
+        }));
+        assert!(events.contains(&ConnectionEvent::RecvStreamReset {
+            stream_id,
+            app_error
+        }));
+        assert!(hconn.events().any(|e| matches!(e,
+            Http3ServerEvent::StreamStopSending { stream, error }
+                if stream.stream_id() == stream_id && error == app_error)));
     }
 
     #[test]
@@ -1064,6 +1217,7 @@ mod tests {
                 | Http3ServerEvent::StateChange { .. }
                 | Http3ServerEvent::PriorityUpdate { .. }
                 | Http3ServerEvent::WebTransport(_)
+                | Http3ServerEvent::OutgoingDatagramSpaceAvailable { .. }
                 | Http3ServerEvent::ConnectUdp(_) => {}
             }
         }
@@ -1092,6 +1246,7 @@ mod tests {
                 | Http3ServerEvent::StateChange { .. }
                 | Http3ServerEvent::PriorityUpdate { .. }
                 | Http3ServerEvent::WebTransport(_)
+                | Http3ServerEvent::OutgoingDatagramSpaceAvailable { .. }
                 | Http3ServerEvent::ConnectUdp(_) => {}
             }
         }
@@ -1137,6 +1292,7 @@ mod tests {
                 | Http3ServerEvent::StateChange { .. }
                 | Http3ServerEvent::PriorityUpdate { .. }
                 | Http3ServerEvent::WebTransport(_)
+                | Http3ServerEvent::OutgoingDatagramSpaceAvailable { .. }
                 | Http3ServerEvent::ConnectUdp(_) => {}
             }
         }
@@ -1355,6 +1511,7 @@ mod tests {
                 | Http3ServerEvent::StateChange { .. }
                 | Http3ServerEvent::PriorityUpdate { .. }
                 | Http3ServerEvent::WebTransport(_)
+                | Http3ServerEvent::OutgoingDatagramSpaceAvailable { .. }
                 | Http3ServerEvent::ConnectUdp(_) => {}
             }
         }

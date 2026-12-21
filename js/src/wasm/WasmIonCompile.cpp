@@ -1902,6 +1902,9 @@ class FunctionCompiler {
         || (js::jit::CPUInfo::IsAVX2Present() &&
             (viewType == Scalar::Uint8 || viewType == Scalar::Uint16 ||
              viewType == Scalar::Float32))
+#  elif defined(JS_CODEGEN_LOONG64)
+        || viewType == Scalar::Uint8 || viewType == Scalar::Uint16 ||
+        viewType == Scalar::Float32
 #  endif
     ) {
       access.setSplatSimd128Load();
@@ -2343,7 +2346,7 @@ class FunctionCompiler {
 #endif
       case ABIArg::GPR:
       case ABIArg::FPU:
-        return callState->regArgs.append(MWasmCallBase::Arg(arg.reg(), argDef));
+        return callState->regArgs.emplaceBack(arg.reg(), argDef);
       case ABIArg::Stack: {
         auto* mir =
             MWasmStackArg::New(alloc(), arg.offsetFromArgBase(), argDef);
@@ -2439,8 +2442,8 @@ class FunctionCompiler {
       return true;
     }
 
-    if (!callState->regArgs.append(
-            MWasmCallBase::Arg(AnyRegister(InstanceReg), instancePointer_))) {
+    if (!callState->regArgs.emplaceBack(AnyRegister(InstanceReg),
+                                        instancePointer_)) {
       return false;
     }
 
@@ -3865,8 +3868,7 @@ class FunctionCompiler {
     }
 
     pendingBlocks_[absolute].hint = branchHint;
-    return pendingBlocks_[absolute].patches.append(
-        ControlFlowPatch(ins, index));
+    return pendingBlocks_[absolute].patches.emplaceBack(ins, index);
   }
 
   [[nodiscard]] bool br(uint32_t relativeDepth, const DefVector& values) {
@@ -4469,10 +4471,9 @@ class FunctionCompiler {
     const TagOffsetVector& offsets = tagType->exceptionArgOffsets();
 
     // Get the data pointer from the exception object
-    auto* data = MWasmLoadField::New(
-        alloc(), exception, nullptr, WasmExceptionObject::offsetOfData(),
-        mozilla::Nothing(), MIRType::Pointer, MWideningOp::None,
-        AliasSet::Load(AliasSet::Any));
+    auto* data = MWasmLoadInternalField::New(
+        alloc(), exception, MIRType::Pointer,
+        WasmExceptionObject::offsetOfData(), mozilla::Nothing());
     if (!data) {
       return false;
     }
@@ -4623,10 +4624,9 @@ class FunctionCompiler {
     }
 
     // Load the data pointer from the object
-    auto* data = MWasmLoadField::New(
-        alloc(), exception, nullptr, WasmExceptionObject::offsetOfData(),
-        mozilla::Nothing(), MIRType::Pointer, MWideningOp::None,
-        AliasSet::Load(AliasSet::Any));
+    auto* data = MWasmLoadInternalField::New(
+        alloc(), exception, MIRType::Pointer,
+        WasmExceptionObject::offsetOfData(), mozilla::Nothing());
     if (!data) {
       return false;
     }
@@ -4814,15 +4814,16 @@ class FunctionCompiler {
   // Generate a write of `value` at address `base + offset`, where `offset` is
   // known at JIT time.  If the written value is a reftype, the previous value
   // at `base + offset` will be retrieved and handed off to the post-write
-  // barrier.  `keepAlive` will be referenced by the instruction so as to hold
-  // it live (from the GC's point of view).
+  // barrier. `wasmObject` is the object owning the location. It will be
+  // referenced by the instruction so as to hold it live (from the GC's point
+  // of view).
   [[nodiscard]] bool writeGcValueAtBasePlusOffset(
-      uint32_t bytecodeOffset, StorageType type, MDefinition* keepAlive,
+      uint32_t bytecodeOffset, StorageType type, MDefinition* wasmObject,
       AliasSet::Flag aliasBitset, MDefinition* value, MDefinition* base,
       uint32_t offset, uint32_t fieldIndex, bool needsTrapInfo,
       WasmPreBarrierKind preBarrierKind, WasmPostBarrierKind postBarrierKind) {
     MOZ_ASSERT(aliasBitset != 0);
-    MOZ_ASSERT(keepAlive->type() == MIRType::WasmAnyRef);
+    MOZ_ASSERT(wasmObject->type() == MIRType::WasmAnyRef);
     MOZ_ASSERT(type.widenToValType().toMIRType() == value->type());
     MNarrowingOp narrowingOp = fieldStoreInfoToMIR(type);
 
@@ -4833,7 +4834,7 @@ class FunctionCompiler {
       }
 
       auto* store = MWasmStoreField::New(
-          alloc(), base, keepAlive, offset, mozilla::Some(fieldIndex), value,
+          alloc(), base, wasmObject, offset, mozilla::Some(fieldIndex), value,
           narrowingOp, AliasSet::Store(aliasBitset), maybeTrap);
       if (!store) {
         return false;
@@ -4854,7 +4855,7 @@ class FunctionCompiler {
 
     // Store the new value
     auto* store = MWasmStoreFieldRef::New(
-        alloc(), instancePointer_, base, keepAlive, offset,
+        alloc(), instancePointer_, base, wasmObject, offset,
         mozilla::Some(fieldIndex), value, AliasSet::Store(aliasBitset),
         mozilla::Some(trapSiteDesc()), preBarrierKind);
     if (!store) {
@@ -4865,7 +4866,7 @@ class FunctionCompiler {
     // Call the post-write barrier
     switch (postBarrierKind) {
       case WasmPostBarrierKind::WholeCell:
-        return postBarrierWholeCell(bytecodeOffset, keepAlive, value);
+        return postBarrierWholeCell(bytecodeOffset, wasmObject, value);
       case WasmPostBarrierKind::Edge:
         MOZ_CRASH("WasmPostBarrierKind::Edge not supported");
       case WasmPostBarrierKind::None:
@@ -4935,14 +4936,15 @@ class FunctionCompiler {
 
   // Generate a read from address `base + offset`, where `offset` is known at
   // JIT time.  The loaded value will be widened as described by `type` and
-  // `fieldWideningOp`.  `keepAlive` will be referenced by the instruction so as
-  // to hold it live (from the GC's point of view).
+  // `fieldWideningOp`. `wasmObject` is the object owning the location.
+  // It will be referenced by the instruction so as to hold it live
+  // (from the GC's point of view).
   [[nodiscard]] MDefinition* readGcValueAtBasePlusOffset(
-      StorageType type, FieldWideningOp fieldWideningOp, MDefinition* keepAlive,
-      AliasSet::Flag aliasBitset, MDefinition* base, uint32_t offset,
-      uint32_t fieldIndex, bool needsTrapInfo) {
+      StorageType type, FieldWideningOp fieldWideningOp,
+      MDefinition* wasmObject, AliasSet::Flag aliasBitset, MDefinition* base,
+      uint32_t offset, uint32_t fieldIndex, bool needsTrapInfo) {
     MOZ_ASSERT(aliasBitset != 0);
-    MOZ_ASSERT(keepAlive->type() == MIRType::WasmAnyRef);
+    MOZ_ASSERT(wasmObject->type() == MIRType::WasmAnyRef);
     MIRType mirType;
     MWideningOp mirWideningOp;
     fieldLoadInfoToMIR(type, fieldWideningOp, &mirType, &mirWideningOp);
@@ -4951,7 +4953,7 @@ class FunctionCompiler {
       maybeTrap.emplace(trapSiteDesc());
     }
 
-    auto* load = MWasmLoadField::New(alloc(), base, keepAlive, offset,
+    auto* load = MWasmLoadField::New(alloc(), base, wasmObject, offset,
                                      mozilla::Some(fieldIndex), mirType,
                                      mirWideningOp, AliasSet::Load(aliasBitset),
                                      maybeTrap, type.toMaybeRefType());
@@ -5076,10 +5078,8 @@ class FunctionCompiler {
     if (path.hasOOL()) {
       // The path has two components, of which the first (the IL component) is
       // the offset where the OOL pointer is stored.  Hence `path.ilOffset()`.
-      auto* loadDataPointer = MWasmLoadField::New(
-          alloc(), structObject, nullptr, path.ilOffset(), mozilla::Nothing(),
-          MIRType::WasmStructData, MWideningOp::None,
-          AliasSet::Load(AliasSet::WasmStructOutlineDataPointer),
+      auto* loadDataPointer = MWasmLoadInternalField::New(
+          alloc(), structObject, MIRType::WasmStructData, path.ilOffset(),
           mozilla::Some(trapSiteDesc()));
       if (!loadDataPointer) {
         return false;
@@ -5122,10 +5122,8 @@ class FunctionCompiler {
     if (path.hasOOL()) {
       // The path has two components, of which the first (the IL component) is
       // the offset where the OOL pointer is stored.  Hence `path.ilOffset()`.
-      auto* loadDataPointer = MWasmLoadField::New(
-          alloc(), structObject, nullptr, path.ilOffset(), mozilla::Nothing(),
-          MIRType::WasmStructData, MWideningOp::None,
-          AliasSet::Load(AliasSet::WasmStructOutlineDataPointer),
+      auto* loadDataPointer = MWasmLoadInternalField::New(
+          alloc(), structObject, MIRType::WasmStructData, path.ilOffset(),
           mozilla::Some(trapSiteDesc()));
       if (!loadDataPointer) {
         return nullptr;
@@ -5190,11 +5188,9 @@ class FunctionCompiler {
       MDefinition* arrayObject) {
     MOZ_ASSERT(arrayObject->type() == MIRType::WasmAnyRef);
 
-    auto* numElements = MWasmLoadField::New(
-        alloc(), arrayObject, nullptr, WasmArrayObject::offsetOfNumElements(),
-        mozilla::Nothing(), MIRType::Int32, MWideningOp::None,
-        AliasSet::Load(AliasSet::WasmArrayNumElements),
-        mozilla::Some(trapSiteDesc()));
+    auto* numElements = MWasmLoadInternalField::New(
+        alloc(), arrayObject, MIRType::Int32,
+        WasmArrayObject::offsetOfNumElements(), mozilla::Some(trapSiteDesc()));
     if (!numElements) {
       return nullptr;
     }
@@ -5208,11 +5204,9 @@ class FunctionCompiler {
   [[nodiscard]] MDefinition* getWasmArrayObjectData(MDefinition* arrayObject) {
     MOZ_ASSERT(arrayObject->type() == MIRType::WasmAnyRef);
 
-    auto* data = MWasmLoadField::New(
-        alloc(), arrayObject, nullptr, WasmArrayObject::offsetOfData(),
-        mozilla::Nothing(), MIRType::WasmArrayData, MWideningOp::None,
-        AliasSet::Load(AliasSet::WasmArrayDataPointer),
-        mozilla::Some(trapSiteDesc()));
+    auto* data = MWasmLoadInternalField::New(
+        alloc(), arrayObject, MIRType::WasmArrayData,
+        WasmArrayObject::offsetOfData(), mozilla::Some(trapSiteDesc()));
     if (!data) {
       return nullptr;
     }
@@ -5602,31 +5596,78 @@ class FunctionCompiler {
     MDefinition* ref = values.back();
     MOZ_ASSERT(ref->type() == MIRType::WasmAnyRef);
 
-    MDefinition* success = refTest(ref, destType);
-    if (!success) {
+    // We generally want to emit an MWasmRefTest, an MTest, and an MWasmRefCast
+    // along the test-success branch. The cast is immovable but should be a
+    // no-op 100% of the time because of our test/cast optimizations.
+
+    MDefinition* refTestSuccess = refTest(ref, destType);
+    if (!refTestSuccess) {
       return false;
     }
 
-    MTest* test;
-    if (onSuccess) {
-      test = MTest::New(alloc(), success, nullptr, fallthroughBlock);
-      if (!test || !addControlFlowPatch(test, labelRelativeDepth,
-                                        MTest::TrueBranchIndex, branchHint)) {
-        return false;
-      }
-    } else {
-      test = MTest::New(alloc(), success, fallthroughBlock, nullptr);
+    if (!onSuccess) {
+      // For br_on_cast_fail, the fallthrough path gets the MWasmRefCast
+      // (because the cast succeeded) and we don't need to do anything fancy for
+      // the success path.
+
+      MTest* test =
+          MTest::New(alloc(), refTestSuccess, fallthroughBlock, nullptr);
       if (!test || !addControlFlowPatch(test, labelRelativeDepth,
                                         MTest::FalseBranchIndex, branchHint)) {
         return false;
       }
+      if (!pushDefs(values)) {
+        return false;
+      }
+      curBlock_->end(test);
+      curBlock_ = fallthroughBlock;
+
+      MDefinition* cast = refCast(ref, destType);
+      if (!cast) {
+        return false;
+      }
+      iter().setResult(cast);
+
+      return true;
     }
 
-    if (!pushDefs(values)) {
+    // For br_on_cast, the fallthrough uses the original ref (since the cast
+    // failed), while the success has a new block containing only the
+    // MWasmRefCast.
+
+    MBasicBlock* successBlock = nullptr;
+    if (!newBlock(curBlock_, &successBlock)) {
       return false;
     }
 
+    MTest* test =
+        MTest::New(alloc(), refTestSuccess, successBlock, fallthroughBlock);
+    if (!test) {
+      return false;
+    }
     curBlock_->end(test);
+    curBlock_ = successBlock;
+
+    MDefinition* cast = refCast(ref, destType);
+    if (!cast) {
+      return false;
+    }
+
+    DefVector castValues;
+    if (!castValues.appendAll(values)) {
+      return false;
+    }
+    castValues.back() = cast;
+    if (!pushDefs(castValues)) {
+      return false;
+    }
+
+    MGoto* jump = MGoto::New(alloc());
+    if (!jump || !addControlFlowPatch(jump, labelRelativeDepth,
+                                      MGoto::TargetIndex, branchHint)) {
+      return false;
+    }
+    curBlock_->end(jump);
     curBlock_ = fallthroughBlock;
     return true;
   }
@@ -5823,6 +5864,7 @@ class FunctionCompiler {
   bool emitResumeThrowRef();
   bool emitSwitch();
   bool emitGuardSuspending();
+  bool emitExternToCont();
 #endif
   bool emitGetLocal();
   bool emitSetLocal();
@@ -9853,6 +9895,17 @@ bool FunctionCompiler::emitGuardSuspending() {
   return true;
 }
 
+bool FunctionCompiler::emitExternToCont() {
+  uint32_t contTypeIndex;
+  MDefinition* ref;
+  if (!iter().readExternToCont(&contTypeIndex, &ref)) {
+    return false;
+  }
+
+  iter().setResult(ref);
+  return true;
+}
+
 #endif  // ENABLE_WASM_JSPI
 
 bool FunctionCompiler::emitBodyExprs() {
@@ -11025,6 +11078,8 @@ bool FunctionCompiler::emitBodyExprs() {
 #ifdef ENABLE_WASM_JSPI
           case uint32_t(MozOp::GuardSuspending):
             CHECK(emitGuardSuspending());
+          case uint32_t(MozOp::ExternToCont):
+            CHECK(emitExternToCont());
 #endif  // ENABLE_WASM_JSPI
 
           default:

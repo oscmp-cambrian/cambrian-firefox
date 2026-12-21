@@ -18,7 +18,11 @@ transforms:
 # https://wiki.mozilla.org/Sheriffing/Job_Visibility_Policy
 
 task-defaults:
-    run-on-repo-type: [hg]
+    priority:
+        by-project:
+            autoland: high
+            mozilla-central: medium
+            default: null
     attributes:
         retrigger: true
     use-python:
@@ -124,6 +128,7 @@ tasks:
                 linux.*64-tsan(-qr)?/opt: 4
                 default: 1
         variants:
+            - geckoview-isolated-process
             - no-fission
             - webrender-sw+no-fission
             - webrender-sw
@@ -132,13 +137,13 @@ tasks:
             by-variant:
                 webrender-sw+no-fission:
                     by-test-platform:
-                        android-em.*/debug: built-projects
                         linux2404-64/.*: ['mozilla-central']
                         linux2404-64-shippable/opt: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
                         default: []
                 webrender-sw:
                     by-test-platform:
+                        android-em.*/debug: built-projects
                         macosx.*64(-qr)?/debug: built-projects
                         linux.*64(-qr)?/debug: built-projects
                         linux.*64-tsan(-qr)?/opt: built-projects
@@ -148,22 +153,18 @@ tasks:
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-em.*/debug-isolated-process: []
                         linux2404-64/.*: ['mozilla-central']
                         linux2404-64-shippable/opt: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
-                        android.*: built-projects
                         default: []
                 inc-origin-init: []
+                geckoview-isolated-process:
+                    by-test-platform:
+                        android-em.*/debug: ['trunk']
+                        default: []
                 default:
                     by-test-platform:
-                        android.*: []
                         .*-wayland/debug.*: []
-                        # Compositor shutdown assertion in DisconnectApzcTreeManager
-                        # on headless macOS aarch64 VM workers (Bug 2039987 family);
-                        # same pattern excludes jsreftest, marionette-unittest, and
-                        # mochitest-remote on this platform.
-                        macosx1500-aarch64-vms/debug: []
                         default: built-projects
         max-run-time: 3600
         mozharness:
@@ -182,10 +183,10 @@ tasks:
                     by-test-platform:
                         linux.*: 2
                         default: default
+                geckoview-isolated-process: 2
                 default:
                     by-test-platform:
                         android-hw-.*(-qr)?/.*: 2
-                        android-em.*/debug-isolated-process: 3
                         default: default
 
     crashtest-qr:
@@ -198,12 +199,7 @@ tasks:
                 default: default
         test-manifest-loader: null  # don't load tests in the taskgraph
         chunks: 1
-        variants:
-            - no-fission
-        run-on-projects:
-            by-variant:
-                no-fission: built-projects
-                default: []
+        run-on-projects: built-projects
         max-run-time: 1200
         tier: 2
         virtualization: virtual
@@ -223,8 +219,6 @@ tasks:
         test-manifest-loader: null  # don't load tests in the taskgraph
         chunks:
             by-test-platform:
-                android-hw.*/debug: 12
-                android-hw.*/opt: 6
                 windows.*-asan.*/opt: 6
                 windows.*-ccov.*/opt: 5
                 windows.*/debug: 4
@@ -249,13 +243,9 @@ tasks:
                         linux2404-64/.*: ['mozilla-central']
                         linux2404-64-shippable/opt: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
-                        android-hw-.*-aarch64(?:-shippable)?(-qr)?/.*: ['mozilla-central', 'release']
-                        android-hw-.*-arm7(?:-shippable)?(-qr)?/.*: ['mozilla-central', 'release']
-                        android.*: built-projects
                         default: []
                 default:
                     by-test-platform:
-                        android.*/.*: []
                         # Compositor shutdown crash in DisconnectApzcTreeManager
                         # on headless macOS aarch64 VM workers (Bug 2038639 family).
                         # opt builds finish before the crash window; debug consistently
@@ -297,6 +287,7 @@ tasks:
                 default: 8
         variants:
             - draw-snapshot
+            - geckoview-isolated-process
             - no-fission
             - no-gpu-process
             - webrender-dcomp-disabled
@@ -313,13 +304,13 @@ tasks:
                         default: []
                 webrender-sw+no-fission:
                     by-test-platform:
-                        android-em.*/debug: built-projects
                         linux2404-64/debug: ['mozilla-central']
                         linux2404-64(-shippable)?/opt: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
                         default: []
                 webrender-sw:
                     by-test-platform:
+                        android-em.*/debug: built-projects
                         linux2404-64/.*: built-projects
                         linux2404-64-asan/opt: built-projects
                         linux2404-64-tsan/opt: built-projects
@@ -328,11 +319,13 @@ tasks:
                         default: []
                 no-fission:
                     by-test-platform:
-                        android-em.*/debug-isolated-process: ['trunk']
                         linux2404-64/debug: ['mozilla-central']
                         linux2404-64(-shippable)?/opt: ['mozilla-central']
                         linux2404-64-asan/opt: ['mozilla-central']
-                        android.*: built-projects
+                        default: []
+                geckoview-isolated-process:
+                    by-test-platform:
+                        android-em.*/debug: ['trunk']
                         default: []
                 no-gpu-process:
                     by-test-platform:
@@ -343,7 +336,6 @@ tasks:
                         default: built-projects
                 default:
                     by-test-platform:
-                        android.*: []
                         .*-wayland.*: []
                         linux.*-asan.*/opt: []
                         default: built-projects
@@ -372,10 +364,8 @@ tasks:
                     by-test-platform:
                         linux.*: 2
                         default: default
-                default:
-                    by-test-platform:
-                        android-em.*/debug-isolated-process: 2
-                        default: default
+                geckoview-isolated-process: 2
+                default: default
 
     reftest-qr:
         description: "Reftest webrender run"
@@ -387,13 +377,11 @@ tasks:
         chunks: 2
         test-manifest-loader: null  # don't load tests in the taskgraph
         variants:
-            - no-fission
             - no-gpu-process
-        run-without-variant: false
         run-on-projects:
             by-variant:
-                no-fission: built-projects
                 no-gpu-process: built-projects
+                default: built-projects
         max-run-time: 2400
         mozharness:
             chunked: true

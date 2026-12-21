@@ -36,7 +36,6 @@ public class IPProtectionController {
     SERVICE_STATE_UNINITIALIZED,
     SERVICE_STATE_UNAVAILABLE,
     SERVICE_STATE_UNAUTHENTICATED,
-    SERVICE_STATE_OPTED_OUT,
     SERVICE_STATE_READY
   })
   public @interface ServiceState {}
@@ -50,9 +49,6 @@ public class IPProtectionController {
   /** The user is signed out but eligible. */
   public static final int SERVICE_STATE_UNAUTHENTICATED = 2;
 
-  /** The user has opted out from using VPN. */
-  public static final int SERVICE_STATE_OPTED_OUT = 3;
-
   /** The service is ready to be activated. */
   public static final int SERVICE_STATE_READY = 4;
 
@@ -64,8 +60,6 @@ public class IPProtectionController {
         return SERVICE_STATE_UNAVAILABLE;
       case "unauthenticated":
         return SERVICE_STATE_UNAUTHENTICATED;
-      case "optedout":
-        return SERVICE_STATE_OPTED_OUT;
       case "ready":
         return SERVICE_STATE_READY;
       default:
@@ -258,6 +252,22 @@ public class IPProtectionController {
     default @NonNull GeckoResult<String> onTokenRequest() {
       return GeckoResult.fromException(new RuntimeException(ERROR_LOGIN_NEEDED));
     }
+
+    /**
+     * Invoked when a token previously returned by {@link #onTokenRequest} was rejected and must not
+     * be used again. The embedder should drop it, so that the next {@link #onTokenRequest} returns
+     * a fresh one.
+     *
+     * <p>The request that hit the rejection stays pending until the returned {@link GeckoResult}
+     * completes, so complete it on every path. The default implementation is a no-op.
+     *
+     * @param token The rejected token.
+     * @return A {@link GeckoResult} that completes once the token has been dropped.
+     */
+    @UiThread
+    default @NonNull GeckoResult<Void> onTokenRejected(final @NonNull String token) {
+      return GeckoResult.fromValue(null);
+    }
   }
 
   /** Delegate for receiving IP protection state notifications. */
@@ -306,6 +316,7 @@ public class IPProtectionController {
             "GeckoView:IPProtection:IPPProxyManager:UsageChanged",
             "GeckoView:IPProtection:ServerList:ListChanged",
             "GeckoView:IPProtection:GetToken",
+            "GeckoView:IPProtection:TokenRejected",
             "GeckoView:IPProtection:GPI:WarmUp",
             "GeckoView:IPProtection:GPI:RequestToken");
   }
@@ -586,6 +597,7 @@ public class IPProtectionController {
 
   /** Exception type for IP proxy errors. */
   public static class IPProxyException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
 
     /** An unexpected error occurred. */
     public static final int ERROR_UNKNOWN = -1;
@@ -789,6 +801,18 @@ public class IPProtectionController {
                           result.putString("token", token);
                           return result;
                         }));
+            break;
+          }
+        case "GeckoView:IPProtection:TokenRejected":
+          {
+            final AuthProvider provider = tryAuthProvider(event, callback);
+            if (provider == null) return;
+            final String token = message.getString("token", "");
+            if (token.isEmpty()) {
+              callback.sendError(ERROR_LOGIN_NEEDED);
+              break;
+            }
+            callback.resolveTo(provider.onTokenRejected(token));
             break;
           }
         case "GeckoView:IPProtection:GPI:WarmUp":

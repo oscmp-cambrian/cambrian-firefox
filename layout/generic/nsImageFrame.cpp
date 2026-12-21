@@ -77,6 +77,7 @@
 #include "mozilla/dom/BrowserChild.h"
 #include "mozilla/dom/HTMLAnchorElement.h"
 #include "mozilla/dom/Link.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/Selection.h"
 #include "nsBidiPresUtils.h"
 #include "nsBidiUtils.h"
@@ -87,7 +88,6 @@
 #include "nsIContent.h"
 #include "nsIURIMutator.h"
 #include "nsLayoutUtils.h"
-#include "nsRange.h"
 #include "nsStyleStructInlines.h"
 
 using namespace mozilla;
@@ -368,8 +368,8 @@ static bool SizeDependsOnIntrinsicSize(const ReflowInput& aReflowInput) {
 }
 
 nsIFrame* NS_NewImageFrame(PresShell* aPresShell, ComputedStyle* aStyle) {
-  return new (aPresShell) nsImageFrame(aStyle, aPresShell->GetPresContext(),
-                                       nsImageFrame::Kind::ImageLoadingContent);
+  return new nsImageFrame(aStyle, aPresShell->GetPresContext(),
+                          nsImageFrame::Kind::ImageLoadingContent);
 }
 
 static bool ShouldCreateImageFrameForContentProperty(
@@ -383,33 +383,31 @@ nsIFrame* NS_NewXULImageFrame(PresShell* aPresShell, ComputedStyle* aStyle) {
   auto kind = ShouldCreateImageFrameForContentProperty(*aStyle)
                   ? nsImageFrame::Kind::ContentProperty
                   : nsImageFrame::Kind::XULImage;
-  return new (aPresShell)
-      nsImageFrame(aStyle, aPresShell->GetPresContext(), kind);
+  return new nsImageFrame(aStyle, aPresShell->GetPresContext(), kind);
 }
 
 nsIFrame* NS_NewImageFrameForContentProperty(PresShell* aPresShell,
                                              ComputedStyle* aStyle) {
-  return new (aPresShell) nsImageFrame(aStyle, aPresShell->GetPresContext(),
-                                       nsImageFrame::Kind::ContentProperty);
+  return new nsImageFrame(aStyle, aPresShell->GetPresContext(),
+                          nsImageFrame::Kind::ContentProperty);
 }
 
 nsIFrame* NS_NewImageFrameForGeneratedContentIndex(PresShell* aPresShell,
                                                    ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsImageFrame(aStyle, aPresShell->GetPresContext(),
-                   nsImageFrame::Kind::ContentPropertyAtIndex);
+  return new nsImageFrame(aStyle, aPresShell->GetPresContext(),
+                          nsImageFrame::Kind::ContentPropertyAtIndex);
 }
 
 nsIFrame* NS_NewImageFrameForListStyleImage(PresShell* aPresShell,
                                             ComputedStyle* aStyle) {
-  return new (aPresShell) nsImageFrame(aStyle, aPresShell->GetPresContext(),
-                                       nsImageFrame::Kind::ListStyleImage);
+  return new nsImageFrame(aStyle, aPresShell->GetPresContext(),
+                          nsImageFrame::Kind::ListStyleImage);
 }
 
 nsIFrame* NS_NewImageFrameForViewTransition(PresShell* aPresShell,
                                             ComputedStyle* aStyle) {
-  return new (aPresShell) nsImageFrame(aStyle, aPresShell->GetPresContext(),
-                                       nsImageFrame::Kind::ViewTransition);
+  return new nsImageFrame(aStyle, aPresShell->GetPresContext(),
+                          nsImageFrame::Kind::ViewTransition);
 }
 
 bool nsImageFrame::ShouldShowBrokenImageIcon() const {
@@ -451,8 +449,7 @@ bool nsImageFrame::ShouldShowBrokenImageIcon() const {
 
 nsImageFrame* nsImageFrame::CreateContinuingFrame(
     mozilla::PresShell* aPresShell, ComputedStyle* aStyle) const {
-  return new (aPresShell)
-      nsImageFrame(aStyle, aPresShell->GetPresContext(), mKind);
+  return new nsImageFrame(aStyle, aPresShell->GetPresContext(), mKind);
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsImageFrame)
@@ -2189,17 +2186,19 @@ ImgDrawResult nsImageFrame::DisplayAltFeedbackWithoutLayer(
 
       SVGImageContext svgContext;
       Maybe<ImageIntRegion> region;
+      bool rasterizedForDest = false;
       IntSize decodeSize =
           nsLayoutUtils::ComputeImageContainerDrawingParameters(
-              imgCon, this, destRect, destRect, aSc, aFlags, svgContext,
-              region);
+              imgCon, this, destRect, destRect, aBuilder, aSc, aFlags,
+              svgContext, region, &rasterizedForDest);
       RefPtr<image::WebRenderImageProvider> provider;
       result = imgCon->GetImageProvider(aManager->LayerManager(), decodeSize,
                                         svgContext, region, aFlags,
                                         getter_AddRefs(provider));
       if (provider) {
         bool wrResult = aManager->CommandBuilder().PushImageProvider(
-            aItem, provider, result, aBuilder, aResources, destRect, bounds);
+            aItem, provider, result, aBuilder, aResources, destRect, bounds,
+            rasterizedForDest && !region);
         result &= wrResult ? ImgDrawResult::SUCCESS : ImgDrawResult::NOT_READY;
       } else {
         // We don't use &= here because we want the result to be NOT_READY so
@@ -2224,7 +2223,7 @@ ImgDrawResult nsImageFrame::DisplayAltFeedbackWithoutLayer(
       auto borderWidths = wr::ToBorderWidths(1.0, 1.0, 1.0, 1.0);
       wr::BorderSide side = {color, wr::BorderStyle::Solid};
       wr::BorderSide sides[4] = {side, side, side, side};
-      Range<const wr::BorderSide> sidesRange(sides, 4);
+      mozilla::Range<const wr::BorderSide> sidesRange(sides, 4);
       aBuilder.PushBorder(dest, wrBounds, isBackfaceVisible, borderWidths,
                           sidesRange, wr::EmptyBorderRadius());
 
@@ -2236,7 +2235,7 @@ ImgDrawResult nsImageFrame::DisplayAltFeedbackWithoutLayer(
           rect, PresContext()->AppUnitsPerDevPixel());
       dest = wr::ToLayoutRect(devPxRect);
 
-      aBuilder.PushRoundedRect(dest, wrBounds, isBackfaceVisible, color);
+      aBuilder.PushEllipse(dest, wrBounds, isBackfaceVisible, color);
     }
 
     // Reduce the inner rect by the width of the icon, and leave an
@@ -2392,34 +2391,24 @@ nsRect nsDisplayImage::GetDestRectViewTransition() const {
     return destRect;
   }
 
-  // Scale the ink overflow offset to maintain its position relative to
-  // the destination border box, as if the offset scaled with the element.
-  auto xRatio = static_cast<float>(inkOverflowRect.X()) / borderBoxSize.Width();
-  auto yRatio =
-      static_cast<float>(inkOverflowRect.Y()) / borderBoxSize.Height();
-  auto scaledX = std::round(xRatio * destRect.Width());
-  auto scaledY = std::round(yRatio * destRect.Height());
+  // The snapshot covers the active rect if the capture was restricted, or the
+  // ink overflow rect otherwise, both relative to the captured element's border
+  // box. Scale it to maintain its position and size relative to the
+  // destination border box, as if it scaled with the element.
+  const nsRect& capturedRect = activeRect ? *activeRect : inkOverflowRect;
+  auto xRatio = static_cast<float>(capturedRect.X()) / borderBoxSize.Width();
+  auto yRatio = static_cast<float>(capturedRect.Y()) / borderBoxSize.Height();
+  const nsPoint scaledOffset(std::round(xRatio * destRect.Width()),
+                             std::round(yRatio * destRect.Height()));
 
-  const nsPoint scaledInkOverflowOffset(scaledX, scaledY);
-
-  // Scale destRect’s size to match the captured element’s relative ink overflow
-  // size.
   auto widthRatio =
-      static_cast<float>(inkOverflowRect.Width()) / borderBoxSize.Width();
+      static_cast<float>(capturedRect.Width()) / borderBoxSize.Width();
   auto heightRatio =
-      static_cast<float>(inkOverflowRect.Height()) / borderBoxSize.Height();
-  const nsSize scaledInkOverflowSize(
-      std::round(widthRatio * destRect.Width()),
-      std::round(heightRatio * destRect.Height()));
+      static_cast<float>(capturedRect.Height()) / borderBoxSize.Height();
+  const nsSize scaledSize(std::round(widthRatio * destRect.Width()),
+                          std::round(heightRatio * destRect.Height()));
 
-  destRect = nsRect(destRect.TopLeft() + scaledInkOverflowOffset,
-                    scaledInkOverflowSize);
-
-  if (activeRect) {
-    destRect = destRect.Intersect(activeRect.value());
-  }
-
-  return destRect;
+  return nsRect(destRect.TopLeft() + scaledOffset, scaledSize);
 }
 
 nsRegion nsDisplayImage::GetOpaqueRegion(nsDisplayListBuilder* aBuilder,
@@ -2495,8 +2484,10 @@ WebRenderCommandsResult nsDisplayImage::CreateWebRenderCommands(
 
   SVGImageContext svgContext;
   Maybe<ImageIntRegion> region;
+  bool rasterizedForDest = false;
   IntSize decodeSize = nsLayoutUtils::ComputeImageContainerDrawingParameters(
-      image, mFrame, destRect, destRect, aSc, flags, svgContext, region);
+      image, mFrame, destRect, destRect, aBuilder, aSc, flags, svgContext,
+      region, &rasterizedForDest);
 
   RefPtr<image::WebRenderImageProvider> provider;
   ImgDrawResult drawResult =
@@ -2572,7 +2563,8 @@ WebRenderCommandsResult nsDisplayImage::CreateWebRenderCommands(
   // failure will be due to resource constraints and fallback is unlikely to
   // help us. Hence we can ignore the return value from PushImage.
   aManager->CommandBuilder().PushImageProvider(
-      this, provider, drawResult, aBuilder, aResources, destRect, destRect);
+      this, provider, drawResult, aBuilder, aResources, destRect, destRect,
+      rasterizedForDest && !region);
   return Ok();
 }
 
@@ -2821,12 +2813,12 @@ bool nsImageFrame::IsLeafDynamic() const {
 nsIContent* nsImageFrame::GetExplicitEventTargetContent(
     const WidgetEvent* aEvent /* = nullptr */) const {
   if (mImageMap && aEvent) {
-    // XXX We need to make this special check for area element's capturing the
-    // mouse due to bug 135040. Remove it once that's fixed.
+    // Areas capturing the mouse need the image frame to be their target.
     nsIContent* capturingContent = aEvent->HasMouseEventMessage()
                                        ? PresShell::GetCapturingContent()
                                        : nullptr;
-    if (capturingContent && capturingContent->GetPrimaryFrame() == this) {
+    if (capturingContent &&
+        nsLayoutUtils::GetPrimaryOrAreaImageFrame(capturingContent) == this) {
       return capturingContent;
     }
     const CSSIntPoint p = TranslateEventCoords(
@@ -2885,7 +2877,7 @@ nsresult nsImageFrame::HandleEvent(nsPresContext* aPresContext,
           NS_ENSURE_SUCCESS(rv, rv);
 
           spec += nsPrintfCString("?%d,%d", p.x.value, p.y.value);
-          rv = NS_MutateURI(uri).SetSpec(spec).Finalize(uri);
+          rv = NS_NewURI(getter_AddRefs(uri), spec);
           NS_ENSURE_SUCCESS(rv, rv);
 
           if (aEvent->mMessage == ePointerClick &&
@@ -2896,7 +2888,7 @@ nsresult nsImageFrame::HandleEvent(nsPresContext* aPresContext,
                 aEvent->IsTrusted() ? UserNavigationInvolvement::Activation
                                     : UserNavigationInvolvement::None);
           } else {
-            nsContentUtils::TriggerLinkMouseOver(anchorNode, uri, target);
+            nsContentUtils::TriggerLinkMouseOver(anchorNode, uri);
           }
         }
       }

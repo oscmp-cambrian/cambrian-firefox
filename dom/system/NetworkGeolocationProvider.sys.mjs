@@ -3,32 +3,27 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import { NetworkGeoPositionObject } from "moz-src:///dom/system/NetworkGeoPosition.sys.mjs";
 
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  LocationHelper: "resource://gre/modules/LocationHelper.sys.mjs",
+  LocationHelper: "moz-src:///dom/base/LocationHelper.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+  NetworkGeolocationCache:
+    "moz-src:///dom/system/NetworkGeolocationCache.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
 // GeolocationPositionError has no interface object, so we can't use that here.
 const POSITION_UNAVAILABLE = 2;
 
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "gNetworkGeolocationLogLevel",
-  "geo.provider.network.loglevel",
-  "Off"
+ChromeUtils.defineLazyGetter(lazy, "log", () =>
+  console.createInstance({
+    maxLogLevelPref: "geo.provider.network.loglevel",
+    logModule: "NetworkGeolocationProvider",
+  })
 );
-
-ChromeUtils.defineLazyGetter(lazy, "log", () => {
-  let consoleOptions = {
-    maxLogLevelPref: lazy.gNetworkGeolocationLogLevel,
-    prefix: "NetworkGeolocationProvider",
-  };
-  return console.createInstance(consoleOptions);
-});
 
 // Registrable domains of the network geolocation services we report on
 // individually, mapped to their geolocation.network_provider Glean label.
@@ -66,117 +61,6 @@ export function networkProviderLabel(url) {
 
   return "other";
 }
-
-function CachedRequest(loc, wifiList) {
-  this.location = loc;
-
-  let wifis = new Set();
-  if (wifiList) {
-    for (let i = 0; i < wifiList.length; i++) {
-      wifis.add(wifiList[i].macAddress);
-    }
-  }
-
-  this.hasWifis = () => wifis.size > 0;
-
-  // if 50% of the SSIDS match
-  this.isWifiApproxEqual = function (wifiList) {
-    if (!this.hasWifis()) {
-      return false;
-    }
-
-    // if either list is a 50% subset of the other, they are equal
-    let common = 0;
-    for (let i = 0; i < wifiList.length; i++) {
-      if (wifis.has(wifiList[i].macAddress)) {
-        common++;
-      }
-    }
-    let kPercentMatch = 0.5;
-    return common >= Math.max(wifis.size, wifiList.length) * kPercentMatch;
-  };
-
-  this.isGeoip = function () {
-    return !this.hasWifis();
-  };
-}
-
-/** @type {CachedRequest?} */
-var gCachedRequest = null;
-var gDebugCacheReasoning = ""; // for logging the caching logic
-
-// This function serves two purposes:
-// 1) do we have a cached request
-// 2) is the cached request better than what newWifiList will obtain
-// If the cached request exists, and we know it to have greater accuracy
-// by the nature of its origin (wifi/geoip), use its cached location.
-//
-// If there is more source info than the cached request had, return false
-// In other cases, MLS is known to produce better/worse accuracy based on the
-// inputs, so base the decision on that.
-function isCachedRequestMoreAccurateThanServerRequest(newWifiList) {
-  gDebugCacheReasoning = "";
-  let isNetworkRequestCacheEnabled = Services.prefs.getBoolPref(
-    "geo.provider.network.debug.requestCache.enabled",
-    true
-  );
-  // Mochitest needs this pref to simulate request failure
-  if (!isNetworkRequestCacheEnabled) {
-    gCachedRequest = null;
-  }
-
-  if (!gCachedRequest || !isNetworkRequestCacheEnabled) {
-    gDebugCacheReasoning = "No cached data";
-    return false;
-  }
-
-  if (!newWifiList) {
-    gDebugCacheReasoning = "New req. is GeoIP.";
-    return true;
-  }
-
-  let hasEqualWifis = false;
-  if (newWifiList) {
-    hasEqualWifis = gCachedRequest.isWifiApproxEqual(newWifiList);
-  }
-
-  gDebugCacheReasoning = `EqualWifis: ${hasEqualWifis}`;
-
-  if (gCachedRequest.hasWifis() && hasEqualWifis) {
-    gDebugCacheReasoning += ", Wifi only.";
-    return true;
-  }
-
-  return false;
-}
-
-function NetworkGeoCoordsObject(lat, lon, acc) {
-  this.latitude = lat;
-  this.longitude = lon;
-  this.accuracy = acc;
-
-  // Neither GLS nor MLS return the following properties, so set them to NaN
-  // here. nsGeoPositionCoords will convert NaNs to null for optional properties
-  // of the JavaScript Coordinates object.
-  this.altitude = NaN;
-  this.altitudeAccuracy = NaN;
-  this.heading = NaN;
-  this.speed = NaN;
-}
-
-NetworkGeoCoordsObject.prototype = {
-  QueryInterface: ChromeUtils.generateQI(["nsIDOMGeoPositionCoords"]),
-};
-
-function NetworkGeoPositionObject(lat, lng, acc) {
-  this.coords = new NetworkGeoCoordsObject(lat, lng, acc);
-  this.address = null;
-  this.timestamp = Date.now();
-}
-
-NetworkGeoPositionObject.prototype = {
-  QueryInterface: ChromeUtils.generateQI(["nsIDOMGeoPosition"]),
-};
 
 export function NetworkGeolocationProvider() {
   /*
@@ -321,11 +205,6 @@ NetworkGeolocationProvider.prototype = {
       return;
     }
 
-    // The request cache is intentionally retained across shutdown so a recent
-    // position can be reused across the provider's stop/restart cycles within a
-    // browser run, instead of cold-starting a network request for each
-    // intermittent geolocation use.
-
     if (this.timer) {
       this.timer.cancel();
       this.timer = null;
@@ -419,33 +298,42 @@ NetworkGeolocationProvider.prototype = {
       data.wifiAccessPoints = wifiData;
     }
 
-    let useCached = isCachedRequestMoreAccurateThanServerRequest(
+    let cachedLocation = await lazy.NetworkGeolocationCache.getValidLocation(
       data.wifiAccessPoints
     );
 
     lazy.log.debug(
-      "Use request cache:" + useCached + " reason:" + gDebugCacheReasoning
+      "Use request cache:" +
+        !!cachedLocation +
+        " reason:" +
+        lazy.NetworkGeolocationCache.debugReason
     );
 
-    if (useCached) {
+    if (cachedLocation) {
       Glean.geolocation.geolocationCacheHit.NetworkGeolocationProvider.add();
 
-      gCachedRequest.location.timestamp = Date.now();
+      cachedLocation.timestamp = Date.now();
       if (this.listener) {
-        this.listener.update(gCachedRequest.location);
+        this.listener.update(cachedLocation);
       }
       return;
     }
 
     // From here on, do a network geolocation request //
     let url = Services.urlFormatter.formatURLPref("geo.provider.network.url");
-    let logStr = data.wifiAccessPoints ? " with wifi APs" : "";
-    lazy.log.info(
-      `Sending IP-address-based geolocation request${logStr} to network service: ${url}`
-    );
 
     let result;
     try {
+      // formatURLPref() returns about:blank for a pref without a value.
+      if (!url || url == "about:blank") {
+        throw new Error("No network geolocation service URL is configured");
+      }
+
+      let logStr = data.wifiAccessPoints ? " with wifi APs" : "";
+      lazy.log.info(
+        `Sending IP-address-based geolocation request${logStr} to network service: ${url}`
+      );
+
       result = await this.fetchLocation(url, wifiData);
       lazy.log.info(
         `geo provider reported: ${result.location.lng}:${result.location.lat}`
@@ -460,7 +348,7 @@ NetworkGeolocationProvider.prototype = {
         this.listener.update(newLocation);
       }
 
-      gCachedRequest = new CachedRequest(newLocation, data.wifiAccessPoints);
+      lazy.NetworkGeolocationCache.store(newLocation, data.wifiAccessPoints);
 
       // Recovered: if we had backed off, return the timer to normal cadence.
       if (this._currentTimerInterval !== this._wifiMonitorTimeout) {
@@ -531,7 +419,26 @@ NetworkGeolocationProvider.prototype = {
       );
     }
 
-    let result = response.json();
+    let result;
+    try {
+      result = await response.json();
+    } catch (err) {
+      Glean.geolocation.networkFailures[label].add();
+      throw new Error("The geolocation provider returned a non-JSON response", {
+        cause: err,
+      });
+    }
+
+    if (
+      typeof result?.location?.lat != "number" ||
+      typeof result.location.lng != "number"
+    ) {
+      Glean.geolocation.networkFailures[label].add();
+      throw new Error(
+        "The geolocation provider returned a response without a location"
+      );
+    }
+
     return result;
   },
 };

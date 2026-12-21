@@ -89,7 +89,6 @@
 #include "mozilla/OperatorNewExtensions.h"
 #include "mozilla/ReentrancyGuard.h"
 #include "mozilla/UniquePtr.h"
-#include "mozilla/WrappingOperations.h"
 
 namespace mozilla {
 
@@ -140,10 +139,6 @@ template <class Key, class Value, class HashPolicy = DefaultHasher<Key>,
           class AllocPolicy = MallocAllocPolicy>
 class MOZ_STANDALONE_DEBUG HashMap {
   // -- Implementation details -----------------------------------------------
-
-  // HashMap is not copyable or assignable.
-  HashMap(const HashMap& hm) = delete;
-  HashMap& operator=(const HashMap& hm) = delete;
 
   using TableEntry = HashMapEntry<Key, Value>;
 
@@ -215,6 +210,10 @@ class MOZ_STANDALONE_DEBUG HashMap {
   // total capacity, including elements already present. Does nothing if the
   // map already has sufficient capacity.
   [[nodiscard]] bool reserve(uint32_t aLen) { return mImpl.reserve(aLen); }
+
+  // HashMap is not copyable or assignable.
+  HashMap(const HashMap& hm) = delete;
+  HashMap& operator=(const HashMap& hm) = delete;
 
   // -- Lookups --------------------------------------------------------------
 
@@ -468,10 +467,6 @@ template <class T, class HashPolicy = DefaultHasher<T>,
 class HashSet {
   // -- Implementation details -----------------------------------------------
 
-  // HashSet is not copyable or assignable.
-  HashSet(const HashSet& hs) = delete;
-  HashSet& operator=(const HashSet& hs) = delete;
-
   struct SetHashPolicy : HashPolicy {
     using Base = HashPolicy;
     using KeyType = T;
@@ -502,6 +497,10 @@ class HashSet {
   // HashSet is movable.
   HashSet(HashSet&& aRhs) = default;
   HashSet& operator=(HashSet&& aRhs) = default;
+
+  // HashSet is not copyable or assignable.
+  HashSet(const HashSet& hs) = delete;
+  HashSet& operator=(const HashSet& hs) = delete;
 
   // Swap the contents of this hash set with another.
   void swap(HashSet& aOther) { mImpl.swap(aOther.mImpl); }
@@ -1015,7 +1014,6 @@ class HashMapEntry {
   static size_t offsetOfKey() { return offsetof(HashMapEntry, key_); }
   static size_t offsetOfValue() { return offsetof(HashMapEntry, value_); }
 
- private:
   HashMapEntry(const HashMapEntry&) = delete;
   void operator=(const HashMapEntry&) = delete;
 };
@@ -1121,9 +1119,6 @@ class HashTableEntry {
 
   static bool isLiveHash(HashNumber hash) { return hash > sRemovedKey; }
 
-  HashTableEntry(const HashTableEntry&) = delete;
-  void operator=(const HashTableEntry&) = delete;
-
   NonConstT* valuePtr() { return reinterpret_cast<NonConstT*>(rawValuePtr()); }
 
   void destroyStoredT() {
@@ -1136,6 +1131,9 @@ class HashTableEntry {
   HashTableEntry() = default;
 
   ~HashTableEntry() { MOZ_MAKE_MEM_UNDEFINED(this, sizeof(*this)); }
+
+  HashTableEntry(const HashTableEntry&) = delete;
+  void operator=(const HashTableEntry&) = delete;
 
   void destroy() { destroyStoredT(); }
 
@@ -1482,10 +1480,6 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
     bool mRekeyed;
     bool mRemoved;
 
-    // ModIterator is movable but not copyable.
-    ModIterator(const ModIterator&) = delete;
-    void operator=(const ModIterator&) = delete;
-
    protected:
     explicit ModIterator(HashTable& aTable)
         : Iterator(aTable), mTable(aTable), mRekeyed(false), mRemoved(false) {}
@@ -1499,6 +1493,10 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
       aOther.mRekeyed = false;
       aOther.mRemoved = false;
     }
+
+    // ModIterator is movable but not copyable.
+    ModIterator(const ModIterator&) = delete;
+    void operator=(const ModIterator&) = delete;
 
     // Removes the current element from the table, leaving |get()| invalid until
     // the next call to |next()|.
@@ -1610,10 +1608,6 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
     aRhs.clearAndCompact();
   }
 
-  // HashTable is not copyable or assignable
-  HashTable(const HashTable&) = delete;
-  void operator=(const HashTable&) = delete;
-
   static const uint32_t CAP_BITS = 30;
 
  public:
@@ -1657,6 +1651,10 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
   MOZ_ALWAYS_INLINE uint64_t gen() const {
     return mGenAndHashShift >> sGenerationShift;
   }
+
+  // HashTable is not copyable or assignable
+  HashTable(const HashTable&) = delete;
+  void operator=(const HashTable&) = delete;
 
  private:
   void setGenAndHashShift(uint64_t aGeneration, uint8_t aHashShift) {
@@ -1788,21 +1786,35 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
  private:
   HashNumber hash1(HashNumber aHash0) const { return aHash0 >> hashShift(); }
 
-  struct DoubleHash {
-    HashNumber mHash2;
+  // Collisions are resolved via triangular quadratic probing.
+  // After testing the primary slot h1, we test h1+1, h1+3, h1+6, ...
+  // This keeps short chains close together in cache. It also has
+  // the valuable mathematical property that the triangular numbers
+  // will visit every slot of a power-of-two-sized table exactly once
+  // before repeating.
+  // See https://fgiesen.wordpress.com/2015/02/22/triangular-numbers-mod-2n/
+  struct ProbeSequence {
+    HashNumber mIndex;
     HashNumber mSizeMask;
+    HashNumber mStride = 0;
+
+    ProbeSequence(HashNumber aHash1, HashNumber aSizeMask)
+        : mIndex(aHash1), mSizeMask(aSizeMask) {}
+
+    HashNumber next() {
+      mStride++;
+      // mStride is the number of slots we've probed (not counting the
+      // initial slot). If it exceeds the capacity, then we've probed
+      // every slot without finding an empty slot, which can't happen
+      // because we rehash when 3/4 of slots are full.
+      MOZ_ASSERT(mStride <= mSizeMask);
+      mIndex = (mIndex + mStride) & mSizeMask;
+      return mIndex;
+    }
   };
 
-  DoubleHash hash2(HashNumber aCurKeyHash) const {
-    uint32_t sizeLog2 = kHashNumberBits - hashShift();
-    DoubleHash dh = {((aCurKeyHash << sizeLog2) >> hashShift()) | 1,
-                     (HashNumber(1) << sizeLog2) - 1};
-    return dh;
-  }
-
-  static HashNumber applyDoubleHash(HashNumber aHash1,
-                                    const DoubleHash& aDoubleHash) {
-    return WrappingSubtract(aHash1, aDoubleHash.mHash2) & aDoubleHash.mSizeMask;
+  ProbeSequence probeSequence(HashNumber aHash1) const {
+    return ProbeSequence(aHash1, rawCapacity() - 1);
   }
 
   static MOZ_ALWAYS_INLINE bool match(T& aEntry, const Lookup& aLookup) {
@@ -1819,6 +1831,8 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
 
   // Warning: in order for readonlyThreadsafeLookup() to be safe this
   // function must not modify the table in any way when Reason==ForNonAdd.
+  // js::jit::MacroAssembler::lookupMFBT has an inline copy of this code,
+  // and should be kept in sync.
   template <LookupReason Reason>
   MOZ_ALWAYS_INLINE Slot lookup(const Lookup& aLookup,
                                 HashNumber aKeyHash) const {
@@ -1840,8 +1854,8 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
       return slot;
     }
 
-    // Collision: double hash.
-    DoubleHash dh = hash2(aKeyHash);
+    // Collision: probe
+    ProbeSequence probe = probeSequence(h1);
 
     // Save the first removed entry pointer so we can recycle later.
     Maybe<Slot> firstRemoved;
@@ -1855,9 +1869,7 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
         }
       }
 
-      h1 = applyDoubleHash(h1, dh);
-
-      slot = slotForIndex(h1);
+      slot = slotForIndex(probe.next());
       if (slot.isFree()) {
         return firstRemoved.refOr(slot);
       }
@@ -1886,15 +1898,13 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
       return slot;
     }
 
-    // Collision: double hash.
-    DoubleHash dh = hash2(aKeyHash);
+    // Collision: probe.
+    ProbeSequence probe = probeSequence(h1);
 
     while (true) {
       slot.setCollision();
 
-      h1 = applyDoubleHash(h1, dh);
-
-      slot = slotForIndex(h1);
+      slot = slotForIndex(probe.next());
       if (!slot.isLive()) {
         return slot;
       }
@@ -2022,7 +2032,7 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
 
       HashNumber keyHash = src.getKeyHash();
       HashNumber h1 = hash1(keyHash);
-      DoubleHash dh = hash2(keyHash);
+      ProbeSequence probe = probeSequence(h1);
       Slot tgt = slotForIndex(h1);
       while (true) {
         if (!tgt.hasCollision()) {
@@ -2031,8 +2041,7 @@ class MOZ_STANDALONE_DEBUG HashTable : private AllocPolicy {
           break;
         }
 
-        h1 = applyDoubleHash(h1, dh);
-        tgt = slotForIndex(h1);
+        tgt = slotForIndex(probe.next());
       }
     }
 

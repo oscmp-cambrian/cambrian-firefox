@@ -15,6 +15,7 @@
 #include "logging.h"
 #include "mozilla/DataMutex.h"
 #include "mozilla/Preferences.h"
+#include "mozilla/net/WebrtcProxyConfig.h"
 #include "nsThreadUtils.h"
 #include "nsXPCOM.h"
 #include "sigslot.h"
@@ -34,6 +35,7 @@
 #include "ice_media_stream.h"
 #include "ice_peer_ctx.h"
 #include "mozilla/net/DNS.h"
+#include "nr_socket_proxy_config.h"
 #include "nr_socket_prsock.h"
 #include "nricectx.h"
 #include "nricemediastream.h"
@@ -65,6 +67,8 @@ MOZ_RUNINIT const std::string kBogusIceCandidate(
 
 MOZ_RUNINIT const std::string kUnreachableHostIceCandidate(
     (char*)"candidate:0 1 UDP 2113601790 192.168.178.20 50769 typ host");
+MOZ_RUNINIT const std::string kUnreachableMDNSIceCandidate(
+    (char*)"candidate:0 1 UDP 2113601790 host.local 50769 typ host");
 
 namespace {
 
@@ -291,7 +295,14 @@ class SchedulableTrickleCandidate {
     if (timer_handle_) NR_async_timer_cancel(timer_handle_);
   }
 
+  // Trickle this candidate in |ms|. A candidate that has been rewritten to the
+  // empty string is dropped instead.
   void Schedule(unsigned int ms) {
+    MOZ_ASSERT(!in_attributes_);
+    if (candidate_.empty()) {
+      std::cerr << "Dropping candidate for stream " << stream_ << std::endl;
+      return;
+    }
     std::cerr << "Scheduling " << Candidate() << " in " << ms << "ms"
               << std::endl;
     test_utils_->SyncDispatchToSTS(
@@ -302,6 +313,18 @@ class SchedulableTrickleCandidate {
     MOZ_ASSERT(!timer_handle_);
     NR_ASYNC_TIMER_SET(ms, Trickle_cb, this, &timer_handle_);
   }
+
+  // Put this candidate in the attribute list at Connect() instead of trickling
+  // it, as if the remote had it in its SDP. Must be called before Connect(); to
+  // get at the candidates that early, pass the remote to
+  // IceTestPeer::ControlTrickle(). A candidate that has been rewritten to the
+  // empty string is dropped instead.
+  void PutInAttributes() {
+    MOZ_ASSERT(!timer_handle_);
+    in_attributes_ = true;
+  }
+
+  bool InAttributes() const { return in_attributes_ && !candidate_.empty(); }
 
   static void Trickle_cb(NR_SOCKET s, int how, void* cb_arg) {
     static_cast<SchedulableTrickleCandidate*>(cb_arg)->Trickle();
@@ -331,6 +354,7 @@ class SchedulableTrickleCandidate {
   std::string candidate_;
   std::string ufrag_;
   void* timer_handle_;
+  bool in_attributes_ = false;
   MtransportTestUtils* test_utils_;
 
   DISALLOW_COPY_ASSIGN(SchedulableTrickleCandidate);
@@ -349,6 +373,7 @@ class IceTestPeer : public sigslot::has_slots<> {
         mGatheringStates("IceTestPeer::mGatheringStates"),
         ready_ct_(0),
         ice_reached_checking_(false),
+        expect_gather_failure_(false),
         received_(0),
         sent_(0),
         dns_resolver_(new NrIceResolver()),
@@ -400,6 +425,107 @@ class IceTestPeer : public sigslot::has_slots<> {
     stream.SetIceCredentials(ufrag, pwd);
   }
 
+  void ResizeCandidatePool_s(uint8_t size, nsresult* result) {
+    *result = ice_ctx_->ResizeCandidatePool(size, "poolufrag",
+                                            "poolpwd0123456789012345");
+  }
+
+  nsresult ResizeCandidatePool(uint8_t size) {
+    nsresult result = NS_ERROR_NOT_INITIALIZED;
+    test_utils_->SyncDispatchToSTS(
+        WrapRunnable(this, &IceTestPeer::ResizeCandidatePool_s, size, &result));
+    return result;
+  }
+
+  // Counts what the stream would pair with, signaled or not.
+  void LocalCandidateCount_s(size_t stream, NrIceCandidate::Type type,
+                             size_t* count) {
+    std::vector<NrIceCandidate> candidates;
+    ASSERT_EQ(NS_OK, GetStream_s(stream)->GetLocalCandidates(&candidates));
+    *count = std::count_if(
+        candidates.begin(), candidates.end(),
+        [type](const NrIceCandidate& c) { return c.type == type; });
+  }
+
+  size_t LocalCandidateCount(size_t stream, NrIceCandidate::Type type) {
+    size_t count = 0;
+    test_utils_->SyncDispatchToSTS(WrapRunnable(
+        this, &IceTestPeer::LocalCandidateCount_s, stream, type, &count));
+    return count;
+  }
+
+  void SetIceConfig_s(NrIceCtx::Config config, nsresult* result) {
+    *result = ice_ctx_->SetIceConfig(config);
+  }
+
+  nsresult SetIceConfig(const NrIceCtx::Config& config) {
+    nsresult result = NS_ERROR_NOT_INITIALIZED;
+    test_utils_->SyncDispatchToSTS(
+        WrapRunnable(this, &IceTestPeer::SetIceConfig_s, config, &result));
+    return result;
+  }
+
+  void EmptyCandidatePool_s() { ice_ctx_->EmptyCandidatePool(); }
+
+  void EmptyCandidatePool() {
+    test_utils_->SyncDispatchToSTS(
+        WrapRunnable(this, &IceTestPeer::EmptyCandidatePool_s));
+  }
+
+  void CandidatePoolSize_s(uint8_t* size) {
+    *size = ice_ctx_->CandidatePoolSize();
+  }
+
+  uint8_t CandidatePoolSize() {
+    uint8_t size = 0;
+    test_utils_->SyncDispatchToSTS(
+        WrapRunnable(this, &IceTestPeer::CandidatePoolSize_s, &size));
+    return size;
+  }
+
+  size_t CandidateCount(size_t index) {
+    return candidates_[MakeTransportId(index)].size();
+  }
+
+  // nICEr's counts of the candidates the streams and the pool are still
+  // waiting on.
+  void UninitializedCandidateCounts_s(std::pair<int, int>* counts) {
+    *counts = {ice_ctx_->ctx()->uninitialized_candidates,
+               ice_ctx_->ctx()->uninitialized_pool_candidates};
+  }
+
+  // How many of the candidates still in the pool are not relay candidates.
+  void PooledNonRelayCandidateCount_s(size_t* count) {
+    *count = 0;
+    nr_ice_media_stream* pool = ice_ctx_->ctx()->pool_stream;
+    if (!pool) {
+      return;
+    }
+    nr_ice_component* comp;
+    STAILQ_FOREACH(comp, &pool->components, entry) {
+      nr_ice_candidate* cand;
+      TAILQ_FOREACH(cand, &comp->candidates, entry_comp) {
+        if (cand->type != RELAYED) {
+          ++*count;
+        }
+      }
+    }
+  }
+
+  size_t PooledNonRelayCandidateCount() {
+    size_t count = 0;
+    test_utils_->SyncDispatchToSTS(WrapRunnable(
+        this, &IceTestPeer::PooledNonRelayCandidateCount_s, &count));
+    return count;
+  }
+
+  std::pair<int, int> UninitializedCandidateCounts() {
+    std::pair<int, int> counts;
+    test_utils_->SyncDispatchToSTS(WrapRunnable(
+        this, &IceTestPeer::UninitializedCandidateCounts_s, &counts));
+    return counts;
+  }
+
   void AddStream_s(int components) {
     std::string id = MakeTransportId(stream_counter_++);
 
@@ -410,6 +536,7 @@ class IceTestPeer : public sigslot::has_slots<> {
     SetIceCredentials_s(*stream);
 
     stream->SignalCandidate.connect(this, &IceTestPeer::CandidateInitialized);
+    stream->SignalCandidateError.connect(this, &IceTestPeer::CandidateError);
     stream->SignalReady.connect(this, &IceTestPeer::StreamReady);
     stream->SignalFailed.connect(this, &IceTestPeer::StreamFailed);
     stream->SignalPacketReceived.connect(this, &IceTestPeer::PacketReceived);
@@ -520,6 +647,25 @@ class IceTestPeer : public sigslot::has_slots<> {
   void SetCtxFlags(bool default_route_only) {
     test_utils_->SyncDispatchToSTS(
         WrapRunnable(ice_ctx_, &NrIceCtx::SetCtxFlags, default_route_only));
+  }
+
+  void SetForceProxy() {
+    net::WebrtcProxyConfig config;
+    config.forceProxy() = true;
+    test_utils_->SyncDispatchToSTS(
+        WrapRunnable(this, &IceTestPeer::SetProxyConfig_s, config));
+  }
+
+  void SetProxyConfig_s(const net::WebrtcProxyConfig& aConfig) {
+    ice_ctx_->SetProxyConfig(NrSocketProxyConfig(aConfig));
+  }
+
+  nsresult GatherExpectingFailure(bool default_route_only) {
+    expect_gather_failure_ = true;
+    nsresult res;
+    test_utils_->SyncDispatchToSTS(WrapRunnableRet(
+        &res, ice_ctx_, &NrIceCtx::StartGathering, default_route_only, false));
+    return res;
   }
 
   nsTArray<NrIceStunAddr> GetStunAddrs() { return ice_ctx_->GetStunAddrs(); }
@@ -654,7 +800,7 @@ class IceTestPeer : public sigslot::has_slots<> {
       if (a.find("typ host") != std::string::npos) {
         nr_transport_addr addr;
         std::vector<std::string> tokens = split(a, ' ');
-        int r = nr_str_port_to_transport_addr(tokens.at(4).c_str(), 0,
+        int r = nr_str_port_to_transport_addr(tokens.at(4).c_str(), nullptr, 0,
                                               IPPROTO_UDP, &addr);
         MOZ_ASSERT(!r);
         if (!r && (addr.ip_version == NR_IPV4)) {
@@ -733,6 +879,16 @@ class IceTestPeer : public sigslot::has_slots<> {
   size_t received() { return received_; }
   size_t sent() { return sent_; }
 
+  // The number of streams nICEr believes are actively checking, which paces
+  // every stream's check timer.
+  int active_streams_s() { return ice_ctx_->peer()->active_streams; }
+  int active_streams() {
+    int result;
+    test_utils_->SyncDispatchToSTS(
+        WrapRunnableRet(&result, this, &IceTestPeer::active_streams_s));
+    return result;
+  }
+
   void RestartIce() {
     test_utils_->SyncDispatchToSTS(
         WrapRunnable(this, &IceTestPeer::RestartIce_s));
@@ -800,6 +956,13 @@ class IceTestPeer : public sigslot::has_slots<> {
             ++it;
           }
         }
+        for (const auto* candidate : controlled_trickle_candidates_[i]) {
+          if (candidate->InAttributes()) {
+            std::cerr << name_ << " Adding staged remote candidate: "
+                      << candidate->Candidate() << std::endl;
+            attributes.push_back(candidate->Candidate());
+          }
+        }
         auto credentials = mIceCredentials[aStream->GetId()];
         res = aStream->ConnectToPeer(credentials.first, credentials.second,
                                      attributes);
@@ -837,11 +1000,19 @@ class IceTestPeer : public sigslot::has_slots<> {
 
   // Allows test case to completely control when/if candidates are trickled
   // (test could also do things like insert extra trickle candidates, or
-  // change existing ones, or insert duplicates, really anything is fair game)
-  std::vector<SchedulableTrickleCandidate*>& ControlTrickle(size_t stream) {
+  // change existing ones, or insert duplicates, really anything is fair game).
+  // Appends to the list on every call, so call it once per stream.
+  // |remote| defaults to the peer given to Connect(); pass it explicitly to
+  // use this before Connect(), or for candidates from some other peer.
+  std::vector<SchedulableTrickleCandidate*>& ControlTrickle(
+      size_t stream, IceTestPeer* remote = nullptr) {
     std::cerr << "Doing controlled trickle for stream " << stream << std::endl;
 
-    std::vector<std::string> attributes = remote_->GetAttributes(stream);
+    if (!remote) {
+      remote = remote_;
+    }
+    MOZ_RELEASE_ASSERT(remote);
+    std::vector<std::string> attributes = remote->GetAttributes(stream);
 
     for (const auto& attribute : attributes) {
       if (attribute.find("candidate:") != std::string::npos) {
@@ -1037,6 +1208,25 @@ class IceTestPeer : public sigslot::has_slots<> {
       }
     }
     std::cerr << std::endl;
+  }
+
+  void CandidateError(NrIceMediaStream* stream, const std::string& address,
+                      uint16_t port, const std::string& url,
+                      uint16_t error_code, const std::string& error_text) {
+    candidate_errors_.push_back(address + ":" + std::to_string(port) + " " +
+                                url);
+  }
+
+  void CandidateErrors_s(std::vector<std::string>* errors) {
+    *errors = candidate_errors_;
+  }
+
+  // Each error reported, as "address:port url".
+  std::vector<std::string> CandidateErrors() {
+    std::vector<std::string> errors;
+    test_utils_->SyncDispatchToSTS(
+        WrapRunnable(this, &IceTestPeer::CandidateErrors_s, &errors));
+    return errors;
   }
 
   void CandidateInitialized(NrIceMediaStream* stream,
@@ -1280,7 +1470,7 @@ class IceTestPeer : public sigslot::has_slots<> {
       case NrIceCtx::ICE_CTX_FAILED:
         std::cerr << name_ << " ICE reached failed (" << stream->GetId() << ")"
                   << std::endl;
-        MOZ_ASSERT(ice_reached_checking_);
+        MOZ_ASSERT(ice_reached_checking_ || expect_gather_failure_);
         break;
       case NrIceCtx::ICE_CTX_DISCONNECTED:
         std::cerr << name_ << " ICE reached disconnected (" << stream->GetId()
@@ -1294,9 +1484,10 @@ class IceTestPeer : public sigslot::has_slots<> {
     }
   }
 
-  void PacketReceived(NrIceMediaStream* stream, int component,
-                      const unsigned char* data, int len) {
-    std::cerr << name_ << ": received " << len << " bytes" << std::endl;
+  void PacketReceived(NrIceMediaStream* stream, int component, uint32_t dtls_id,
+                      MediaPacket& packet) {
+    std::cerr << name_ << ": received " << packet.len() << " bytes"
+              << std::endl;
     ++received_;
   }
 
@@ -1308,7 +1499,8 @@ class IceTestPeer : public sigslot::has_slots<> {
       return;
     }
 
-    ASSERT_TRUE(NS_SUCCEEDED(media_stream->SendPacket(component, data, len)));
+    ASSERT_TRUE(NS_SUCCEEDED(media_stream->SendPacket(
+        component, data, len, media_stream->GetDtlsId())));
 
     ++sent_;
     std::cerr << name_ << ": sent " << len << " bytes" << std::endl;
@@ -1324,7 +1516,7 @@ class IceTestPeer : public sigslot::has_slots<> {
     const std::string d("FAIL");
     ASSERT_TRUE(NS_FAILED(media_stream->SendPacket(
         component, reinterpret_cast<const unsigned char*>(d.c_str()),
-        d.length())));
+        d.length(), media_stream->GetDtlsId())));
 
     std::cerr << name_ << ": send failed as expected" << std::endl;
   }
@@ -1334,17 +1526,17 @@ class IceTestPeer : public sigslot::has_slots<> {
   }
 
   void ParseCandidate_s(size_t i, const std::string& candidate,
-                        const std::string& mdns_addr) {
+                        const std::string& resolved_address) {
     auto media_stream = GetStream_s(i);
     ASSERT_TRUE(media_stream.get())
     << "No such stream " << i;
-    media_stream->ParseTrickleCandidate(candidate, "", mdns_addr);
+    media_stream->ParseTrickleCandidate(candidate, "", resolved_address);
   }
 
   void ParseCandidate(size_t i, const std::string& candidate,
-                      const std::string& mdns_addr) {
+                      const std::string& resolved_address) {
     test_utils_->SyncDispatchToSTS(WrapRunnable(
-        this, &IceTestPeer::ParseCandidate_s, i, candidate, mdns_addr));
+        this, &IceTestPeer::ParseCandidate_s, i, candidate, resolved_address));
   }
 
   void DisableComponent_s(size_t index, int component_id) {
@@ -1451,6 +1643,7 @@ class IceTestPeer : public sigslot::has_slots<> {
   RefPtr<NrIceCtx> ice_ctx_;
   bool offerer_;
   std::map<std::string, std::vector<std::string>> candidates_;
+  std::vector<std::string> candidate_errors_;
   // Maps from stream id to list of remote trickle candidates
   std::map<size_t, std::vector<SchedulableTrickleCandidate*>>
       controlled_trickle_candidates_;
@@ -1463,6 +1656,7 @@ class IceTestPeer : public sigslot::has_slots<> {
       mGatheringStates;
   std::atomic<int> ready_ct_;
   bool ice_reached_checking_;
+  bool expect_gather_failure_;
   std::atomic<size_t> received_;
   std::atomic<size_t> sent_;
   struct timeval consent_timestamp_;
@@ -1508,8 +1702,8 @@ class WebRtcIceGatherTest : public StunTest {
 
   void EnsurePeer() {
     if (!peer_) {
-      peer_ =
-          MakeUnique<IceTestPeer>("P1", test_utils_, true, NrIceCtx::Config());
+      peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true,
+                                            NrIceCtx::Config());
     }
   }
 
@@ -1605,6 +1799,24 @@ class WebRtcIceGatherTest : public StunTest {
                          TestStunServer::GetInstance(AF_INET)->port());
   }
 
+  // The component id is the token after the foundation in an a=candidate line.
+  std::set<std::string> ComponentIdsWithCandidates(unsigned int stream) {
+    std::set<std::string> ids;
+    for (const auto& attribute : peer_->GetAttributes(stream)) {
+      if (attribute.find("candidate:") != 0) {
+        continue;
+      }
+      size_t foundation_end = attribute.find(' ');
+      EXPECT_NE(std::string::npos, foundation_end) << attribute;
+      if (foundation_end == std::string::npos) {
+        continue;
+      }
+      size_t start = foundation_end + 1;
+      ids.insert(attribute.substr(start, attribute.find(' ', start) - start));
+    }
+    return ids;
+  }
+
   // NB: Only does substring matching, watch out for stuff like "1.2.3.4"
   // matching "21.2.3.47". " 1.2.3.4 " should not have false positives.
   bool StreamHasMatchingCandidate(unsigned int stream, const std::string& match,
@@ -1677,8 +1889,8 @@ class WebRtcIceConnectTest : public StunTest {
       return;
     }
 
-    p1_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
-    p2_ = MakeUnique<IceTestPeer>("P2", test_utils_, false, config);
+    p1_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
+    p2_ = std::make_unique<IceTestPeer>("P2", test_utils_, false, config);
     InitPeer(p1_.get(), setup_stun_servers);
     InitPeer(p2_.get(), setup_stun_servers);
 
@@ -1997,8 +2209,8 @@ class WebRtcIcePrioritizerTest : public StunTest {
     local_addr.interface.type = type;
     local_addr.interface.estimated_speed = estimated_speed;
 
-    int r = nr_str_port_to_transport_addr(str_addr.c_str(), 0, IPPROTO_UDP,
-                                          &(local_addr.addr));
+    int r = nr_str_port_to_transport_addr(str_addr.c_str(), nullptr, 0,
+                                          IPPROTO_UDP, &(local_addr.addr));
     ASSERT_EQ(0, r);
     strncpy(local_addr.addr.ifname, ifname.c_str(), MAXIFNAME - 1);
     local_addr.addr.ifname[MAXIFNAME - 1] = '\0';
@@ -2205,7 +2417,7 @@ TEST_F(WebRtcIceGatherTest, TestGatherStunServerIpAddressNoHost) {
 
   NrIceCtx::Config config;
   config.mPolicy = NrIceCtx::ICE_POLICY_NO_HOST;
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
   peer_->AddStream(1);
   peer_->SetStunServer(stun_server_address_, kDefaultStunServerPort);
   peer_->SetFakeResolver(stun_server_address_, stun_server_hostname_);
@@ -2257,7 +2469,7 @@ TEST_F(WebRtcIceGatherTest, TestGatherDNSStunServerIpAddress) {
   // discarded in this test.
   NrIceCtx::Config config;
   config.mPolicy = NrIceCtx::ICE_POLICY_NO_HOST;
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
 
   peer_->SetStunServer(stun_server_address_, kDefaultStunServerPort);
   peer_->SetDNSResolver();
@@ -2307,7 +2519,7 @@ TEST_F(WebRtcIceGatherTest, TestGatherDNSStunServerHostname) {
   // discarded in this test.
   NrIceCtx::Config config;
   config.mPolicy = NrIceCtx::ICE_POLICY_NO_HOST;
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
 
   peer_->SetStunServer(stun_server_hostname_, kDefaultStunServerPort);
   peer_->SetDNSResolver();
@@ -2471,6 +2683,302 @@ TEST_F(WebRtcIceGatherTest, TestGatherDisableComponent) {
   }
 }
 
+// A component with nothing gathered takes a pre-gathered set from the pool
+// rather than making its own sockets, and reports what it took as its own.
+TEST_F(WebRtcIceGatherTest, TestStreamTakesFromCandidatePool) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(2));
+  ASSERT_EQ(2, peer_->CandidatePoolSize());
+
+  peer_->AddStream(1);
+  Gather();
+
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+  ASSERT_GT(peer_->CandidateCount(0), 0U);
+  ASSERT_TRUE(StreamHasMatchingCandidate(0, "typ host"));
+
+  // The pool gathered under its own placeholder credentials; what the stream
+  // reports has to be the stream's.
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "ice-ufrag:poolufrag"));
+  ASSERT_TRUE(StreamHasMatchingCandidate(0, "ice-ufrag:P1-"));
+}
+
+// Every candidate the pool counted as still gathering is counted down exactly
+// once, whether it finished before the stream took it (the host candidates
+// here) or after.
+TEST_F(WebRtcIceGatherTest, TestCandidatePoolCountsBalanceAfterTake) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  UseTestStunServer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(2));
+  WAIT(peer_->UninitializedCandidateCounts() == std::make_pair(0, 0),
+       kDefaultTimeout);
+  ASSERT_EQ(std::make_pair(0, 0), peer_->UninitializedCandidateCounts());
+
+  peer_->AddStream(1);
+  Gather();
+
+  WAIT(peer_->UninitializedCandidateCounts() == std::make_pair(0, 0),
+       kDefaultTimeout);
+  ASSERT_EQ(std::make_pair(0, 0), peer_->UninitializedCandidateCounts());
+}
+
+// Both components of a stream that has not negotiated rtcp-mux can be served
+// from the pool.
+TEST_F(WebRtcIceGatherTest, TestBothComponentsTakeFromCandidatePool) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(2));
+
+  peer_->AddStream(2);
+  Gather();
+
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+  std::set<std::string> components = ComponentIdsWithCandidates(0);
+  ASSERT_EQ(std::set<std::string>({"1", "2"}), components);
+}
+
+// A component that gathers for itself reports its own candidate errors as they
+// happen, so raising the held-back events of the components that took from the
+// pool must not report them a second time. Every server reflexive candidate
+// here fails synchronously, since the STUN server is a hostname and there is
+// no resolver.
+TEST_F(WebRtcIceGatherTest, TestCandidatePoolErrorsReportedOnce) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  peer_->SetStunServer("stun.invalid", kDefaultStunServerPort);
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+
+  // One component takes the pooled set, the other gathers for itself.
+  peer_->AddStream(2);
+  Gather();
+
+  std::vector<std::string> errors = peer_->CandidateErrors();
+  ASSERT_LT(0U, errors.size());
+  std::set<std::string> unique(errors.begin(), errors.end());
+  ASSERT_EQ(unique.size(), errors.size());
+}
+
+// Growing the pool keeps what it already gathered and adds to it, per RFC 9429
+// section 4.1.18.
+TEST_F(WebRtcIceGatherTest, TestGrowCandidatePool) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(3));
+  ASSERT_EQ(3, peer_->CandidatePoolSize());
+
+  // The sets that were already there are still usable, so a stream added now
+  // is still served by the pool rather than gathering for itself.
+  peer_->AddStream(1);
+  Gather();
+
+  ASSERT_EQ(2, peer_->CandidatePoolSize());
+  ASSERT_TRUE(StreamHasMatchingCandidate(0, "typ host"));
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "ice-ufrag:poolufrag"));
+}
+
+// Growing the pool after the ICE transport policy became relay-only re-gathers
+// it under that policy, rather than adding sets gathered under the old one and
+// keeping the host and server reflexive candidates it already has.
+TEST_F(WebRtcIceGatherTest, TestGrowCandidatePoolAfterPolicyRelay) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  // The pool only needs a TURN server to start relay candidates; they never
+  // have to finish allocating.
+  peer_->SetTurnServer(TestStunServer::GetInstance(AF_INET)->addr(),
+                       TestStunServer::GetInstance(AF_INET)->port(), "user",
+                       "pass", IceTransport::Udp);
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+  ASSERT_LT(0U, peer_->PooledNonRelayCandidateCount());
+
+  ASSERT_EQ(NS_OK, peer_->SetIceConfig(NrIceCtx::Config{
+                       .mPolicy = NrIceCtx::ICE_POLICY_RELAY}));
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(2));
+
+  ASSERT_EQ(2, peer_->CandidatePoolSize());
+  ASSERT_EQ(0U, peer_->PooledNonRelayCandidateCount());
+}
+
+// Shrinking the pool releases only the sets beyond the new size.
+TEST_F(WebRtcIceGatherTest, TestShrinkCandidatePool) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(3));
+  ASSERT_EQ(3, peer_->CandidatePoolSize());
+
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+
+  peer_->AddStream(1);
+  Gather();
+
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+  ASSERT_TRUE(StreamHasMatchingCandidate(0, "typ host"));
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "ice-ufrag:poolufrag"));
+}
+
+// Resizing to zero is the same as emptying the pool.
+TEST_F(WebRtcIceGatherTest, TestResizeCandidatePoolToZero) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(2));
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(0));
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+}
+
+// A stream added after the pool is emptied gathers for itself.
+TEST_F(WebRtcIceGatherTest, TestEmptyCandidatePool) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(2));
+  peer_->EmptyCandidatePool();
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+
+  peer_->AddStream(1);
+  Gather();
+
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+  ASSERT_TRUE(StreamHasMatchingCandidate(0, "typ host"));
+}
+
+// RFC 9429 section 4.1.18 has the pool gathered regardless of the ICE
+// transport policy, and filtered when it is used. We gather it under the
+// policy in effect instead, so that a "relay" policy never sends binding
+// requests to STUN servers. A pool gathered relay-only lacks the host
+// candidates that a stream would use once the policy allows any type of
+// candidate, so that stream gathers for itself (in the same way a stream would
+// if the pool has been exhausted).
+TEST_F(WebRtcIceGatherTest, TestRelayOnlyCandidatePoolNotTakenAfterPolicyAll) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  peer_ = std::make_unique<IceTestPeer>(
+      "P1", test_utils_, true,
+      NrIceCtx::Config{.mPolicy = NrIceCtx::ICE_POLICY_RELAY});
+  // The pool only needs a TURN server to start a relay candidate; it never has
+  // to finish allocating one.
+  peer_->SetTurnServer(TestStunServer::GetInstance(AF_INET)->addr(),
+                       TestStunServer::GetInstance(AF_INET)->port(), "user",
+                       "pass", IceTransport::Udp);
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+
+  ASSERT_EQ(NS_OK, peer_->SetIceConfig(
+                       NrIceCtx::Config{.mPolicy = NrIceCtx::ICE_POLICY_ALL}));
+  peer_->AddStream(1);
+  Gather(0);
+
+  ASSERT_TRUE_WAIT(StreamHasMatchingCandidate(0, "typ host"), kDefaultTimeout);
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+}
+
+// Once the ICE transport policy is relay-only, a stream taking from a pool
+// that gathered under "all" must not end up with its host or server reflexive
+// candidates, signaled or not. With nothing else pooled, it gathers for itself.
+TEST_F(WebRtcIceGatherTest, TestCandidatePoolFilteredAfterPolicyRelay) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  // The TURN server is really a STUN server, so make its allocations fail
+  // quickly enough for gathering to complete.
+  config.mStunClientMaxTransmits = 3;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  UseTestStunServer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+
+  // RFC 9429 section 4.1.18 re-gathers the pool when the ICE servers change,
+  // which PeerConnectionImpl::SetConfiguration does by emptying and resizing
+  // it. This deliberately keeps the old pool, so that it is filtered by the
+  // policy alone; the TURN server only gives the stream something to gather.
+  peer_->SetTurnServer(TestStunServer::GetInstance(AF_INET)->addr(),
+                       TestStunServer::GetInstance(AF_INET)->port(), "user",
+                       "pass", IceTransport::Udp);
+  ASSERT_EQ(NS_OK, peer_->SetIceConfig(NrIceCtx::Config{
+                       .mPolicy = NrIceCtx::ICE_POLICY_RELAY}));
+  peer_->AddStream(1);
+  Gather();
+
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+  ASSERT_EQ(0U, peer_->LocalCandidateCount(0, NrIceCandidate::ICE_HOST));
+  ASSERT_EQ(
+      0U, peer_->LocalCandidateCount(0, NrIceCandidate::ICE_SERVER_REFLEXIVE));
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "typ host"));
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "typ srflx"));
+}
+
+// The pooled relay candidate is kept and the rest dropped, including the
+// server reflexive candidate that waits on the same TURN allocation, so it is
+// still gathering when dropped. Gathering has to complete regardless.
+TEST_F(WebRtcIceGatherTest, TestCandidatePoolKeepsRelayAfterPolicyRelay) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  // The TURN server is really a STUN server, so make its allocations fail
+  // quickly enough for gathering to complete.
+  config.mStunClientMaxTransmits = 3;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  peer_->SetTurnServer(TestStunServer::GetInstance(AF_INET)->addr(),
+                       TestStunServer::GetInstance(AF_INET)->port(), "user",
+                       "pass", IceTransport::Udp);
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+
+  ASSERT_EQ(NS_OK, peer_->SetIceConfig(NrIceCtx::Config{
+                       .mPolicy = NrIceCtx::ICE_POLICY_RELAY}));
+  peer_->AddStream(1);
+  Gather();
+
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+  ASSERT_EQ(0U, peer_->LocalCandidateCount(0, NrIceCandidate::ICE_HOST));
+  ASSERT_EQ(
+      0U, peer_->LocalCandidateCount(0, NrIceCandidate::ICE_SERVER_REFLEXIVE));
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "typ host"));
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "typ srflx"));
+}
+
+// Host candidates pooled under "all" are not signaled once host candidates are
+// disabled.
+TEST_F(WebRtcIceGatherTest, TestCandidatePoolHostHiddenAfterPolicyNoHost) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  UseTestStunServer();
+  ASSERT_EQ(NS_OK, peer_->ResizeCandidatePool(1));
+  ASSERT_EQ(1, peer_->CandidatePoolSize());
+
+  ASSERT_EQ(NS_OK, peer_->SetIceConfig(NrIceCtx::Config{
+                       .mPolicy = NrIceCtx::ICE_POLICY_NO_HOST}));
+  peer_->AddStream(1);
+  Gather();
+
+  ASSERT_EQ(0, peer_->CandidatePoolSize());
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, " host "));
+}
+
 TEST_F(WebRtcIceGatherTest, TestGatherVerifyNoLoopback) {
   NrIceCtx::GlobalConfig config;
   config.mTcpEnabled = false;
@@ -2489,7 +2997,7 @@ TEST_F(WebRtcIceGatherTest, TestGatherAllowLoopback) {
   NrIceCtx::Config config;
   config.mAllowLoopback = true;
   // Set up peer with loopback allowed.
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
   peer_->AddStream(1);
   Gather();
   ASSERT_TRUE(StreamHasMatchingCandidate(0, "127.0.0.1"));
@@ -2504,6 +3012,19 @@ TEST_F(WebRtcIceGatherTest, TestGatherTcpDisabledNoStun) {
   Gather();
   ASSERT_FALSE(StreamHasMatchingCandidate(0, " TCP "));
   ASSERT_TRUE(StreamHasMatchingCandidate(0, " UDP "));
+}
+
+TEST_F(WebRtcIceGatherTest, TestGatherFailureCompletesGathering) {
+  NrIceCtx::GlobalConfig config;
+  NrIceCtx::InitializeGlobals(config);
+  EnsurePeer();
+  // Looking up the default address needs a UDP socket, which a forced proxy
+  // does not allow, so gathering fails to start.
+  peer_->SetForceProxy();
+  peer_->AddStream(1);
+  ASSERT_TRUE(NS_FAILED(peer_->GatherExpectingFailure(true)));
+  WaitForGather();
+  ASSERT_FALSE(StreamHasMatchingCandidate(0, "candidate:"));
 }
 
 TEST_F(WebRtcIceGatherTest, VerifyTestStunServer) {
@@ -2646,7 +3167,7 @@ TEST_F(WebRtcIceGatherTest, TestFakeStunServerNatedNoHost) {
 
   NrIceCtx::Config config;
   config.mPolicy = NrIceCtx::ICE_POLICY_NO_HOST;
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
   UseFakeStunUdpServerWithResponse("192.0.2.1", 3333);
   peer_->AddStream(1);
   Gather(0);
@@ -2671,7 +3192,7 @@ TEST_F(WebRtcIceGatherTest, TestFakeStunServerNoNatNoHost) {
 
   NrIceCtx::Config config;
   config.mPolicy = NrIceCtx::ICE_POLICY_NO_HOST;
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
   UseTestStunServer();
   peer_->AddStream(1);
   Gather(0);
@@ -2692,7 +3213,7 @@ TEST_F(WebRtcIceGatherTest,
   }
 
   NrIceCtx::Config config;
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
   UseTestStunServer();
   peer_->AddStream(1);
   Gather(0, false, false);
@@ -2713,7 +3234,7 @@ TEST_F(WebRtcIceGatherTest,
   }
 
   NrIceCtx::Config config;
-  peer_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  peer_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
   UseTestStunServer();
   peer_->AddStream(1);
   Gather(0, false, true);
@@ -2833,7 +3354,8 @@ TEST_F(WebRtcIceConnectTest, TestConnectRestartIce) {
   SendReceive(p1_.get(), p2_.get());
 
   mozilla::UniquePtr<IceTestPeer> p3_;
-  p3_ = MakeUnique<IceTestPeer>("P3", test_utils_, true, NrIceCtx::Config());
+  p3_ = std::make_unique<IceTestPeer>("P3", test_utils_, true,
+                                      NrIceCtx::Config());
   InitPeer(p3_.get());
   p3_->AddStream(1);
 
@@ -2868,7 +3390,8 @@ TEST_F(WebRtcIceConnectTest, TestConnectRestartIceThenAbort) {
   SendReceive(p1_.get(), p2_.get());
 
   mozilla::UniquePtr<IceTestPeer> p3_;
-  p3_ = MakeUnique<IceTestPeer>("P3", test_utils_, true, NrIceCtx::Config());
+  p3_ = std::make_unique<IceTestPeer>("P3", test_utils_, true,
+                                      NrIceCtx::Config());
   InitPeer(p3_.get());
   p3_->AddStream(1);
 
@@ -2902,7 +3425,8 @@ TEST_F(WebRtcIceConnectTest, TestConnectIceRestartRoleConflict) {
       << "ICE restart should not allow role to change, unless ice-lite happens";
 
   mozilla::UniquePtr<IceTestPeer> p3_;
-  p3_ = MakeUnique<IceTestPeer>("P3", test_utils_, true, NrIceCtx::Config());
+  p3_ = std::make_unique<IceTestPeer>("P3", test_utils_, true,
+                                      NrIceCtx::Config());
   InitPeer(p3_.get());
   p3_->AddStream(1);
   // Set control role for p3 accordingly (with role conflict)
@@ -2936,7 +3460,7 @@ TEST_F(WebRtcIceConnectTest,
   wifi_addr.interface.type = NR_INTERFACE_TYPE_WIFI;
   wifi_addr.interface.estimated_speed = 1000;
 
-  int r = nr_str_port_to_transport_addr(FAKE_WIFI_ADDR, 0, IPPROTO_UDP,
+  int r = nr_str_port_to_transport_addr(FAKE_WIFI_ADDR, nullptr, 0, IPPROTO_UDP,
                                         &(wifi_addr.addr));
   ASSERT_EQ(0, r);
   strncpy(wifi_addr.addr.ifname, FAKE_WIFI_IF_NAME, MAXIFNAME);
@@ -3412,12 +3936,12 @@ TEST_F(WebRtcIceConnectTest, TestConnectSymmetricNatAndNoNat) {
   }
 
   NrIceCtx::Config config;
-  p1_ = MakeUnique<IceTestPeer>("P1", test_utils_, true, config);
+  p1_ = std::make_unique<IceTestPeer>("P1", test_utils_, true, config);
   p1_->UseNat();
   p1_->SetFilteringType(TestNat::PORT_DEPENDENT);
   p1_->SetMappingType(TestNat::PORT_DEPENDENT);
 
-  p2_ = MakeUnique<IceTestPeer>("P2", test_utils_, false, config);
+  p2_ = std::make_unique<IceTestPeer>("P2", test_utils_, false, config);
   initted_ = true;
 
   AddStream(1);
@@ -3644,6 +4168,27 @@ void AddNonPairableCandidates(
 void DropTrickleCandidates(
     std::vector<SchedulableTrickleCandidate*>& candidates) {}
 
+// Rewrites every candidate with |filter|; an empty result drops it.
+void FilterTrickleCandidates(
+    std::vector<SchedulableTrickleCandidate*>& candidates,
+    CandidateFilter filter) {
+  for (auto* candidate : candidates) {
+    candidate->Candidate() = filter(candidate->Candidate());
+  }
+}
+
+void PutInAttributes(std::vector<SchedulableTrickleCandidate*>& candidates) {
+  for (auto* candidate : candidates) {
+    candidate->PutInAttributes();
+  }
+}
+
+void TrickleNow(std::vector<SchedulableTrickleCandidate*>& candidates) {
+  for (auto* candidate : candidates) {
+    candidate->Schedule(0);
+  }
+}
+
 TEST_F(WebRtcIceConnectTest, TestConnectTrickleAddStreamDuringICE) {
   NrIceCtx::GlobalConfig config;
   config.mTcpEnabled = false;
@@ -3788,6 +4333,138 @@ TEST_F(WebRtcIceConnectTest, RemoveStreamDuringConnect) {
   RealisticTrickleDelay(p2_->ControlTrickle(0));
   RealisticTrickleDelay(p1_->ControlTrickle(1));
   RealisticTrickleDelay(p2_->ControlTrickle(1));
+  RemoveStream(0);
+  WaitForConnected(1000);
+}
+
+// One side drops a stream while the other is still checking it, and only
+// catches up later. This is what a renegotiation that removes a transport
+// looks like from the ICE stack's point of view: the answerer applies the
+// answer before the offerer does.
+TEST_F(WebRtcIceConnectTest, RemoveStreamDuringConnectAsymmetric) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  AddStream(1);
+  AddStream(1);
+  ASSERT_TRUE(Gather());
+  ConnectTrickle();
+  RealisticTrickleDelay(p1_->ControlTrickle(0));
+  RealisticTrickleDelay(p2_->ControlTrickle(0));
+  RealisticTrickleDelay(p1_->ControlTrickle(1));
+  RealisticTrickleDelay(p2_->ControlTrickle(1));
+  p1_->RemoveStream(0);
+  ASSERT_TRUE_WAIT(p1_->is_ready(1) && p2_->is_ready(1), kDefaultTimeout);
+  p2_->RemoveStream(0);
+  WaitForConnected(1000);
+}
+
+// nICEr paces each stream's check timer by the number of streams that are
+// checking. A stream that is destroyed mid-ICE must stop being counted, or
+// every surviving stream checks more slowly for the rest of the session.
+TEST_F(WebRtcIceConnectTest, RemoveCheckingStreamUpdatesActiveStreamCount) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  AddStream(1);
+  AddStream(1);
+  ASSERT_TRUE(Gather());
+  ConnectTrickle();
+  RealisticTrickleDelay(p1_->ControlTrickle(0));
+  RealisticTrickleDelay(p2_->ControlTrickle(0));
+  ASSERT_TRUE_WAIT(p1_->is_ready(0) && p2_->is_ready(0), kDefaultTimeout);
+
+  // Stream 1 only ever learns of an unreachable remote candidate, so it keeps
+  // checking without getting anywhere.
+  p1_->ParseCandidate(1, kUnreachableHostIceCandidate, "");
+  p2_->ParseCandidate(1, kUnreachableHostIceCandidate, "");
+  ASSERT_EQ(1, p1_->active_streams());
+  ASSERT_EQ(1, p2_->active_streams());
+
+  RemoveStream(1);
+  ASSERT_EQ(0, p1_->active_streams());
+  ASSERT_EQ(0, p2_->active_streams());
+}
+
+// When trickle is not used, only the first stream starts checking; the rest
+// stay frozen until one of its pairs succeeds (RFC 5245 section 7.1.3.2.3). If
+// that first stream is destroyed before then, the next stream has to be
+// started in its place, or nothing ever connects.
+TEST_F(WebRtcIceConnectTest, RemoveFirstStreamStartsFrozenStream) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  AddStream(1);
+  AddStream(1);
+  ASSERT_TRUE(Gather());
+  // Everything goes in the "SDP", but stream 0's candidates point nowhere, so
+  // it can never connect.
+  for (auto [peer, remote] : {std::make_pair(p1_.get(), p2_.get()),
+                              std::make_pair(p2_.get(), p1_.get())}) {
+    auto& stream0 = peer->ControlTrickle(0, remote);
+    FilterTrickleCandidates(stream0, SabotageHostCandidateAndDropReflexive);
+    PutInAttributes(stream0);
+    PutInAttributes(peer->ControlTrickle(1, remote));
+  }
+  ConnectTrickle();
+  ASSERT_FALSE(p1_->is_ready(1));
+  ASSERT_FALSE(p2_->is_ready(1));
+
+  RemoveStream(0);
+  ASSERT_TRUE_WAIT(p1_->is_ready(1) && p2_->is_ready(1), kDefaultTimeout);
+  WaitForConnected(1000);
+}
+
+// Like the above, but stream 0 is left in place to fail. That has to start
+// stream 1 as well, or an offer whose first m-section has bad candidates
+// hangs every other m-section with it.
+TEST_F(WebRtcIceConnectTest, FirstStreamFailsStartsFrozenStream) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  // Make stream 0 give up quickly.
+  config.mStunClientMaxTransmits = 3;
+  config.mTrickleIceGracePeriod = 1000;
+  NrIceCtx::InitializeGlobals(config);
+  AddStream(1);
+  AddStream(1);
+  ASSERT_TRUE(Gather());
+  for (auto [peer, remote] : {std::make_pair(p1_.get(), p2_.get()),
+                              std::make_pair(p2_.get(), p1_.get())}) {
+    auto& stream0 = peer->ControlTrickle(0, remote);
+    FilterTrickleCandidates(stream0, SabotageHostCandidateAndDropReflexive);
+    PutInAttributes(stream0);
+    PutInAttributes(peer->ControlTrickle(1, remote));
+  }
+  ConnectTrickle();
+  ASSERT_FALSE(p1_->is_ready(1));
+  ASSERT_FALSE(p2_->is_ready(1));
+
+  ASSERT_TRUE_WAIT(p1_->is_ready(1) && p2_->is_ready(1), kDefaultTimeout);
+  ASSERT_TRUE(p1_->ice_failed());
+  ASSERT_TRUE(p2_->ice_failed());
+}
+
+// The same setup, but trickled. A trickled candidate starts checks on its
+// stream as soon as it arrives, so stream 1 does not wait behind stream 0
+// here, and removing the stuck stream 0 must not disturb it.
+TEST_F(WebRtcIceConnectTest, RemoveFirstStreamStartsFrozenStreamTrickle) {
+  NrIceCtx::GlobalConfig config;
+  config.mTcpEnabled = false;
+  NrIceCtx::InitializeGlobals(config);
+  AddStream(1);
+  AddStream(1);
+  ASSERT_TRUE(Gather());
+  ConnectTrickle();
+  for (auto* peer : {p1_.get(), p2_.get()}) {
+    auto& stream0 = peer->ControlTrickle(0);
+    FilterTrickleCandidates(stream0, SabotageHostCandidateAndDropReflexive);
+    TrickleNow(stream0);
+    TrickleNow(peer->ControlTrickle(1));
+  }
+  ASSERT_TRUE_WAIT(p1_->is_ready(1) && p2_->is_ready(1), kDefaultTimeout);
+  ASSERT_FALSE(p1_->is_ready(0));
+  ASSERT_FALSE(p2_->is_ready(0));
+
   RemoveStream(0);
   WaitForConnected(1000);
 }
@@ -4258,10 +4935,10 @@ TEST_F(WebRtcIceConnectTest, DISABLED_TestHostCandPairingFilter) {
     std::cerr << "Verifying pair:" << std::endl;
     p1_->DumpCandidatePair(p);
     nr_transport_addr addr;
-    nr_str_port_to_transport_addr(p.local.local_addr.host.c_str(), 0,
+    nr_str_port_to_transport_addr(p.local.local_addr.host.c_str(), nullptr, 0,
                                   IPPROTO_UDP, &addr);
     ASSERT_TRUE(nr_transport_addr_get_private_addr_range(&addr) == host_net);
-    nr_str_port_to_transport_addr(p.remote.cand_addr.host.c_str(), 0,
+    nr_str_port_to_transport_addr(p.remote.cand_addr.host.c_str(), nullptr, 0,
                                   IPPROTO_UDP, &addr);
     ASSERT_TRUE(nr_transport_addr_get_private_addr_range(&addr) == host_net);
   }
@@ -4298,10 +4975,10 @@ TEST_F(WebRtcIceConnectTest, DISABLED_TestSrflxCandPairingFilter) {
     std::cerr << "Verifying P1 pair:" << std::endl;
     p1_->DumpCandidatePair(p);
     nr_transport_addr addr;
-    nr_str_port_to_transport_addr(p.local.local_addr.host.c_str(), 0,
+    nr_str_port_to_transport_addr(p.local.local_addr.host.c_str(), nullptr, 0,
                                   IPPROTO_UDP, &addr);
     ASSERT_TRUE(nr_transport_addr_get_private_addr_range(&addr) != 0);
-    nr_str_port_to_transport_addr(p.remote.cand_addr.host.c_str(), 0,
+    nr_str_port_to_transport_addr(p.remote.cand_addr.host.c_str(), nullptr, 0,
                                   IPPROTO_UDP, &addr);
     ASSERT_TRUE(nr_transport_addr_get_private_addr_range(&addr) == 0);
   }
@@ -4310,10 +4987,10 @@ TEST_F(WebRtcIceConnectTest, DISABLED_TestSrflxCandPairingFilter) {
     std::cerr << "Verifying P2 pair:" << std::endl;
     p2_->DumpCandidatePair(p);
     nr_transport_addr addr;
-    nr_str_port_to_transport_addr(p.local.local_addr.host.c_str(), 0,
+    nr_str_port_to_transport_addr(p.local.local_addr.host.c_str(), nullptr, 0,
                                   IPPROTO_UDP, &addr);
     ASSERT_TRUE(nr_transport_addr_get_private_addr_range(&addr) != 0);
-    nr_str_port_to_transport_addr(p.remote.cand_addr.host.c_str(), 0,
+    nr_str_port_to_transport_addr(p.remote.cand_addr.host.c_str(), nullptr, 0,
                                   IPPROTO_UDP, &addr);
     ASSERT_TRUE(nr_transport_addr_get_private_addr_range(&addr) == 0);
   }
@@ -4421,7 +5098,7 @@ TEST_F(WebRtcIceConnectTest, TestNonMDNSCandidate) {
   nsresult res = p1_->GetCandidatePairs(0, &pairs);
   ASSERT_EQ(NS_OK, res);
   ASSERT_EQ(1U, pairs.size());
-  ASSERT_EQ(pairs[0].remote.mdns_addr, "");
+  ASSERT_EQ(pairs[0].remote.domain_name, "");
 }
 
 TEST_F(WebRtcIceConnectTest, TestMDNSCandidate) {
@@ -4431,13 +5108,13 @@ TEST_F(WebRtcIceConnectTest, TestMDNSCandidate) {
   AddStream(1);
   Gather();
   ConnectTrickle();
-  p1_->ParseCandidate(0, kUnreachableHostIceCandidate, "host.local");
+  p1_->ParseCandidate(0, kUnreachableMDNSIceCandidate, "192.168.178.20");
 
   std::vector<NrIceCandidatePair> pairs;
   nsresult res = p1_->GetCandidatePairs(0, &pairs);
   ASSERT_EQ(NS_OK, res);
   ASSERT_EQ(1U, pairs.size());
-  ASSERT_EQ(pairs[0].remote.mdns_addr, "host.local");
+  ASSERT_EQ(pairs[0].remote.domain_name, "host.local");
 }
 
 TEST_F(WebRtcIcePrioritizerTest, TestPrioritizer) {

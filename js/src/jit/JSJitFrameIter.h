@@ -12,6 +12,7 @@
 #include "jit/JitCode.h"
 #include "jit/MachineState.h"
 #include "jit/Snapshots.h"
+#include "js/Exception.h"
 #include "js/ProfilingFrameIterator.h"
 #include "vm/JSFunction.h"
 #include "vm/JSScript.h"
@@ -19,6 +20,7 @@
 namespace js {
 
 class ArgumentsObject;
+class SavedFrame;
 
 namespace jit {
 
@@ -309,6 +311,12 @@ class RInstructionResults {
   // avoid evaluating the recover instruction twice.
   bool initialized_;
 
+  // Set if computing the results failed. Later attempts to run the recover
+  // instructions will report the same failure.
+  mozilla::Maybe<JS::ExceptionStatus> failureStatus_;
+  HeapPtr<Value> exception_;
+  HeapPtr<SavedFrame*> exceptionStack_;
+
  public:
   explicit RInstructionResults(JitFrameLayout* fp);
   RInstructionResults(RInstructionResults&& src);
@@ -320,6 +328,10 @@ class RInstructionResults {
   [[nodiscard]] bool init(JSContext* cx, uint32_t numResults);
   bool isInitialized() const;
   size_t length() const;
+
+  bool hasFailure() const { return failureStatus_.isSome(); }
+  void saveFailure(JSContext* cx);
+  void restoreFailure(JSContext* cx) const;
 
   JitFrameLayout* frame() const;
 
@@ -353,7 +365,7 @@ class RResumePoint;
 
 // Reads frame information in snapshot-encoding order (that is, outermost frame
 // to innermost frame).
-class SnapshotIterator {
+class MOZ_STACK_CLASS SnapshotIterator {
  protected:
   SnapshotReader snapshot_;
   RecoverReader recover_;
@@ -609,6 +621,8 @@ class SnapshotIterator {
   // allocation located at one index.
   Value maybeReadAllocByIndex(size_t index);
 
+  void trace(JSTracer* trc);
+
 #ifdef TRACK_SNAPSHOTS
   void spewBailingFrom() const { snapshot_.spewBailingFrom(); }
 #endif
@@ -616,7 +630,7 @@ class SnapshotIterator {
 
 // Reads frame information in callstack order (that is, innermost frame to
 // outermost frame).
-class InlineFrameIterator {
+class MOZ_STACK_CLASS InlineFrameIterator : public JS::CustomAutoRooter {
   const JSJitFrameIter* frame_;
   SnapshotIterator start_;
   SnapshotIterator si_;
@@ -635,10 +649,10 @@ class InlineFrameIterator {
   // allocation implies that the |calleeTemplate_| is the template JSFunction
   // from which the effective one would be derived and cached by the Recover
   // instruction result.
-  RootedFunction calleeTemplate_;
+  JSFunction* calleeTemplate_;
   RValueAllocation calleeRVA_;
 
-  RootedScript script_;
+  JSScript* script_;
   jsbytecode* pc_;
   uint32_t numActualArgs_;
 
@@ -845,6 +859,8 @@ class InlineFrameIterator {
     MOZ_ASSERT(frameCount_ != UINT32_MAX);
     return frameCount_;
   }
+
+  void trace(JSTracer* trc) override;
 };
 
 }  // namespace jit

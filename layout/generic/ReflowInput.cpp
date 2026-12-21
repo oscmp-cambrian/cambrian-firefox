@@ -14,6 +14,7 @@
 #include "PresShell.h"
 #include "StickyScrollContainer.h"
 #include "mozilla/ScrollContainerFrame.h"
+#include "mozilla/ViewportFrame.h"
 #include "mozilla/WritingModes.h"
 #include "mozilla/dom/HTMLInputElement.h"
 #include "nsBlockFrame.h"
@@ -304,6 +305,9 @@ ReflowInput::ReflowInput(nsPresContext* aPresContext,
   mFlags.mStaticPosIsCBOrigin = aFlags.contains(InitFlag::StaticPosIsCBOrigin);
   mFlags.mIOffsetsNeedCSSAlign = mFlags.mBOffsetsNeedCSSAlign = false;
 
+  mFlags.mTrimBStartMargin = aFlags.contains(InitFlag::TrimBStartMargin);
+  mFlags.mTrimBEndMargin = aFlags.contains(InitFlag::TrimBEndMargin);
+
   // We don't want the mOrthogonalCellFinalReflow flag to be inherited; it's up
   // to the table row frame to set it for its direct children as needed.
   mFlags.mOrthogonalCellFinalReflow = false;
@@ -364,39 +368,15 @@ ReflowInput::ReflowInput(nsPresContext* aPresContext,
 
 template <typename SizeOrMaxSize>
 nscoord SizeComputationInput::ComputeISizeValue(
-    const LogicalSize& aContainingBlockSize, StyleBoxSizing aBoxSizing,
-    const SizeOrMaxSize& aSize) const {
+    const LogicalSize& aContainingBlockSize, const SizeOrMaxSize& aSize) const {
   WritingMode wm = GetWritingMode();
-  const auto borderPadding = ComputedLogicalBorderPadding(wm);
-  const auto margin = ComputedLogicalMargin(wm);
-  const LogicalSize contentEdgeToBoxSizing =
-      aBoxSizing == StyleBoxSizing::BorderBox ? borderPadding.Size(wm)
-                                              : LogicalSize(wm);
-  const nscoord boxSizingToMarginEdgeISize = borderPadding.IStartEnd(wm) +
-                                             margin.IStartEnd(wm) -
-                                             contentEdgeToBoxSizing.ISize(wm);
-
-  // Get the bSize with anchor functions resolved, and manually resolve
-  // 'stretch'-like sizes as well (we should do this a bit cleaner,
-  // see bug 2000035):
-  auto bSize = mFrame->StylePosition()->BSize(
+  const auto bSize = mFrame->StylePosition()->BSize(
       wm, AnchorPosResolutionParams::From(mFrame, mAnchorPosResolutionCache));
-  if (bSize->BehavesLikeStretchOnBlockAxis()) {
-    if (NS_UNCONSTRAINEDSIZE == aContainingBlockSize.BSize(wm)) {
-      bSize = AnchorResolvedSizeHelper::Auto();
-    } else {
-      nscoord stretchBSize = nsLayoutUtils::ComputeStretchBSize(
-          aContainingBlockSize.BSize(wm), margin.BStartEnd(wm),
-          borderPadding.BStartEnd(wm), aBoxSizing);
-      bSize = AnchorResolvedSizeHelper::LengthPercentage(
-          StyleLengthPercentage::FromAppUnits(stretchBSize));
-    }
-  }
-
   return mFrame
       ->ComputeISizeValue(mRenderingContext, wm, aContainingBlockSize,
-                          contentEdgeToBoxSizing, boxSizingToMarginEdgeISize,
-                          aSize, *bSize, mFrame->GetAspectRatio())
+                          ComputedLogicalMargin(wm).Size(wm),
+                          ComputedLogicalBorderPadding(wm).Size(wm), aSize,
+                          *bSize, mFrame->GetAspectRatio())
       .mISize;
 }
 
@@ -915,7 +895,14 @@ void ReflowInput::InitResizeFlags(nsPresContext* aPresContext,
   // of table cells) can cause not just a single percentage height to
   // become fixed, but an entire descendant chain of percentage height
   // to become fixed.
-  if (dependsOnCBBSize && mCBReflowInput) {
+  //
+  // We skip this for absolutely positioned frames: they are reflowed by their
+  // containing block's AbsoluteContainingBlock after the containing block's
+  // size is final, and that code checks FrameDependsOnContainer() itself when
+  // the containing block's size changes. So their block-size dependency
+  // doesn't need to be recorded on the containing block or its ancestors.
+  if (dependsOnCBBSize && mCBReflowInput &&
+      !mFrame->IsAbsolutelyPositioned(mStyleDisplay)) {
     const ReflowInput* rs = this;
     bool hitCBReflowInput = false;
     do {
@@ -1125,11 +1112,9 @@ void ReflowInput::ApplyRelativePositioning(nsIFrame* aFrame,
                                            const nsMargin& aComputedOffsets,
                                            nsPoint* aPosition) {
   if (!aFrame->IsRelativelyOrStickyPositioned()) {
-    NS_ASSERTION(!aFrame->HasProperty(nsIFrame::NormalPositionProperty()),
-                 "We assume that changing the 'position' property causes "
-                 "frame reconstruction.  If that ever changes, this code "
-                 "should call "
-                 "aFrame->RemoveProperty(nsIFrame::NormalPositionProperty())");
+    MOZ_ASSERT(!aFrame->HasProperty(nsIFrame::NormalPositionProperty()),
+               "Only a relatively or sticky positioned frame should have a "
+               "stored normal position.");
     return;
   }
 
@@ -1257,14 +1242,8 @@ struct nsHypotheticalPosition {
   WritingMode mWritingMode;
 };
 
-/**
- * aInsideBoxSizing returns the part of the padding, border, and margin
- * in the aAxis dimension that goes inside the edge given by box-sizing;
- * aOutsideBoxSizing returns the rest.
- */
-void ReflowInput::CalculateBorderPaddingMargin(
-    LogicalAxis aAxis, nscoord aContainingBlockSize, nscoord* aInsideBoxSizing,
-    nscoord* aOutsideBoxSizing) const {
+ReflowInput::BorderPaddingMargin ReflowInput::CalculateBorderPaddingMargin(
+    LogicalAxis aAxis, nscoord aContainingBlockSize) const {
   WritingMode wm = GetWritingMode();
   Side startSide = wm.PhysicalSide(MakeLogicalSide(aAxis, LogicalEdge::Start));
   Side endSide = wm.PhysicalSide(MakeLogicalSide(aAxis, LogicalEdge::End));
@@ -1305,14 +1284,7 @@ void ReflowInput::CalculateBorderPaddingMargin(
     marginStartEnd = start + end;
   }
 
-  nscoord outside = paddingStartEnd + borderStartEnd + marginStartEnd;
-  nscoord inside = 0;
-  if (mStylePosition->mBoxSizing == StyleBoxSizing::BorderBox) {
-    inside = borderStartEnd + paddingStartEnd;
-  }
-  outside -= inside;
-  *aInsideBoxSizing = inside;
-  *aOutsideBoxSizing = outside;
+  return {paddingStartEnd + borderStartEnd, marginStartEnd};
 }
 
 /**
@@ -1388,18 +1360,17 @@ void ReflowInput::CalculateHypotheticalPosition(
     // border/padding/margin that the element would have had if it had
     // been in the flow. Note that we ignore any 'auto' and 'inherit'
     // values
-    nscoord contentEdgeToBoxSizingISize, boxSizingToMarginEdgeISize;
-    CalculateBorderPaddingMargin(
-        LogicalAxis::Inline, blockContainerContentBoxSize.ISize(wm),
-        &contentEdgeToBoxSizingISize, &boxSizingToMarginEdgeISize);
+    const auto inlineBPM = CalculateBorderPaddingMargin(
+        LogicalAxis::Inline, blockContainerContentBoxSize.ISize(wm));
+    const nscoord iSizeOutsideContentBox =
+        inlineBPM.mBorderPadding + inlineBPM.mMargin;
 
     if (mFlags.mIsReplaced && isAutoISize) {
       // It's a replaced element with an 'auto' inline size so the box inline
       // size is its intrinsic size plus any border/padding/margin
       if (intrinsicSize) {
         boxISize.emplace(LogicalSize(wm, *intrinsicSize).ISize(wm) +
-                         contentEdgeToBoxSizingISize +
-                         boxSizingToMarginEdgeISize);
+                         iSizeOutsideContentBox);
       }
     } else if (isAutoISize) {
       // The box inline size is the block container's inline size
@@ -1408,23 +1379,20 @@ void ReflowInput::CalculateHypotheticalPosition(
       // We need to compute it. It's important we do this, because if it's
       // percentage based this computed value may be different from the computed
       // value calculated using the absolute containing block width
-      nscoord contentEdgeToBoxSizingBSize, dummy;
-      CalculateBorderPaddingMargin(LogicalAxis::Block,
-                                   blockContainerContentBoxSize.ISize(wm),
-                                   &contentEdgeToBoxSizingBSize, &dummy);
-
+      const auto blockBPM = CalculateBorderPaddingMargin(
+          LogicalAxis::Block, blockContainerContentBoxSize.ISize(wm));
       const auto contentISize =
           mFrame
               ->ComputeISizeValue(
                   mRenderingContext, wm, blockContainerContentBoxSize,
-                  LogicalSize(wm, contentEdgeToBoxSizingISize,
-                              contentEdgeToBoxSizingBSize),
-                  boxSizingToMarginEdgeISize, *styleISize,
+                  LogicalSize(wm, inlineBPM.mMargin, blockBPM.mMargin),
+                  LogicalSize(wm, inlineBPM.mBorderPadding,
+                              blockBPM.mBorderPadding),
+                  *styleISize,
                   *mStylePosition->BSize(wm, anchorResolutionParams),
                   mFrame->GetAspectRatio())
               .mISize;
-      boxISize.emplace(contentISize + contentEdgeToBoxSizingISize +
-                       boxSizingToMarginEdgeISize);
+      boxISize.emplace(contentISize + iSizeOutsideContentBox);
     }
   }
 
@@ -1550,18 +1518,21 @@ void ReflowInput::CalculateHypotheticalPosition(
   if (cbFrame->IsViewportFrame()) {
     // When the containing block is the ViewportFrame, i.e. we are calculating
     // the static position for a fixed-positioned frame, we need to adjust the
-    // origin to exclude the scrollbar or scrollbar-gutter area. The
-    // ViewportFrame's containing block rect is adjusted in
-    // AbsoluteContainingBlock::ReflowAbsoluteFrame(), and it will add the
-    // rect's origin to the fixed-positioned frame's final position if needed.
+    // origin to exclude the scrollbar or scrollbar-gutter area for frames
+    // that don't cover them. The ViewportFrame's containing block rect is
+    // adjusted in AbsoluteContainingBlock::ReflowAbsoluteFrame(), and it will
+    // add the rect's origin to the fixed-positioned frame's final position if
+    // needed.
     //
     // Note: The origin of the containing block rect is adjusted in
-    // ViewportFrame::AdjustReflowInputForScrollbars(). Ensure the code there
-    // remains in sync with the logic here.
-    if (ScrollContainerFrame* sf =
-            do_QueryFrame(cbFrame->PrincipalChildList().FirstChild())) {
-      const nsMargin scrollbarSizes = sf->GetActualScrollbarSizes();
-      cbOffset.MoveBy(-scrollbarSizes.left, -scrollbarSizes.top);
+    // ViewportFrame::GetContainingBlockAdjustedForScrollbars(). Ensure the code
+    // there remains in sync with the logic here.
+    if (!ViewportFrame::ShouldCoverScrollbars(mFrame)) {
+      if (ScrollContainerFrame* sf =
+              do_QueryFrame(cbFrame->PrincipalChildList().FirstChild())) {
+        const nsMargin scrollbarSizes = sf->GetActualScrollbarSizes();
+        cbOffset.MoveBy(-scrollbarSizes.left, -scrollbarSizes.top);
+      }
     }
 
     // ViewportFrame has no border or padding, so the padding-box size is equal
@@ -1617,10 +1588,10 @@ void ReflowInput::CalculateHypotheticalPosition(
     // border/padding/margin that the element would have had if it had
     // been in the flow. Note that we ignore any 'auto' and 'inherit'
     // values.
-    nscoord insideBoxSizing, outsideBoxSizing;
-    CalculateBorderPaddingMargin(LogicalAxis::Block,
-                                 blockContainerContentBoxSize.BSize(wm),
-                                 &insideBoxSizing, &outsideBoxSizing);
+    const auto blockBPM = CalculateBorderPaddingMargin(
+        LogicalAxis::Block, blockContainerContentBoxSize.BSize(wm));
+    const nscoord bSizeOutsideContentBox =
+        blockBPM.mBorderPadding + blockBPM.mMargin;
 
     nscoord boxBSize;
     const auto styleBSize = mStylePosition->BSize(wm, anchorResolutionParams);
@@ -1630,33 +1601,27 @@ void ReflowInput::CalculateHypotheticalPosition(
       if (mFlags.mIsReplaced && intrinsicSize) {
         // It's a replaced element with an 'auto' block size so the box
         // block size is its intrinsic size plus any border/padding/margin
-        boxBSize = LogicalSize(wm, *intrinsicSize).BSize(wm) +
-                   outsideBoxSizing + insideBoxSizing;
+        boxBSize =
+            LogicalSize(wm, *intrinsicSize).BSize(wm) + bSizeOutsideContentBox;
       } else {
         // XXX Bug 1191801
         // Figure out how to get the correct boxBSize here (need to reflow the
         // positioned frame?)
         boxBSize = 0;
       }
-    } else if (styleBSize->BehavesLikeStretchOnBlockAxis()) {
-      MOZ_ASSERT(blockContainerContentBoxSize.BSize(wm) != NS_UNCONSTRAINEDSIZE,
-                 "If we're 'stretch' with unconstrained size, isAutoBSize "
-                 "should be true which should make us skip this code");
-      // TODO(dholbert) The 'insideBoxSizing' and 'outsideBoxSizing' usages
-      // here aren't quite right, because we're supposed to be passing margin
-      // and borderPadding specifically.  The arithmetic seems to work out in
-      // testcases though.
-      boxBSize = nsLayoutUtils::ComputeStretchContentBoxBSize(
-          blockContainerContentBoxSize.BSize(wm), outsideBoxSizing,
-          insideBoxSizing);
     } else {
       // We need to compute it. It's important we do this, because if it's
       // percentage-based this computed value may be different from the
       // computed value calculated using the absolute containing block height.
-      boxBSize = nsLayoutUtils::ComputeBSizeValue(
-                     blockContainerContentBoxSize.BSize(wm), insideBoxSizing,
-                     styleBSize->AsLengthPercentage()) +
-                 insideBoxSizing + outsideBoxSizing;
+      const nscoord contentEdgeToBoxSizing =
+          mStylePosition->mBoxSizing == StyleBoxSizing::BorderBox
+              ? blockBPM.mBorderPadding
+              : 0;
+      boxBSize =
+          nsLayoutUtils::ComputeBSizeValueHandlingStretch(
+              blockContainerContentBoxSize.BSize(wm), blockBPM.mMargin,
+              blockBPM.mBorderPadding, contentEdgeToBoxSizing, *styleBSize) +
+          bSizeOutsideContentBox;
     }
 
     LogicalSize boxSize(wm, boxISize.valueOr(0), boxBSize);
@@ -2137,68 +2102,32 @@ void ReflowInput::InitConstraints(
     // For calculating positioning offsets, margins, borders and
     // padding, we use the writing mode of the containing block
     WritingMode cbwm = cbri->GetWritingMode();
+    EnumSet<LogicalSide> trimmedMarginSides;
+    if (mFlags.mTrimBStartMargin) {
+      trimmedMarginSides += LogicalSide::BStart;
+    }
+    if (mFlags.mTrimBEndMargin) {
+      trimmedMarginSides += LogicalSide::BEnd;
+    }
     InitOffsets(cbwm, cbSize.ConvertTo(cbwm, wm).ISize(cbwm), aFrameType,
-                mComputeSizeFlags, aBorder, aPadding, mStyleDisplay);
+                mComputeSizeFlags, aBorder, aPadding, mStyleDisplay,
+                trimmedMarginSides);
 
     // For calculating the size of this box, we use its own writing mode
-    auto blockSize =
+    const auto blockSize =
         mStylePosition->BSize(wm, AnchorPosResolutionParams::From(this));
-    if (blockSize->BehavesLikeStretchOnBlockAxis()) {
-      // Resolve 'stretch' to either 'auto' or the stretched bsize, depending
-      // on whether our containing block has a definite bsize.
-      // TODO(dholbert): remove this in bug 2000035.
-      if (NS_UNCONSTRAINEDSIZE == cbSize.BSize(wm)) {
-        blockSize = AnchorResolvedSizeHelper::Auto();
-      } else {
-        nscoord stretchBSize = nsLayoutUtils::ComputeStretchBSize(
-            cbSize.BSize(wm), ComputedLogicalMargin(wm).BStartEnd(wm),
-            ComputedLogicalBorderPadding(wm).BStartEnd(wm),
-            mStylePosition->mBoxSizing);
-        blockSize = AnchorResolvedSizeHelper::LengthPercentage(
-            StyleLengthPercentage::FromAppUnits(stretchBSize));
-      }
-    }
-    bool isAutoBSize = blockSize->BehavesLikeInitialValueOnBlockAxis();
 
-    // Check for a percentage based block size and a containing block
-    // block size that depends on the content block size
-    if (blockSize->HasPercent()) {
-      if (NS_UNCONSTRAINEDSIZE == cbSize.BSize(wm)) {
-        // this if clause enables %-blockSize on replaced inline frames,
-        // such as images.  See bug 54119.  The else clause "blockSizeUnit =
-        // eStyleUnit_Auto;" used to be called exclusively.
-        if (mFlags.mIsReplaced && mStyleDisplay->IsInlineOutsideStyle()) {
-          // Get the containing block's reflow input
-          NS_ASSERTION(cbri, "no containing block");
-          // in quirks mode, get the cb height using the special quirk method
-          if (!wm.IsVertical() &&
-              eCompatibility_NavQuirks == aPresContext->CompatibilityMode()) {
-            if (!cbri->mFrame->IsTableCellFrame() &&
-                !cbri->mFrame->IsFlexOrGridItem()) {
-              cbSize.BSize(wm) = CalcQuirkContainingBlockHeight(cbri);
-              if (cbSize.BSize(wm) == NS_UNCONSTRAINEDSIZE) {
-                isAutoBSize = true;
-              }
-            } else {
-              isAutoBSize = true;
-            }
-          }
-          // in standard mode, use the cb block size.  if it's "auto",
-          // as will be the case by default in BODY, use auto block size
-          // as per CSS2 spec.
-          else {
-            nscoord computedBSize = cbri->ComputedSize(wm).BSize(wm);
-            if (NS_UNCONSTRAINEDSIZE != computedBSize) {
-              cbSize.BSize(wm) = computedBSize;
-            } else {
-              isAutoBSize = true;
-            }
-          }
-        } else {
-          // default to interpreting the blockSize like 'auto'
-          isAutoBSize = true;
-        }
-      }
+    // In quirks mode, get the containing block height using the special quirk
+    // method for replaced inline frames, such as images.
+    //
+    // Bug 2075032: Merge the quirks mode logic below into
+    // ComputeContainingBlockRectangle().
+    if (aPresContext->CompatibilityMode() == eCompatibility_NavQuirks &&
+        blockSize->HasPercent() && cbSize.BSize(wm) == NS_UNCONSTRAINEDSIZE &&
+        mFlags.mIsReplaced && mStyleDisplay->IsInlineOutsideStyle() &&
+        !wm.IsVertical() && !cbri->mFrame->IsTableCellFrame() &&
+        !cbri->mFrame->IsFlexOrGridItem()) {
+      cbSize.BSize(wm) = CalcQuirkContainingBlockHeight(cbri);
     }
 
     // Compute our offsets if the element is relatively positioned.  We
@@ -2253,25 +2182,25 @@ void ReflowInput::InitConstraints(
         NS_ASSERTION(ComputedISize() >= 0, "Bogus computed isize");
 
       } else {
-        SetComputedISize(
-            ComputeISizeValue(cbSize, mStylePosition->mBoxSizing, *inlineSize),
-            ResetResizeFlags::No);
+        SetComputedISize(ComputeISizeValue(cbSize, *inlineSize),
+                         ResetResizeFlags::No);
       }
 
       // Calculate the computed block size
-      if (StyleDisplay::TableColumn == mStyleDisplay->mDisplay ||
-          StyleDisplay::TableColumnGroup == mStyleDisplay->mDisplay) {
-        // 'blockSize' property doesn't apply to table columns and column groups
-        isAutoBSize = true;
-      }
+      // 'blockSize' property doesn't apply to table columns and column groups
+      const bool isAutoBSize =
+          StyleDisplay::TableColumn == mStyleDisplay->mDisplay ||
+          StyleDisplay::TableColumnGroup == mStyleDisplay->mDisplay ||
+          nsLayoutUtils::IsAutoBSize(*blockSize, cbSize.BSize(wm));
+
       // calc() with both percentages and lengths acts like 'auto' on internal
       // table elements
       if (isAutoBSize || blockSize->HasLengthAndPercentage()) {
         SetComputedBSize(NS_UNCONSTRAINEDSIZE, ResetResizeFlags::No);
       } else {
         SetComputedBSize(
-            ComputeBSizeValue(cbSize.BSize(wm), mStylePosition->mBoxSizing,
-                              blockSize->AsLengthPercentage()),
+            ComputeBSizeValueHandlingStretch(
+                cbSize.BSize(wm), mStylePosition->mBoxSizing, *blockSize),
             ResetResizeFlags::No);
       }
 
@@ -2453,12 +2382,11 @@ static void UpdateProp(nsIFrame* aFrame,
   }
 }
 
-void SizeComputationInput::InitOffsets(WritingMode aCBWM, nscoord aPercentBasis,
-                                       LayoutFrameType aFrameType,
-                                       ComputeSizeFlags aFlags,
-                                       const Maybe<LogicalMargin>& aBorder,
-                                       const Maybe<LogicalMargin>& aPadding,
-                                       const nsStyleDisplay* aDisplay) {
+void SizeComputationInput::InitOffsets(
+    WritingMode aCBWM, nscoord aPercentBasis, LayoutFrameType aFrameType,
+    ComputeSizeFlags aFlags, const Maybe<LogicalMargin>& aBorder,
+    const Maybe<LogicalMargin>& aPadding, const nsStyleDisplay* aDisplay,
+    EnumSet<LogicalSide> aTrimmedMarginSides) {
   nsPresContext* presContext = mFrame->PresContext();
 
   // Compute margins from the specified margin style information. These
@@ -2466,6 +2394,25 @@ void SizeComputationInput::InitOffsets(WritingMode aCBWM, nscoord aPercentBasis,
   // XXX fix to provide 0,0 for the top&bottom margins for
   // inline-non-replaced elements
   bool needMarginProp = ComputeMargin(aCBWM, aPercentBasis, aFrameType);
+  if (!aTrimmedMarginSides.isEmpty()) {
+    // Overwrite the logical margin so `UpdateProp` keeps the trimmed margin on
+    // the frame.
+    // https://drafts.csswg.org/css-box-4/#margin-trim
+    LogicalMargin margin = ComputedLogicalMargin(aCBWM);
+    bool marginChanged = false;
+    for (const LogicalSide side : aTrimmedMarginSides) {
+      auto& value = margin.Side(side, aCBWM);
+      if (value == 0) {
+        continue;
+      }
+      value = 0;
+      marginChanged = true;
+    }
+    if (marginChanged) {
+      SetComputedLogicalMargin(aCBWM, margin);
+      needMarginProp = true;
+    }
+  }
   // Note that ComputeMargin() simplistically resolves 'auto' margins to 0.
   // In formatting contexts where this isn't correct, some later code will
   // need to update the UsedMargin() property with the actual resolved value.
@@ -2701,23 +2648,6 @@ void ReflowInput::CalculateBlockSideMargins() {
   }
 }
 
-// For "normal" we use the font's normal line height (em height + leading).
-// If both internal leading and  external leading specified by font itself are
-// zeros, we should compensate this by creating extra (external) leading.
-// This is necessary because without this compensation, normal line height might
-// look too tight.
-static nscoord GetNormalLineHeight(nsFontMetrics* aFontMetrics) {
-  MOZ_ASSERT(aFontMetrics, "no font metrics");
-  nscoord externalLeading = aFontMetrics->ExternalLeading();
-  nscoord internalLeading = aFontMetrics->InternalLeading();
-  nscoord emHeight = aFontMetrics->EmHeight();
-  if (!internalLeading && !externalLeading) {
-    return NSToCoordRound(static_cast<float>(emHeight) *
-                          ReflowInput::kNormalLineHeightFactor);
-  }
-  return emHeight + internalLeading + externalLeading;
-}
-
 static inline nscoord ComputeLineHeight(const StyleLineHeight& aLh,
                                         const nsFont& aFont, nsAtom* aLanguage,
                                         bool aExplicitLanguage,
@@ -2757,10 +2687,15 @@ static inline nscoord ComputeLineHeight(const StyleLineHeight& aLh,
     params.textPerf = aPresContext->GetTextPerfMetrics();
     params.featureValueLookup = aPresContext->GetFontFeatureValuesLookup();
     RefPtr<nsFontMetrics> fm = aPresContext->GetMetricsFor(font, params);
-    return GetNormalLineHeight(fm);
+    // For "normal" we use the font's normal line height (em height + leading).
+    // If both internal leading and  external leading specified by font itself
+    // are zeros, we compensate for this by creating extra (external) leading.
+    // This is necessary because without this compensation, normal line height
+    // might look too tight.
+    return fm->CalcNormalLineHeight();
   }
   // If we don't have a pres context, use a 1.2em fallback.
-  size.ScaleBy(ReflowInput::kNormalLineHeightFactor);
+  size.ScaleBy(nsFontMetrics::kNormalLineHeightFactor);
   return size.ToAppUnits();
 }
 
@@ -2803,10 +2738,10 @@ nscoord ReflowInput::CalcLineHeight(const StyleLineHeight& aLh,
                                     bool aIsVertical,
                                     const nsIContent* aContent,
                                     float aFontSizeInflation) {
-  nscoord lineHeight =
-      ComputeLineHeight(aLh, aRelativeToFont.mFont, aRelativeToFont.mLanguage,
-                        aRelativeToFont.mExplicitLanguage, aPresContext,
-                        aIsVertical, aFontSizeInflation);
+  nscoord lineHeight = ComputeLineHeight(
+      aLh, aRelativeToFont.mFont, aRelativeToFont.GetLangAtom(),
+      aRelativeToFont.mExplicitLanguage, aPresContext, aIsVertical,
+      aFontSizeInflation);
 
   NS_ASSERTION(lineHeight >= 0, "ComputeLineHeight screwed up");
 
@@ -2817,7 +2752,7 @@ nscoord ReflowInput::CalcLineHeight(const StyleLineHeight& aLh,
     if (!aLh.IsNormal()) {
       nscoord normal = ComputeLineHeight(
           StyleLineHeight::Normal(), aRelativeToFont.mFont,
-          aRelativeToFont.mLanguage, aRelativeToFont.mExplicitLanguage,
+          aRelativeToFont.GetLangAtom(), aRelativeToFont.mExplicitLanguage,
           aPresContext, aIsVertical, aFontSizeInflation);
       if (lineHeight < normal) {
         lineHeight = normal;
@@ -2956,8 +2891,7 @@ void ReflowInput::ComputeMinMaxValues(const LogicalSize& aCBSize) {
   if (minISize->IsAuto()) {
     SetComputedMinISize(0);
   } else {
-    SetComputedMinISize(
-        ComputeISizeValue(aCBSize, mStylePosition->mBoxSizing, *minISize));
+    SetComputedMinISize(ComputeISizeValue(aCBSize, *minISize));
   }
 
   if (mIsThemed) {
@@ -2968,8 +2902,7 @@ void ReflowInput::ComputeMinMaxValues(const LogicalSize& aCBSize) {
     // Specified value of 'none'
     SetComputedMaxISize(NS_UNCONSTRAINEDSIZE);
   } else {
-    SetComputedMaxISize(
-        ComputeISizeValue(aCBSize, mStylePosition->mBoxSizing, *maxISize));
+    SetComputedMaxISize(ComputeISizeValue(aCBSize, *maxISize));
   }
 
   // If the computed value of 'min-width' is greater than the value of

@@ -1,33 +1,26 @@
-From: Jan Grulich <jgrulich@redhat.com>
-Date: Tue, 18 Aug 2026 13:33:00 +0000
-Subject: Bug 2058627 - WebRTC backport: Screen capture: check n_datas before
- accessing buffer data planes r=pehrsons
+From: Byron Campen <docfaraday@gmail.com>
+Date: Thu, 29 Oct 2026 14:46:00 -0500
+Subject: Bug 2086269 - (fix-f00ee0bdfc) Revert f00ee0bdfc, which introduced a
+ dependency on an in-tree python executable.
 
-Return early from ProcessBuffer when spa_buffer->n_datas is zero
-to avoid out-of-bounds access on metadata-only buffers that carry
-no data planes.
-
-This is a simple backport of an WebRTC upstream change.
-
-Upstream commit: 3ce78cdbd865ad8837d1ffae21553791e8ec491d
-
-Differential Revision: https://phabricator.services.mozilla.com/D319390
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/939417654223c4bbd9a8465cb96c6b01d80cf092
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/d5803eca60b77e33d4769a2d5e49acec5ac8b8a2
 ---
- .../desktop_capture/linux/wayland/shared_screencast_stream.cc  | 3 ++-
- 1 file changed, 2 insertions(+), 1 deletion(-)
+ .gn | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
 
-diff --git a/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc b/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc
-index aa06e2f679..b42fa2e139 100644
---- a/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc
-+++ b/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc
-@@ -917,7 +917,8 @@ void SharedScreenCastStreamPrivate::ProcessBuffer(pw_buffer* buffer) {
-     }
-   }
+diff --git a/.gn b/.gn
+index fb1ddfa62c..41d0ada2cf 100644
+--- a/.gn
++++ b/.gn
+@@ -11,8 +11,9 @@ import("//chromium/build/dotfile_settings.gni")
+ # The location of the build configuration file.
+ buildconfig = "//chromium/build/config/BUILDCONFIG.gn"
  
--  if (spa_buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) {
-+  if (spa_buffer->n_datas == 0 ||
-+      spa_buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) {
-     RTC_LOG(LS_INFO) << "Dropping buffer with corrupted or missing data";
-     if (observer_) {
-       observer_->OnBufferCorruptedData();
+-# The hermetic Python interpreter to use by default.
+-script_executable = "//third_party/cpython3/host/bin/python3"
++# The python interpreter to use by default. On Windows, this will look
++# for python3.exe and python3.bat.
++script_executable = "python3"
+ 
+ # The secondary source root is a parallel directory tree where
+ # GN build files are placed when they can not be placed directly

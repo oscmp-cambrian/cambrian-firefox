@@ -7,14 +7,17 @@
 #include <algorithm>
 #include <utility>
 
+#include "HTMLEditUtils.h"
 #include "mozilla/BinarySearch.h"
 #include "mozilla/EditorBase.h"
 #include "mozilla/HTMLEditor.h"
 #include "mozilla/Logging.h"
 #include "mozilla/RangeBoundary.h"
+#include "mozilla/ServoBindings.h"
 #include "mozilla/ToString.h"
 #include "mozilla/dom/CharacterDataBuffer.h"
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/Range.h"
 
 #include "nsDebug.h"
 #include "nsAtom.h"
@@ -22,7 +25,7 @@
 #include "nsUnicodeProperties.h"
 #include "nsServiceManagerUtils.h"
 #include "nsIContent.h"
-#include "nsRange.h"
+#include "nsIContentInlines.h"
 #include "nsContentUtils.h"
 #include "nsIFrame.h"
 
@@ -114,7 +117,7 @@ bool NodeOffset::operator==(
          (*rangeBoundaryOffset == static_cast<uint32_t>(mOffset));
 }
 
-bool NodeOffsetRange::operator==(const nsRange& aRange) const {
+bool NodeOffsetRange::operator==(const dom::Range& aRange) const {
   return mBegin == aRange.StartRef() && mEnd == aRange.EndRef();
 }
 
@@ -312,7 +315,7 @@ nsresult mozInlineSpellWordUtil::EnsureWords(NodeOffset aSoftBegin,
 }
 
 nsresult mozInlineSpellWordUtil::MakeRangeForWord(const RealWord& aWord,
-                                                  nsRange** aRange) const {
+                                                  dom::Range** aRange) const {
   NodeOffset begin =
       MapSoftTextOffsetToDOMPosition(aWord.mSoftTextOffset, HINT_BEGIN);
   NodeOffset end = MapSoftTextOffsetToDOMPosition(aWord.EndOffset(), HINT_END);
@@ -330,7 +333,7 @@ void mozInlineSpellWordUtil::MakeNodeOffsetRangeForWord(
 
 nsresult mozInlineSpellWordUtil::GetRangeForWord(nsINode* aWordNode,
                                                  int32_t aWordOffset,
-                                                 nsRange** aRange) {
+                                                 dom::Range** aRange) {
   // Set our soft end and start
   NodeOffset pt(aWordNode, aWordOffset);
 
@@ -406,15 +409,15 @@ bool mozInlineSpellWordUtil::GetNextWord(Word& aWord) {
 //    Convenience function for creating a range over the current document.
 
 nsresult mozInlineSpellWordUtil::MakeRange(NodeOffset aBegin, NodeOffset aEnd,
-                                           nsRange** aRange) const {
+                                           dom::Range** aRange) const {
   NS_ENSURE_ARG_POINTER(aBegin.mNode);
   if (!mDocument) {
     return NS_ERROR_NOT_INITIALIZED;
   }
 
   ErrorResult error;
-  RefPtr<nsRange> range = nsRange::Create(aBegin.mNode, aBegin.mOffset,
-                                          aEnd.mNode, aEnd.mOffset, error);
+  RefPtr<dom::Range> range = dom::Range::Create(
+      aBegin.mNode, aBegin.mOffset, aEnd.mNode, aEnd.mOffset, error);
   if (NS_WARN_IF(error.Failed())) {
     return error.StealNSResult();
   }
@@ -424,12 +427,12 @@ nsresult mozInlineSpellWordUtil::MakeRange(NodeOffset aBegin, NodeOffset aEnd,
 }
 
 // static
-already_AddRefed<nsRange> mozInlineSpellWordUtil::MakeRange(
+already_AddRefed<dom::Range> mozInlineSpellWordUtil::MakeRange(
     const NodeOffsetRange& aRange) {
   IgnoredErrorResult ignoredError;
-  RefPtr<nsRange> range =
-      nsRange::Create(aRange.Begin().Node(), aRange.Begin().Offset(),
-                      aRange.End().Node(), aRange.End().Offset(), ignoredError);
+  RefPtr<dom::Range> range = dom::Range::Create(
+      aRange.Begin().Node(), aRange.Begin().Offset(), aRange.End().Node(),
+      aRange.End().Offset(), ignoredError);
   NS_WARNING_ASSERTION(!ignoredError.Failed(), "Creating a range failed");
   return range.forget();
 }
@@ -756,6 +759,21 @@ static bool ContainsDOMWordSeparator(nsINode* aNode, int32_t aBeforeOffset,
   return false;
 }
 
+// Returns true if the frame of aElement which does not have a frame yet will
+// be constructed lazily, i.e., at the next refresh.
+static bool WillConstructFrame(const dom::Element& aElement) {
+  bool needsFrame = false;
+  for (const nsIContent* content = &aElement; content;
+       content = content->GetFlattenedTreeParent()) {
+    if (const nsIFrame* frame = content->GetPrimaryFrame()) {
+      // Leaf frames do not create frames for their children.
+      return needsFrame && !frame->IsLeaf();
+    }
+    needsFrame |= content->HasFlag(NODE_NEEDS_FRAME);
+  }
+  return needsFrame;
+}
+
 static bool IsBreakElement(nsINode* aNode) {
   if (!aNode->IsElement()) {
     return false;
@@ -766,14 +784,34 @@ static bool IsBreakElement(nsINode* aNode) {
     return true;
   }
 
-  // If we don't have a frame, we don't consider ourselves a break
-  // element.  In particular, words can span us.
-  nsIFrame* frame = element->GetPrimaryFrame();
-  if (!frame) {
-    return false;
+  const nsStyleDisplay* disp = nullptr;
+  if (nsIFrame* frame = element->GetPrimaryFrame()) {
+    disp = frame->StyleDisplay();
+  } else {
+    // If we don't have a frame and won't get one, we're not rendered, e.g., in
+    // a display:none subtree, or display:contents.  Then, we don't consider
+    // ourselves a break element.  In particular, words can span us.
+    if (!WillConstructFrame(*element)) {
+      return false;
+    }
+    // Otherwise, the spellcheck runs before the next refresh after a web app
+    // inserts or moves us.  Use our style if it has been computed, otherwise,
+    // guess from the default style.
+    if (!element->HasServoData()) {
+      return HTMLEditUtils::IsBlockElement(
+          *element, BlockInlineCheck::UseHTMLDefaultStyle);
+    }
+    const ComputedStyle* style = Servo_Element_GetMaybeOutOfDateStyle(element);
+    if (!style) {
+      return false;
+    }
+    disp = style->StyleDisplay();
+    if (disp->mDisplay == StyleDisplay::None ||
+        disp->mDisplay == StyleDisplay::Contents) {
+      return false;
+    }
   }
 
-  auto* disp = frame->StyleDisplay();
   // Anything that's not an inline element is a break element.
   // XXXbz should replaced inlines be break elements, though?
   // Also should inline-block and such be break elements?

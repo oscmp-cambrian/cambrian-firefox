@@ -765,7 +765,7 @@ void SessionStoreUtils::CollectFromTextAreaElement(Document& aDocument,
                                                    ArgsT&&... args) {
   RefPtr<ContentList> textlist =
       NS_GetContentList(&aDocument, kNameSpaceID_XHTML, u"textarea"_ns);
-  uint32_t length = textlist->Length(true);
+  uint32_t length = textlist->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(textlist->Item(i), "null item in node list!");
 
@@ -803,7 +803,7 @@ void SessionStoreUtils::CollectFromInputElement(Document& aDocument,
                                                 ArgsT&&... args) {
   RefPtr<ContentList> inputlist =
       NS_GetContentList(&aDocument, kNameSpaceID_XHTML, u"input"_ns);
-  uint32_t length = inputlist->Length(true);
+  uint32_t length = inputlist->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(inputlist->Item(i), "null item in node list!");
     if (const auto* formControl =
@@ -875,7 +875,7 @@ void SessionStoreUtils::CollectFromSelectElement(Document& aDocument,
                                                  ArgsT&&... args) {
   RefPtr<ContentList> selectlist =
       NS_GetContentList(&aDocument, kNameSpaceID_XHTML, u"select"_ns);
-  uint32_t length = selectlist->Length(true);
+  uint32_t length = selectlist->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(selectlist->Item(i), "null item in node list!");
     RefPtr<HTMLSelectElement> select =
@@ -938,7 +938,7 @@ template <typename... ArgsT>
 void SessionStoreUtils::CollectFromFormAssociatedCustomElement(
     Document& aDocument, uint16_t& aGeneratedCount, ArgsT&&... args) {
   RefPtr<ContentList> faceList = GetFormAssociatedCustomElements(&aDocument);
-  uint32_t length = faceList->Length(true);
+  uint32_t length = faceList->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(faceList->Item(i), "null item in node list!");
     RefPtr<Element> element = faceList->Item(i);
@@ -1619,7 +1619,7 @@ void SessionStoreUtils::RestoreSessionStorageFromParent(
     const Record<nsCString, Record<nsString, nsString>>& aSessionStorage) {
   nsTArray<SSCacheCopy> cacheInitList;
   for (const auto& originEntry : aSessionStorage.Entries()) {
-    nsCOMPtr<nsIPrincipal> storagePrincipal =
+    RefPtr<nsIPrincipal> storagePrincipal =
         BasePrincipal::CreateContentPrincipal(originEntry.mKey);
 
     nsCString originKey;
@@ -1628,16 +1628,16 @@ void SessionStoreUtils::RestoreSessionStorageFromParent(
       continue;
     }
 
-    SSCacheCopy& cacheInit = *cacheInitList.AppendElement();
-
-    cacheInit.originKey() = originKey;
-    PrincipalToPrincipalInfo(storagePrincipal, &cacheInit.principalInfo());
-
+    nsTArray<SSSetItemInfo> data;
     for (const auto& entry : originEntry.mValue.Entries()) {
-      SSSetItemInfo& setItemInfo = *cacheInit.data().AppendElement();
+      SSSetItemInfo& setItemInfo = *data.AppendElement();
       setItemInfo.key() = entry.mKey;
       setItemInfo.value() = entry.mValue;
     }
+
+    cacheInitList.AppendElement(
+        SSCacheCopy(std::move(originKey),
+                    WrapNotNull(std::move(storagePrincipal)), std::move(data)));
   }
 
   BackgroundSessionStorageManager::LoadData(aContext.Id(), cacheInitList);
@@ -1774,18 +1774,13 @@ nsresult SessionStoreUtils::ConstructSessionStorageValues(
   }
 
   for (const auto& value : aValues) {
-    auto storagePrincipal = PrincipalInfoToPrincipal(value.principalInfo());
-    if (storagePrincipal.isErr()) {
-      continue;
-    }
-
     auto entry = aRecord.Entries().AppendElement();
 
     if (!entry->mValue.Entries().SetCapacity(value.data().Length(), fallible)) {
       return NS_ERROR_FAILURE;
     }
 
-    if (NS_FAILED(storagePrincipal.inspect()->GetOrigin(entry->mKey))) {
+    if (NS_FAILED(value.principal()->GetOrigin(entry->mKey))) {
       return NS_ERROR_FAILURE;
     }
 

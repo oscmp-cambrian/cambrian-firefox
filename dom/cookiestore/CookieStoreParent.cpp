@@ -25,6 +25,7 @@
 #include "nsICookieManager.h"
 #include "nsICookieService.h"
 #include "nsIEffectiveTLDService.h"
+#include "nsMixedContentBlocker.h"
 #include "nsNetUtil.h"
 #include "nsProxyRelease.h"
 
@@ -48,31 +49,36 @@ CookieServiceParent* GetCookieServiceParent(ContentParent* aContentParent) {
       LoneManagedOrNullAsserts(neckoParent->ManagedPCookieServiceParent()));
 }
 
-bool CheckContentProcessSecurity(ThreadsafeContentParentHandle* aParent,
-                                 const nsACString& aDomain,
-                                 const RefPtr<nsIURI> aCookieURI,
-                                 const OriginAttributes& aOriginAttributes) {
+ContentProcessCookieAccess CheckContentProcessSecurity(
+    ThreadsafeContentParentHandle* aParent, const nsACString& aDomain,
+    const RefPtr<nsIURI> aCookieURI,
+    const OriginAttributes& aOriginAttributes) {
   AssertIsOnMainThread();
 
   // ContentParent is null if we are dealing with the same process.
   if (!aParent) {
-    return true;
+    return ContentProcessCookieAccess::eAll;
   }
 
   RefPtr<ContentParent> contentParent = aParent->GetContentParent();
   if (!contentParent) {
-    return false;
+    return ContentProcessCookieAccess::eNone;
   }
 
   if (CookieServiceParent* cs = GetCookieServiceParent(contentParent)) {
-    return cs->ContentProcessHasCookie(aDomain, aOriginAttributes);
+    return cs->GetContentProcessCookieAccess(aDomain, aOriginAttributes);
   }
 
   // No cookie service, so no key set to consult: a process hosting only a
   // service worker. Check the principal instead.
   nsCOMPtr<nsIPrincipal> principal =
       BasePrincipal::CreateContentPrincipal(aCookieURI, aOriginAttributes);
-  return contentParent->ValidatePrincipal(principal);
+  if (!contentParent->ValidatePrincipal(principal)) {
+    return ContentProcessCookieAccess::eNone;
+  }
+  return nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(aCookieURI)
+             ? ContentProcessCookieAccess::eAll
+             : ContentProcessCookieAccess::eNonSecureOnly;
 }
 
 // A process with no cookie service never receives cookie-changed, so it must
@@ -369,8 +375,9 @@ void CookieStoreParent::GetRequestOnMainThread(
     return;
   }
 
-  if (!CheckContentProcessSecurity(aParent, baseDomain, aCookieURI,
-                                   aOriginAttributes)) {
+  ContentProcessCookieAccess access = CheckContentProcessSecurity(
+      aParent, baseDomain, aCookieURI, aOriginAttributes);
+  if (access == ContentProcessCookieAccess::eNone) {
     return;
   }
 
@@ -394,6 +401,8 @@ void CookieStoreParent::GetRequestOnMainThread(
   bool hasBothPartitionedAndUnpartitioned =
       aPartitionedOriginAttributes.isSome();
 
+  [[maybe_unused]] int64_t currentTimeInMSec = PR_Now() / PR_USEC_PER_MSEC;
+
   for (const OriginAttributes& attrs : attrsList) {
     nsTArray<RefPtr<Cookie>> cookies;
     service->GetCookiesFromHost(baseDomain, attrs, cookies);
@@ -406,6 +415,10 @@ void CookieStoreParent::GetRequestOnMainThread(
       if (cookie->IsHttpOnly()) {
         continue;
       }
+      if (cookie->IsSecure() && access != ContentProcessCookieAccess::eAll) {
+        continue;
+      }
+      MOZ_DIAGNOSTIC_ASSERT(!cookie->IsExpired(currentTimeInMSec));
 
       if (aThirdPartyContext &&
           !CookieCommons::ShouldIncludeCrossSiteCookie(
@@ -500,8 +513,10 @@ CookieStoreParent::SetReturnType CookieStoreParent::SetRequestOnMainThread(
   }
   domainWithDot.Append(domain);
 
-  if (!CheckContentProcessSecurity(aParent, domain, aCookieURI,
-                                   aOriginAttributes)) {
+  // CookieStore only creates Secure cookies.
+  ContentProcessCookieAccess access = CheckContentProcessSecurity(
+      aParent, domain, aCookieURI, aOriginAttributes);
+  if (access != ContentProcessCookieAccess::eAll) {
     return eSilentFailure;
   }
 
@@ -580,15 +595,20 @@ bool CookieStoreParent::DeleteRequestOnMainThread(
   nsAutoCString hostName;
   nsContentUtils::GetHostOrIPv6WithBrackets(aCookieURI, hostName);
 
+  // A cookie set without a domain attribute is host-only; one set with a domain
+  // attribute never is, even when the attribute equals the host.
+  const bool hostOnly = aDomain.IsEmpty();
+
   nsAutoCString cookiesForDomain;
-  if (aDomain.IsEmpty()) {
+  if (hostOnly) {
     cookiesForDomain = std::move(hostName);
   } else {
     cookiesForDomain = NS_ConvertUTF16toUTF8(aDomain);
   }
 
-  if (!CheckContentProcessSecurity(aParent, cookiesForDomain, aCookieURI,
-                                   aOriginAttributes)) {
+  ContentProcessCookieAccess access = CheckContentProcessSecurity(
+      aParent, cookiesForDomain, aCookieURI, aOriginAttributes);
+  if (access == ContentProcessCookieAccess::eNone) {
     return false;
   }
 
@@ -602,16 +622,24 @@ bool CookieStoreParent::DeleteRequestOnMainThread(
   NS_ConvertUTF16toUTF8 matchName(aName);
   NS_ConvertUTF16toUTF8 matchPath(aPath);
 
+  [[maybe_unused]] int64_t currentTimeInMSec = PR_Now() / PR_USEC_PER_MSEC;
+
   nsTArray<RefPtr<Cookie>> cookies;
   OriginAttributes attrs(aOriginAttributes);
   service->GetCookiesFromHost(baseDomain, attrs, cookies);
 
   for (Cookie* cookie : cookies) {
     MOZ_ASSERT(cookie);
+    MOZ_DIAGNOSTIC_ASSERT(!cookie->IsExpired(currentTimeInMSec));
     if (!matchName.Equals(cookie->Name())) {
       continue;
     }
-    if (!CookieCommons::DomainMatches(cookie, cookiesForDomain)) {
+    // "Delete a cookie" is defined as "set a cookie" with a max-age of 0, so
+    // the target is the single cookie the storage model identifies by name,
+    // domain, host-only-flag and path.
+    const bool cookieIsHostOnly = !cookie->IsDomain();
+    if (cookieIsHostOnly != hostOnly ||
+        !cookie->RawHost().Equals(cookiesForDomain)) {
       continue;
     }
 
@@ -620,6 +648,10 @@ bool CookieStoreParent::DeleteRequestOnMainThread(
     }
 
     if (cookie->IsPartitioned() != aPartitioned) continue;
+
+    if (cookie->IsSecure() && access != ContentProcessCookieAccess::eAll) {
+      return false;
+    }
 
     if (aThirdPartyContext) {
       int32_t sameSiteAttr = cookie->SameSite();

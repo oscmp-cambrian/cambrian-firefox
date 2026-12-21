@@ -53,7 +53,7 @@ interface mixin NavigatorID {
   [Pure, Cached, Throws, NeedsCallerType]
   readonly attribute DOMString platform;
   [Pure, Cached, Throws, NeedsCallerType]
-  readonly attribute DOMString userAgent;
+  readonly attribute UTF8String userAgent;
   [Constant, Cached]
   readonly attribute DOMString product; // constant "Gecko"
 
@@ -234,8 +234,6 @@ partial interface Navigator {
   readonly attribute boolean isWebVRContentDetected;
   [ChromeOnly, Pref="dom.vr.enabled"]
   readonly attribute boolean isWebVRContentPresenting;
-  [ChromeOnly, Pref="dom.vr.enabled"]
-  undefined requestVRPresentation(VRDisplay display);
 };
 partial interface Navigator {
   [Throws, Pref="dom.vr.puppet.enabled"]
@@ -285,7 +283,7 @@ partial interface Navigator {
 };
 
 partial interface Navigator {
-  [Throws, Pref="beacon.enabled"]
+  [Throws]
   boolean sendBeacon(DOMString url,
                      optional BodyInit? data = null);
 };

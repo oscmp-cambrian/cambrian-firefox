@@ -73,6 +73,17 @@ enum PrefersReducedMotionOverride {
 };
 
 /**
+ * CSS prefers-contrast values override.
+ */
+enum PrefersContrastOverride {
+  "none",
+  "no-preference",
+  "more",
+  "less",
+  "custom",
+};
+
+/**
  * Allowed overrides of platform/pref default behaviour for touch events.
  */
 enum TouchEventsOverride {
@@ -122,7 +133,7 @@ interface BrowsingContext {
 
   [SetterThrows] attribute [LegacyNullToEmptyString] DOMString customPlatform;
 
-  [SetterThrows] attribute [LegacyNullToEmptyString] DOMString customUserAgent;
+  [SetterThrows] attribute [LegacyNullToEmptyString] UTF8String customUserAgent;
 
   readonly attribute DOMString embedderElementType;
 
@@ -240,7 +251,9 @@ interface BrowsingContext {
   // Enable media query medium override, for DevTools.
   [SetterThrows] attribute DOMString mediumOverride;
 
-  // Language emulation for WebDriver BiDi and DevTools.
+  // Language emulation for WebDriver BiDi and DevTools. Settable only from the
+  // parent process on a top-level browsing context, to a structurally valid
+  // BCP 47 language tag; the empty string resets the override.
   [SetterThrows] attribute UTF8String languageOverride;
 
   // Timezone emulation for WebDriver BiDi and DevTools per browsing context.
@@ -254,6 +267,9 @@ interface BrowsingContext {
 
   // Forced-colors simulation, for DevTools
   [SetterThrows] attribute ForcedColorsOverride forcedColorsOverride;
+
+  // Contrast simulation, for DevTools.
+  [SetterThrows] attribute PrefersContrastOverride prefersContrastOverride;
 
   // Animation playbackRate multiplier, for Devtools
   [SetterThrows] attribute double animationsPlayBackRateMultiplier;

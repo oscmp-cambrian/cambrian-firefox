@@ -28,6 +28,7 @@ mod write_corpus {
 mod fuzzing {
     use crate::{
         Decoder, Error, Res,
+        decoder::map_error,
         reader::{ReadByte, Reader},
     };
 
@@ -66,14 +67,7 @@ mod fuzzing {
         }
     }
 
-    fn map_error(err: Error) -> Error {
-        if err == Error::ClosedCriticalStream {
-            Error::ClosedCriticalStream
-        } else {
-            Error::EncoderStream
-        }
-    }
-
+    #[expect(clippy::multiple_inherent_impl, reason = "Fuzzing-only API.")]
     impl Decoder {
         /// Processes encoder stream data from a byte buffer.
         /// This populates the dynamic table with header entries from encoder instructions.

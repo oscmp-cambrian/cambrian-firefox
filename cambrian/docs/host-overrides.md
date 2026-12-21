@@ -1,6 +1,6 @@
 # Per-host IP overrides
 
-Firefox 157 supports an optional profile-local preference for directing a
+CambrianFirefox 162.0.1 supports an optional profile-local preference for directing a
 hostname to a fixed IPv4 address while keeping the URL hostname, HTTP `Host`,
 TLS SNI, and origin unchanged:
 
@@ -8,10 +8,25 @@ TLS SNI, and origin unchanged:
 network.host_overrides = "host.example=192.0.2.10,secure.example=192.0.2.11|insecure"
 ```
 
+Open **Tools → Host Overrides** (Alt shows the menu bar on Linux).
+Use Tab and Shift+Tab to reach fields and buttons. Space toggles the TLS
+checkbox. A new row starts with certificate verification enabled. Editing a
+hostname or address clears the previous exception. An existing exception
+stays visible and applies to its original endpoint until edited or removed.
+
+**Add mapping** and **Remove** edit a draft. **Reset all** and removing the
+last row require confirmation. **Apply** saves the entire valid list together.
+**Cancel**, Escape or closing the window discards the draft. An invalid row,
+duplicate hostname, locked preference or concurrent change prevents saving.
+Reopen after a concurrent edit. If the preference was edited manually and is
+malformed, ordinary DNS may be used for the entire list. Repair all marked rows
+before relying on overrides. Exact mappings take precedence over DNS local
+domains and forced resolution. Firefox's onion blocking still applies.
+
 The default value is empty. Entries are comma-separated and use the exact
 hostname form `hostname=IPv4`; the optional `|insecure` marker enables the
 configured TLS verification bypass. Hostnames are matched
-case-insensitively and with one trailing dot ignored. The mapping applies to
+case-insensitively and with one optional trailing dot ignored. The mapping applies to
 all ports for that hostname. IPv6 targets, wildcards, IP-literal hostnames,
 non-ASCII host text, duplicate entries, malformed entries, and malformed
 lists are rejected as a whole. Hosts absent from the list use ordinary DNS.
@@ -34,7 +49,7 @@ coalescing is disabled globally; same-origin pooling remains keyed by the
 normal connection identity plus the exact override address/mode.
 
 The `|insecure` marker enables the configured TLS verification bypass for that
-host and is shown as a conspicuous red `⚠ TLS bypass: hostname → IPv4` indicator beside the
+host and is shown as a bold `TLS bypass configured: hostname → IPv4` indicator beside the
 identity control. Its tooltip says that TLS verification bypass is configured;
 HSTS processing can still reject the connection. The indicator follows the
 selected top-level tab and updates when the preference changes. It is status
@@ -44,4 +59,4 @@ The indicator describes the current configuration. A previously loaded or
 cached response can still be displayed after an edit; reload to exercise the
 new destination. Closing existing connections is asynchronous across processes,
 so in-flight requests may be interrupted rather than instantly migrated.
-Pinned-certificate mode and a management page are not implemented.
+Pinned-certificate mode remains unsupported.

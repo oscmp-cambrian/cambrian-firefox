@@ -26,10 +26,11 @@
     <dimen name="urlinput_height">57dp</dimen>
 
     <dimen name="browser_toolbar_height">56dp</dimen>
+    <dimen name="dropdown_item_text_size">16sp</dimen>
 
-    <!-- Override the default menu width values from AC. -->
-    <dimen name="mozac_browser_menu_width_min" tools:ignore="UnusedResources">112dp</dimen>
-    <dimen name="mozac_browser_menu_width_max" tools:ignore="UnusedResources">314dp</dimen>
+    <!-- Override the default menu item heights from AC. -->
+    <dimen name="mozac_menu_item_min_height" tools:ignore="UnusedResources">48dp</dimen>
+    <dimen name="mozac_menu_item_with_summary_min_height" tools:ignore="UnusedResources">52dp</dimen>
 
     <!-- Preferences. -->
     <dimen name="radio_button_preference_height">48dp</dimen>
@@ -43,4 +44,9 @@
     <!-- Default values for Material Bottom sheet. -->
     <dimen name="tablet_bottom_sheet_width">@dimen/match_parent</dimen>
     <dimen name="tablet_bottom_sheet_peekheight">64dp</dimen>
+    <!-- Space between the sections of the certificate details card. -->
+    <dimen name="certificate_details_section_spacing">16dp</dimen>
+    <!-- Space under the bottom sheet drag handle, larger on websites that present a QWAC. -->
+    <dimen name="bottom_sheet_drag_handle_bottom_margin">5dp</dimen>
+    <dimen name="bottom_sheet_drag_handle_bottom_margin_qwac">16dp</dimen>
 </resources>

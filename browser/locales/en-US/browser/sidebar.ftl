@@ -59,6 +59,15 @@ sidebar-history-sort-option-date-and-site =
   .label = Date and site
 sidebar-history-sort-option-last-visited =
   .label = Last visited
+sidebar-history-sort-option-most-visited =
+  .label = Most visited
+
+# Promo shown in the history panel to people with a new profile, inviting them
+# to import their browsing history from another browser.
+sidebar-history-import-promo =
+  .message = Missing something? Grab history from another browser.
+sidebar-history-import-promo-button =
+  .label = Import to { -brand-short-name }
 
 ## Labels for sidebar search
 
@@ -139,6 +148,9 @@ sidebar-history-context-menu-bookmark-page =
   .label = Bookmark Page…
 sidebar-history-context-menu-delete-pages =
   .label = Delete Pages from History
+# Deletes every page listed under a date or site heading in the history sidebar.
+sidebar-history-context-menu-delete =
+  .label = Delete
 
 ## Labels for sidebar bookmarks context menu items
 
@@ -347,3 +359,5 @@ sidebar-widget-hide-sidebar2 =
 # users who do not have any pinned tabs. Indicates that they can drop tabs in
 # this area to pin them.
 sidebar-pins-promo-text = Drag important tabs here to keep them within reach
+sidebar-pins-promo-text-2 =
+  .heading = Drag important tabs here to keep them within reach

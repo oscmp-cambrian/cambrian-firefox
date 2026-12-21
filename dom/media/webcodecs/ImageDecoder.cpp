@@ -10,6 +10,7 @@
 #include "ImageContainer.h"
 #include "ImageDecoderReadRequest.h"
 #include "MediaResult.h"
+#include "jsapi.h"
 #include "mozilla/Logging.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/dom/ImageTrack.h"
@@ -79,15 +80,15 @@ class ImageDecoder::SelectTrackMessage final
 NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(ImageDecoder)
 
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(ImageDecoder)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mTracks)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mCompletePromise)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mOutstandingDecodes)
   // Do not cancel mReadRequest here: cancellation synchronously invokes the
   // page's UnderlyingSource.cancel() callback
   tmp->CloseWithoutRef(
       MediaResult(NS_ERROR_DOM_ABORT_ERR, "Cycle-collected decoder"_ns));
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mParent)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mTracks)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mReadRequest)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mCompletePromise)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mOutstandingDecodes)
   NS_IMPL_CYCLE_COLLECTION_UNLINK_PRESERVED_WRAPPER
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
@@ -135,19 +136,20 @@ void ImageDecoder::QueueConfigureMessage(
     const Maybe<gfx::IntSize>& aOutputSize,
     ColorSpaceConversion aColorSpaceConversion) {
   mControlMessageQueue.push(
-      MakeUnique<ConfigureMessage>(aOutputSize, aColorSpaceConversion));
+      std::make_unique<ConfigureMessage>(aOutputSize, aColorSpaceConversion));
 }
 
 void ImageDecoder::QueueDecodeMetadataMessage() {
-  mControlMessageQueue.push(MakeUnique<DecodeMetadataMessage>());
+  mControlMessageQueue.push(std::make_unique<DecodeMetadataMessage>());
 }
 
 void ImageDecoder::QueueDecodeFrameMessage() {
-  mControlMessageQueue.push(MakeUnique<DecodeFrameMessage>());
+  mControlMessageQueue.push(std::make_unique<DecodeFrameMessage>());
 }
 
 void ImageDecoder::QueueSelectTrackMessage(uint32_t aSelectedIndex) {
-  mControlMessageQueue.push(MakeUnique<SelectTrackMessage>(aSelectedIndex));
+  mControlMessageQueue.push(
+      std::make_unique<SelectTrackMessage>(aSelectedIndex));
 }
 
 void ImageDecoder::ResumeControlMessageQueue() {
@@ -543,6 +545,11 @@ void ImageDecoder::CheckOutstandingDecodes() {
   // 10.2.2.19.1. Perform DetachArrayBuffer on transferable
   for (const auto& buffer : aInit.mTransfer) {
     JS::Rooted<JSObject*> obj(aGlobal.Context(), buffer.Obj());
+    if (!JS_WrapObject(aGlobal.Context(), &obj)) {
+      aRv.MightThrowJSException();
+      aRv.StealExceptionFromJSContext(aGlobal.Context());
+      return nullptr;
+    }
     JS::DetachArrayBuffer(aGlobal.Context(), obj);
   }
 
@@ -722,6 +729,11 @@ void ImageDecoder::Initialize(const GlobalObject& aGlobal,
     if (transferOwnership) {
       JS::Rooted<JSObject*> bufferObj(aGlobal.Context(), buffer.Obj());
       size_t length = JS::GetArrayBufferByteLength(bufferObj);
+      if (!JS_WrapObject(aGlobal.Context(), &bufferObj)) {
+        aRv.MightThrowJSException();
+        aRv.StealExceptionFromJSContext(aGlobal.Context());
+        return;
+      }
       void* data = JS::StealArrayBufferContents(aGlobal.Context(), bufferObj);
       if (!data) {
         // Stealing failed: either the buffer can't be detached (eg backed by

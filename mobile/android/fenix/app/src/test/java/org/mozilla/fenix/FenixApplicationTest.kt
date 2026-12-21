@@ -4,15 +4,20 @@
 
 package org.mozilla.fenix
 
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.UserManager
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.testing.WorkManagerTestInitHelper
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.spyk
 import io.mockk.verify
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlinx.coroutines.runBlocking
 import mozilla.components.browser.state.state.BrowserState
@@ -25,12 +30,14 @@ import mozilla.components.concept.engine.webextension.DisabledFlags
 import mozilla.components.concept.engine.webextension.Metadata
 import mozilla.components.concept.engine.webextension.WebExtension
 import mozilla.components.feature.addons.migration.DefaultSupportedAddonsChecker
+import mozilla.components.support.base.android.PowerManagerInfoProvider
 import mozilla.components.support.test.robolectric.DefaultBrowserUtils
 import mozilla.components.support.test.robolectric.testContext
 import mozilla.components.support.utils.BrowsersCache
 import mozilla.components.support.utils.ext.packageManagerWrapper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -38,6 +45,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.mozilla.fenix.GleanMetrics.Addons
 import org.mozilla.fenix.GleanMetrics.Metrics
+import org.mozilla.fenix.GleanMetrics.PowerSavingMode
 import org.mozilla.fenix.GleanMetrics.Preferences
 import org.mozilla.fenix.GleanMetrics.SearchDefaultEngine
 import org.mozilla.fenix.GleanMetrics.TabStrip
@@ -55,6 +63,7 @@ import org.mozilla.fenix.settings.ShortcutType
 import org.mozilla.fenix.settings.doh.DohSettingsProvider
 import org.mozilla.fenix.settings.doh.ProtectionLevel
 import org.mozilla.fenix.utils.Settings
+import org.mozilla.gecko.search.SearchWidgetProvider
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
@@ -139,6 +148,7 @@ class FenixApplicationTest {
         val expectedAppInstallSource = "org.mozilla.install.source"
         val settings = spyk(Settings(testContext))
         val dohSettingsProvider = mockk<DohSettingsProvider>()
+        val powerManagerInfoProvider = mockk<PowerManagerInfoProvider>()
         val application = spyk(application)
         val packageManager: PackageManager = mockk()
 
@@ -154,6 +164,8 @@ class FenixApplicationTest {
         every { settings.adjustNetwork } returns "network"
         // Testing [settings.migrateSearchWidgetInstalledPrefIfNeeded]
         settings.preferences.edit().putInt("pref_key_search_widget_installed", 5).apply()
+        shadowOf(AppWidgetManager.getInstance(testContext))
+            .bindAppWidgetId(1, ComponentName(testContext, SearchWidgetProvider::class.java))
         settings.preferences.edit().putString("pref_key_current_wallpaper", "default").apply()
         every { settings.openTabsCount } returns 1
         every { settings.topSitesSize } returns 2
@@ -189,9 +201,9 @@ class FenixApplicationTest {
         every { settings.shouldUseLightTheme } returns true
         every { settings.signedInFxaAccount } returns true
         every { settings.showRecentTabsFeature } returns true
-        every { settings.showBookmarksHomeFeature } returns true
+        every { settings.showBookmarksHomeFeature } returns false
         every { settings.showTopSitesFeature } returns true
-        every { settings.historyMetadataUIFeature } returns true
+        every { settings.historyMetadataUIFeature } returns false
         every { settings.showPocketRecommendationsFeature } returns true
         every { settings.showContileFeature } returns true
         every { application.reportHomeScreenMetrics(settings) } just Runs
@@ -200,6 +212,7 @@ class FenixApplicationTest {
         every { settings.isIsolatedProcessEnabled } returns true
         every { settings.isAppZygoteEnabled } returns true
         every { application.isDeviceRamAboveThreshold } returns true
+        every { powerManagerInfoProvider.isPowerSaveMode() } returns true
         every { dohSettingsProvider.getSelectedProtectionLevel() } returns ProtectionLevel.Max
         every { settings.getHttpsOnlyMode() } returns HttpsOnlyMode.ENABLED_PRIVATE_ONLY
         every { settings.shouldEnableGlobalPrivacyControl } returns true
@@ -214,6 +227,8 @@ class FenixApplicationTest {
             settings = settings,
             dohSettingsProvider,
             mozillaProductDetector = mozillaProductDetector,
+            powerManagerInfoProvider = powerManagerInfoProvider,
+            isAutomotiveDevice = true,
         )
 
         // Verify that browser defaults metrics are set.
@@ -259,7 +274,9 @@ class FenixApplicationTest {
         assertEquals(true, Preferences.appZygoteIsolatedContentProcessesEnabled.testGetValue())
         assertEquals(true, Metrics.defaultWallpaper.testGetValue())
         assertEquals(true, Metrics.ramMoreThanThreshold.testGetValue())
+        assertEquals(true, PowerSavingMode.activeAtStartup.testGetValue())
         assertEquals(7L, Metrics.deviceTotalRam.testGetValue())
+        assertEquals(true, Metrics.isAndroidAutomotive.testGetValue())
         assertEquals("Max", Preferences.dohProtectionLevel.testGetValue())
         assertEquals("ENABLED_PRIVATE_ONLY", Preferences.httpsOnlyMode.testGetValue())
         assertEquals(true, Preferences.globalPrivacyControlEnabled.testGetValue())
@@ -333,16 +350,44 @@ class FenixApplicationTest {
     fun `WHEN the search configuration is updated in remote settings THEN set a new search configuration being available`() {
         val browserStore = BrowserStore(BrowserState(search = SearchState(isNewSearchConfigurationAvailable = false)))
 
-        application.setupRefreshingSearchEngines(listOf("search-config-v2"), browserStore)
+        application.setupRefreshingSearchEngines(listOf("search-config-v2"), browserStore = browserStore)
 
         assertTrue(browserStore.state.search.isNewSearchConfigurationAvailable)
+    }
+
+    @Test
+    fun `GIVEN search config v3 is enabled WHEN the search engines are refreshed THEN set a new search configuration being available`() {
+        val settings: Settings =
+            mockk(relaxed = true) {
+                every { useSearchConfigV3 } returns true
+            }
+
+        val browserStore = BrowserStore(BrowserState(search = SearchState(isNewSearchConfigurationAvailable = false)))
+
+        application.setupRefreshingSearchEngines(listOf("search-config-v3"), settings, browserStore)
+
+        assertTrue(browserStore.state.search.isNewSearchConfigurationAvailable)
+    }
+
+    @Test
+    fun `GIVEN search config v3 is disabled WHEN the search engines are refreshed THEN do not set a new search configuration being available`() {
+        val settings: Settings =
+            mockk(relaxed = true) {
+                every { useSearchConfigV3 } returns false
+            }
+
+        val browserStore = BrowserStore(BrowserState(search = SearchState(isNewSearchConfigurationAvailable = false)))
+
+        application.setupRefreshingSearchEngines(listOf("search-config-v3"), settings, browserStore)
+
+        assertFalse(browserStore.state.search.isNewSearchConfigurationAvailable)
     }
 
     @Test
     fun `WHEN the search configuration overrides are updated in remote settings THEN set a new search configuration being available`() {
         val browserStore = BrowserStore(BrowserState(search = SearchState(isNewSearchConfigurationAvailable = false)))
 
-        application.setupRefreshingSearchEngines(listOf("search-config-overrides-v2"), browserStore)
+        application.setupRefreshingSearchEngines(listOf("search-config-overrides-v2"), browserStore = browserStore)
 
         assertTrue(browserStore.state.search.isNewSearchConfigurationAvailable)
     }
@@ -351,8 +396,23 @@ class FenixApplicationTest {
     fun `WHEN the search engine icons are updated in remote settings THEN set a new search configuration being available`() {
         val browserStore = BrowserStore(BrowserState(search = SearchState(isNewSearchConfigurationAvailable = false)))
 
-        application.setupRefreshingSearchEngines(listOf("search-config-icons"), browserStore)
+        application.setupRefreshingSearchEngines(listOf("search-config-icons"), browserStore = browserStore)
 
         assertTrue(browserStore.state.search.isNewSearchConfigurationAvailable)
+    }
+
+    @Test
+    fun `GIVEN the user is locked WHEN WorkManager initializes THEN it does not throw`() {
+        shadowOf(testContext.getSystemService(UserManager::class.java)).setUserUnlocked(false)
+        WorkManagerTestInitHelper.closeWorkDatabase()
+
+        WorkManagerTestInitHelper.initializeTestWorkManager(testContext, application.workManagerConfiguration)
+    }
+
+    @Test
+    fun `GIVEN the user is unlocked WHEN WorkManager fails to initialize THEN the error is rethrown`() {
+        val handler = application.workManagerConfiguration.initializationExceptionHandler!!
+
+        assertThrows(IllegalStateException::class.java) { handler.accept(IllegalStateException()) }
     }
 }

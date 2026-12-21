@@ -69,7 +69,7 @@ class AsyncImagePipelineManager final {
   void NotifyPipelinesUpdated(RefPtr<const wr::WebRenderPipelineInfo> aInfo,
                               wr::RenderedFrameId aLatestFrameId,
                               wr::RenderedFrameId aLastCompletedFrameId,
-                              RefPtr<Fence>&& aFence);
+                              RefPtr<Fence>&& aReadFence);
 
   // This is run on the compositor thread to process mRenderSubmittedUpdates. We
   // make this public because we need to invoke it from other places.
@@ -107,6 +107,9 @@ class AsyncImagePipelineManager final {
     auto* holder = mPipelineTexturesHolders.Get(wr::AsUint64(aPipelineId));
     return holder && holder->mDestroyedEpoch.isNothing();
   }
+  bool HasPipeline(const wr::PipelineId& aPipelineId) const {
+    return mPipelineTexturesHolders.Contains(wr::AsUint64(aPipelineId));
+  }
   void RemoveAsyncImagePipeline(const wr::PipelineId& aPipelineId,
                                 AsyncImagePipelineOps* aPendingOps,
                                 wr::TransactionBuilder& aTxn);
@@ -118,6 +121,12 @@ class AsyncImagePipelineManager final {
                                 const wr::MixBlendMode& aMixBlendMode);
   void ApplyAsyncImagesOfImageBridge(wr::TransactionBuilder& aSceneBuilderTxn,
                                      wr::TransactionBuilder& aFastTxn);
+
+  // Waits for the remote textures that async image pipelines are waiting on to
+  // become ready, so that they are used by the next composite. Returns true if
+  // any were.
+  bool WaitForPendingRemoteTextures();
+
   void ApplyAsyncImageForPipeline(
       const wr::PipelineId& aPipelineId, wr::TransactionBuilder& aTxn,
       wr::TransactionBuilder& aTxnForImageBridge,
@@ -285,11 +294,11 @@ class AsyncImagePipelineManager final {
 
   struct WebRenderPipelineInfoHolder {
     WebRenderPipelineInfoHolder(RefPtr<const wr::WebRenderPipelineInfo>&& aInfo,
-                                RefPtr<Fence>&& aFence);
+                                RefPtr<Fence>&& aReadFence);
     ~WebRenderPipelineInfoHolder();
     WebRenderPipelineInfoHolder(WebRenderPipelineInfoHolder&&) = default;
     RefPtr<const wr::WebRenderPipelineInfo> mInfo;
-    RefPtr<Fence> mFence;
+    RefPtr<Fence> mReadFence;
   };
 
   std::vector<std::pair<wr::RenderedFrameId, WebRenderPipelineInfoHolder>>

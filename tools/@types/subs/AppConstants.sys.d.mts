@@ -13,8 +13,6 @@ export const AppConstants: Readonly<{
 
   RELEASE_OR_BETA: boolean;
 
-  EARLY_BETA_OR_EARLIER: boolean;
-
   IS_ESR: boolean;
 
   ACCESSIBILITY: boolean;
@@ -170,9 +168,6 @@ export const AppConstants: Readonly<{
 
   // #ifdef MOZ_GECKOVIEW
   MOZ_GECKOVIEW: boolean;
-
-  // #ifdef MOZ_WIDGET_ANDROID
-  MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS: boolean;
 }>;
 
 type Platform = "linux" | "win" | "macosx" | "ios" | "android" | "other";

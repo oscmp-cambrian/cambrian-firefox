@@ -640,10 +640,10 @@
 - name: StringToAtom
   shared: true
   transpile: true
-  custom_writer: true
   cost_estimate: 4
   args:
     str: StringId
+    result: StringId
 
 - name: BooleanToNumber
   shared: true
@@ -851,14 +851,10 @@
     obj: ObjId
     offset: Int32Id
 
-- name: GuardNoAllocationMetadataBuilder
-  shared: true
-  transpile: true
-  cost_estimate: 1
-  args:
-    builderAddr: RawPointerField
-
-- name: GuardFunctionHasJitEntry
+# Guards HasJitEntryFlags().
+# In ICs, also guards that nargs <= JIT_ARGS_LENGTH_MAX.
+# When transpiled to MIR, we enforce that elsewhere.
+- name: GuardFunctionHasValidJitEntry
   shared: true
   transpile: true
   cost_estimate: 1
@@ -2336,7 +2332,15 @@
     obj: ObjId
     offset: RawInt32Field
 
-- name: LoadFixedSlotTypedResult
+- name: LoadReservedFixedSlotResult
+  shared: false
+  transpile: true
+  cost_estimate: 1
+  args:
+    obj: ObjId
+    offset: RawInt32Field
+
+- name: LoadReservedFixedSlotTypedResult
   shared: false
   transpile: true
   cost_estimate: 1
@@ -3880,6 +3884,24 @@
     templateObject: ObjectField
     utcTime: NumberId
 
+- name: UnpackTimeResult
+  shared: true
+  transpile: true
+  cost_estimate: 1
+  args:
+    packed: ValId
+    shift: UInt32Imm
+    mask: UInt32Imm
+
+- name: EpochMillisecondsResult
+  shared: true
+  transpile: true
+  cost_estimate: 2
+  args:
+    obj: ObjId
+    secondsOffset: UInt32Imm
+    nanosecondsOffset: UInt32Imm
+
 - name: ArrayFromArgumentsObjectResult
   shared: true
   transpile: true
@@ -3946,6 +3968,13 @@
     obj: ObjId
     id: IdField
     slot: RawInt32Field
+
+- name: AssertNoAllocationMetadataBuilder
+  shared: true
+  transpile: true
+  cost_estimate: 1
+  args:
+    hasBuilderAddr: RawPointerField
 
 #ifdef FUZZING_JS_FUZZILLI
 - name: FuzzilliHashResult

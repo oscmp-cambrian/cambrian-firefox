@@ -20,12 +20,14 @@ use selectors::parser::PseudoElement as PseudoElementTrait;
 use selectors::{Element, OpaqueElement};
 use servo_arc::{Arc, ArcBorrow};
 use smallvec::SmallVec;
+use std::cell::UnsafeCell;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::iter;
 use std::os::raw::c_void;
 use std::ptr;
 use std::sync::LazyLock;
+use std::sync::atomic::Ordering;
 use style::color::mix::ColorInterpolationMethod;
 use style::color::{AbsoluteColor, ColorComponents, ColorSpace};
 use style::computed_value_flags::ComputedValueFlags;
@@ -91,8 +93,8 @@ use style::properties::LonghandIdSet;
 use style::properties::{
     CSSWideKeyword, ComputedValues, CountedUnknownProperty, Importance, LonghandId,
     NonCustomPropertyId, OwnedPropertyDeclarationId, PropertyDeclarationBlock,
-    PropertyDeclarationId, PropertyDeclarationIdSet, PropertyFlags, PropertyId, ShorthandId,
-    SourcePropertyDeclaration, StyleBuilder,
+    PropertyDeclarationId, PropertyDeclarationIdSet, PropertyFlags, PropertyId, PropertyIdRef,
+    ShorthandId, SourcePropertyDeclaration, StyleBuilder,
     animated_properties::{AnimationValue, AnimationValueMap},
     parse_one_declaration_into, parse_style_attribute,
 };
@@ -152,6 +154,7 @@ use style::values::distance::{ComputeSquaredDistance, SquaredDistance};
 use style::values::generics::Optional;
 use style::values::generics::color::ColorMixFlags;
 use style::values::generics::easing::BeforeFlag;
+use style::values::generics::font::{FeatureTagValue, VariationValue};
 use style::values::generics::length::GenericAnchorSizeFunction;
 use style::values::resolved;
 use style::values::resolved::ToResolvedValue;
@@ -228,6 +231,7 @@ pub unsafe extern "C" fn Servo_Initialize(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Servo_Shutdown() {
+    drop_deferred_data();
     unsafe {
         DUMMY_URL_DATA = ptr::null_mut();
         DUMMY_CHROME_URL_DATA = ptr::null_mut();
@@ -354,9 +358,6 @@ pub extern "C" fn Servo_TraverseSubtree(
         }
     }
 
-    let needs_animation_only_restyle =
-        element.has_animation_only_dirty_descendants() || element.has_animation_restyle_hints();
-
     let per_doc_data = raw_data.borrow();
     debug_assert!(!per_doc_data.stylist.stylesheets_have_changed());
 
@@ -364,21 +365,6 @@ pub extern "C" fn Servo_TraverseSubtree(
     let guard = global_style_data.shared_lock.read();
 
     let was_initial_style = !element.has_data();
-
-    if needs_animation_only_restyle {
-        debug!(
-            "Servo_TraverseSubtree doing animation-only restyle (aodd={})",
-            element.has_animation_only_dirty_descendants()
-        );
-        traverse_subtree(
-            element,
-            &global_style_data,
-            &per_doc_data,
-            &guard,
-            traversal_flags | TraversalFlags::AnimationOnly,
-            unsafe { &*snapshots },
-        );
-    }
 
     traverse_subtree(
         element,
@@ -390,9 +376,8 @@ pub extern "C" fn Servo_TraverseSubtree(
     );
 
     debug!(
-        "Servo_TraverseSubtree complete (dd={}, aodd={}, lfcd={}, lfc={}, data={:?})",
+        "Servo_TraverseSubtree complete (dd={}, lfcd={}, lfc={}, data={:?})",
         element.has_dirty_descendants(),
-        element.has_animation_only_dirty_descendants(),
         element.descendants_need_frames(),
         element.needs_frame(),
         element.borrow_data().unwrap()
@@ -411,8 +396,11 @@ pub extern "C" fn Servo_TraverseSubtree(
 /// if so, frees them.
 #[unsafe(no_mangle)]
 pub extern "C" fn Servo_MaybeGCRuleTree(raw_data: &PerDocumentStyleData) {
+    debug_assert!(is_main_thread());
     let per_doc_data = raw_data.borrow_mut();
-    per_doc_data.stylist.rule_tree().maybe_gc();
+    unsafe {
+        per_doc_data.stylist.rule_tree().root().maybe_gc();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1133,10 +1121,10 @@ pub extern "C" fn Servo_StyleSet_GetBaseComputedValuesForElement(
     };
 
     let doc_data = raw_style_set.borrow();
-    let without_animations_rules = doc_data.stylist.rule_tree().remove_animation_rules(rules);
-    if without_animations_rules == *rules {
+    let Some(without_animations_rules) = doc_data.stylist.rule_tree().remove_animation_rules(rules)
+    else {
         return computed_values.clone_arc().into();
-    }
+    };
 
     let element = GeckoElement(element);
 
@@ -1177,12 +1165,6 @@ fn is_transitionable(prop: PropertyDeclarationId, behavior: computed::Transition
     if !prop.is_animatable() {
         return false;
     }
-    // TODO(bug 1885995): Return `false` in is_discrete_animatable for interpolatable custom
-    // property types.
-    if matches!(prop, PropertyDeclarationId::Custom(..)) {
-        return true;
-    }
-
     match behavior {
         computed::TransitionBehavior::Normal => !prop.is_discrete_animatable(),
         // If transition-behavior is allow-discrete, transitionable is the same as animatable.
@@ -1477,9 +1459,65 @@ pub extern "C" fn Servo_Property_IsDiscreteAnimatable(property: NonCustomCSSProp
     }
 }
 
+static mut DEFERRED_ELEMENT_DATA: UnsafeCell<Vec<Box<data::ElementDataWrapper>>> =
+    UnsafeCell::new(Vec::new());
+
+/// Upper bound on the amount of element data waiting to be dropped. Past it,
+/// element data is dropped synchronously.
+const MAX_DEFERRED_ELEMENT_DATA: usize = 20000;
+
+#[inline]
+fn schedule_deferred_data_drop() -> bool {
+    unsafe {
+        bindings::Gecko_ScheduleIdle(Some(drop_deferred_data), 1000 /* ms */)
+    }
+}
+
+/// Clears the element's style data, potentially deferred until drop_deferred_data() runs.
 #[unsafe(no_mangle)]
 pub extern "C" fn Servo_Element_ClearData(element: &RawGeckoElement) {
-    unsafe { GeckoElement(element).clear_data() };
+    debug_assert!(is_main_thread());
+    let Some(data) = (unsafe { GeckoElement(element).take_data() }) else {
+        return;
+    };
+
+    // As narrow of a static borrow as a it can get.
+    // Ideally we'd use something like [1] but that's not stable yet.
+    //
+    // [1]: https://doc.rust-lang.org/edition-guide/rust-2024/static-mut-references.html#unsafecell-with-sync
+    #[allow(static_mut_refs)]
+    {
+        let deferred = unsafe { DEFERRED_ELEMENT_DATA.get_mut() };
+        if deferred.is_empty() && !schedule_deferred_data_drop() {
+            return;
+        }
+        if deferred.len() < MAX_DEFERRED_ELEMENT_DATA {
+            deferred.push(data);
+            return;
+        }
+    }
+
+    drop_deferred_data();
+}
+
+/// Drops the element data detached by Servo_Element_ClearData.
+extern "C" fn drop_deferred_data() {
+    debug_assert!(is_main_thread());
+    // Similarly, as narrow of a borrow as it can get.
+    #[allow(static_mut_refs)]
+    let old = unsafe { std::mem::take(DEFERRED_ELEMENT_DATA.get_mut()) };
+
+    let mut roots_to_gc = HashSet::new();
+    for data in old {
+        let root = data.borrow().styles.primary().rules().root();
+        roots_to_gc.insert(root);
+        drop(data);
+    }
+    for root in roots_to_gc {
+        unsafe {
+            root.maybe_gc();
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1554,7 +1592,7 @@ pub extern "C" fn Servo_Element_IsDisplayNone(element: &RawGeckoElement) -> bool
     let element = GeckoElement(element);
     let data = element
         .borrow_data()
-        .expect("Invoking Servo_Element_IsDisplayContents on unstyled element");
+        .expect("Invoking Servo_Element_IsDisplayNone on unstyled element");
     data.styles.is_display_none()
 }
 
@@ -1564,11 +1602,7 @@ pub extern "C" fn Servo_Element_IsDisplayContents(element: &RawGeckoElement) -> 
     let data = element
         .borrow_data()
         .expect("Invoking Servo_Element_IsDisplayContents on unstyled element");
-    data.styles
-        .primary()
-        .get_box()
-        .clone_display()
-        .is_contents()
+    data.styles.primary().get_box().get_display().is_contents()
 }
 
 #[unsafe(no_mangle)]
@@ -2676,7 +2710,6 @@ pub extern "C" fn Servo_NestedDeclarationsRule_SetStyle(
 pub extern "C" fn Servo_DeclarationBlock_IsImmutable(
     declarations: &LockedDeclarationBlock,
 ) -> bool {
-    use std::sync::atomic::Ordering;
     // SAFETY: See StyleSource::mark_in_rule_tree. This boolean is conceptually not part of the
     // locked data, and it's a relaxed atomic, so it's sound to read.
     unsafe {
@@ -4022,7 +4055,7 @@ pub unsafe extern "C" fn Servo_FontFaceRule_GetSources(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Servo_FontFaceRule_GetVariationSettings(
     rule: &LockedFontFaceRule,
-    variations: &mut nsTArray<structs::gfxFontVariation>,
+    variations: &mut nsTArray<VariationValue<f32>>,
 ) {
     read_locked_arc_worker(rule, |rule: &FontFaceRule| {
         let source_variations = match rule.descriptors.font_variation_settings {
@@ -4030,24 +4063,19 @@ pub unsafe extern "C" fn Servo_FontFaceRule_GetVariationSettings(
             None => return,
         };
 
-        variations.extend(
-            source_variations
-                .0
-                .iter()
-                .map(|source| structs::gfxFontVariation {
-                    mTag: source.tag.0,
-                    // The value is enforced to be resolvable at parse time
-                    // (see FontVariationSettings::parse_for_font_face_rule).
-                    mValue: source.value.resolve().unwrap(),
-                }),
-        );
+        variations.extend(source_variations.0.iter().map(|source| VariationValue {
+            tag: source.tag,
+            // The value is enforced to be resolvable at parse time
+            // (see FontVariationSettings::parse_for_font_face_rule).
+            value: source.value.resolve().unwrap(),
+        }));
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Servo_FontFaceRule_GetFeatureSettings(
     rule: &LockedFontFaceRule,
-    features: &mut nsTArray<structs::gfxFontFeature>,
+    features: &mut nsTArray<FeatureTagValue<i32>>,
 ) {
     read_locked_arc_worker(rule, |rule: &FontFaceRule| {
         let source_features = match rule.descriptors.font_feature_settings {
@@ -4055,17 +4083,12 @@ pub unsafe extern "C" fn Servo_FontFaceRule_GetFeatureSettings(
             None => return,
         };
 
-        features.extend(
-            source_features
-                .0
-                .iter()
-                .map(|source| structs::gfxFontFeature {
-                    mTag: source.tag.0,
-                    // The value is enforced to be resolvable at parse time
-                    // (see FontFeatureSettings::parse_for_font_face_rule).
-                    mValue: source.value.resolve().unwrap() as u32,
-                }),
-        );
+        features.extend(source_features.0.iter().map(|source| FeatureTagValue {
+            tag: source.tag,
+            // The value is enforced to be resolvable at parse time
+            // (see FontFeatureSettings::parse_for_font_face_rule).
+            value: source.value.resolve().unwrap(),
+        }));
     });
 }
 
@@ -4494,6 +4517,7 @@ pub extern "C" fn Servo_PositionTryRule_SetStyle(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Servo_ComputedValues_GetForPageContent(
     raw_data: &PerDocumentStyleData,
+    parent_style: Option<&ComputedValues>,
     page_name: *const nsAtom,
     pseudos: PagePseudoClassFlags,
 ) -> Strong<ComputedValues> {
@@ -4531,7 +4555,7 @@ pub unsafe extern "C" fn Servo_ComputedValues_GetForPageContent(
         .precomputed_values_for_pseudo_with_rule_node::<GeckoElement>(
             &guards,
             &PseudoElement::MozPageContent,
-            None,
+            parent_style,
             rule_node,
         )
         .into()
@@ -4643,7 +4667,7 @@ pub extern "C" fn Servo_ResolvePseudoStyle(
     )
     .expect("ResolvePseudoStyle with a non-pseudo?");
 
-    let matching_fn = |pseudo: &PseudoElement| *pseudo == pseudo_element;
+    let matching_fn = |pseudo: &PseudoElement| pseudo_element.matches(pseudo, &element);
 
     let global_style_data = &*GLOBAL_STYLE_DATA;
     let guard = global_style_data.shared_lock.read();
@@ -4868,14 +4892,13 @@ pub unsafe extern "C" fn Servo_ComputedValues_Inherit(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn Servo_ComputedValues_SpecifiesAnimationsOrTransitions(
-    values: &ComputedValues,
-) -> bool {
+pub extern "C" fn Servo_ComputedValues_NeedsAnimationTraversal(values: &ComputedValues) -> bool {
     let ui = values.get_ui();
     ui.specifies_animations()
         || ui.specifies_transitions()
         || ui.specifies_scroll_timelines()
         || ui.specifies_view_timelines()
+        || ui.specifies_timeline_scope()
 }
 
 #[repr(u8)]
@@ -5037,7 +5060,7 @@ pub extern "C" fn Servo_ComputedValues_BlockifiedDisplay(
     style: &ComputedValues,
     is_root_element: bool,
 ) -> u16 {
-    let display = style.get_box().clone_display();
+    let display = *style.get_box().get_display();
     let blockified_display = display.equivalent_block_display(is_root_element);
     blockified_display.to_u16()
 }
@@ -5085,10 +5108,8 @@ fn parse_property_into(
 ) -> Result<(), ()> {
     let value = unsafe { value.as_str_unchecked() };
 
-    if let Some(non_custom) = property_id.non_custom_id() {
-        if !non_custom.allowed_in_rule(rule_type.into()) {
-            return Err(());
-        }
+    if !property_id.allowed_in_rule(rule_type.into()) {
+        return Err(());
     }
 
     parse_one_declaration_into(
@@ -6227,6 +6248,17 @@ pub extern "C" fn Servo_DeclarationBlock_HasCSSWideKeyword(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn Servo_DeclarationBlock_HasUnparsedValue(
+    declarations: &LockedDeclarationBlock,
+    property: NonCustomCSSPropertyId,
+) -> bool {
+    let property_id = get_property_id_from_noncustomcsspropertyid!(property, false);
+    read_locked_arc(declarations, |decls: &PropertyDeclarationBlock| {
+        decls.has_unparsed_value(&property_id)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn Servo_MediaList_GetText(list: &LockedMediaList, result: &mut nsACString) {
     read_locked_arc(list, |list: &MediaList| {
         list.to_css(&mut CssWriter::new(result)).unwrap();
@@ -6487,8 +6519,8 @@ pub extern "C" fn Servo_DeclarationBlock_SetKeywordValue(
         },
         FontWeight => longhands::font_weight::SpecifiedValue::from_gecko_keyword(value),
         ListStyleType => longhands::list_style_type::SpecifiedValue::from_gecko_keyword(value),
-        MathStyle => longhands::math_style::SpecifiedValue::from_gecko_keyword(value),
-        MozMathVariant => longhands::_moz_math_variant::SpecifiedValue::from_gecko_keyword(value),
+        MathStyle => get_from_computed::<longhands::math_style::SpecifiedValue>(value),
+        MozMathVariant => get_from_computed::<longhands::_moz_math_variant::SpecifiedValue>(value),
         WhiteSpaceCollapse => get_from_computed::<longhands::white_space_collapse::SpecifiedValue>(value),
         TextWrapMode => get_from_computed::<longhands::text_wrap_mode::SpecifiedValue>(value),
         CaptionSide => get_from_computed::<CaptionSide>(value),
@@ -7042,6 +7074,7 @@ pub unsafe extern "C" fn Servo_DeclarationBlock_SetBackgroundImage(
     declarations: &LockedDeclarationBlock,
     value: &nsACString,
     raw_extra_data: *mut URLExtraData,
+    initiator: url::UrlInitiator,
 ) {
     use style::properties::PropertyDeclaration;
     use style::properties::longhands::background_image::SpecifiedValue as BackgroundImage;
@@ -7062,7 +7095,8 @@ pub unsafe extern "C" fn Servo_DeclarationBlock_SetBackgroundImage(
         None,
         /* attr_taint */ Default::default(),
     );
-    let url = SpecifiedUrl::new_from_untainted_string(string.into(), &context, CorsMode::None);
+    let url =
+        SpecifiedUrl::new_from_untainted_string(string.into(), &context, CorsMode::None, initiator);
     let decl = PropertyDeclaration::BackgroundImage(BackgroundImage(vec![Image::Url(url)].into()));
     write_locked_arc(declarations, |decls: &mut PropertyDeclarationBlock| {
         decls.push(decl, Importance::Normal);
@@ -7138,6 +7172,7 @@ pub unsafe extern "C" fn Servo_CSSSupports(
     cond: &nsACString,
     params: &CssSupportsParams,
     raw_extra_data: *mut URLExtraData,
+    rule_type: CssRuleType,
 ) -> bool {
     let condition = unsafe { cond.as_str_unchecked() };
     let mut input = Parser::new(&condition);
@@ -7161,10 +7196,10 @@ pub unsafe extern "C" fn Servo_CSSSupports(
 
     // NOTE(emilio): The supports API is not associated to any stylesheet,
     // so the fact that there is no namespace map here is fine.
-    let context = ParserContext::new(
+    let mut context = ParserContext::new(
         params.origin,
         url_data,
-        Some(CssRuleType::Style),
+        Some(rule_type),
         ParsingMode::DEFAULT,
         params.quirks.into(),
         /* namespaces = */ Default::default(),
@@ -7173,7 +7208,7 @@ pub unsafe extern "C" fn Servo_CSSSupports(
         /* attr_taint */ Default::default(),
     );
 
-    cond.eval(&context)
+    cond.eval(&mut context)
 }
 
 #[unsafe(no_mangle)]
@@ -7370,22 +7405,22 @@ pub extern "C" fn Servo_ResolveStyleLazily(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Servo_ReparentStyle(
-    style_to_reparent: &ComputedValues,
+    base_style: &ComputedValues,
     parent_style: &ComputedValues,
     layout_parent_style: &ComputedValues,
     element: Option<&RawGeckoElement>,
     raw_data: &PerDocumentStyleData,
 ) -> Strong<ComputedValues> {
-    use style::properties::FirstLineReparenting;
+    use style::properties::CascadeReparenting;
 
     let global_style_data = &*GLOBAL_STYLE_DATA;
     let guard = global_style_data.shared_lock.read();
     let doc_data = raw_data.borrow();
-    let inputs = CascadeInputs::new_from_style(style_to_reparent);
+    let inputs = CascadeInputs::new_from_style(base_style);
     let element = element.map(GeckoElement);
     // We need the pseudo-type to reparent stuff like anonymous boxes, but we don't store pseudo
     // identifiers in the style itself, so if there's no pseudo try the element as well.
-    let pseudo = style_to_reparent
+    let pseudo = base_style
         .pseudo()
         .or_else(|| element.and_then(|e| e.implemented_pseudo_element()));
 
@@ -7398,7 +7433,7 @@ pub extern "C" fn Servo_ReparentStyle(
             &StylesheetGuards::same(&guard),
             Some(parent_style),
             Some(layout_parent_style),
-            FirstLineReparenting::Yes { style_to_reparent },
+            CascadeReparenting::FirstLine { base_style },
             /* try_tactic = */ &Default::default(),
             /* rule_cache = */ None,
             &mut RuleCacheConditions::default(),
@@ -7793,13 +7828,7 @@ pub extern "C" fn Servo_AssertTreeIsClean(root: &RawGeckoElement) {
     debug!("{:?}", ShowSubtreeData(root.as_node()));
 
     fn assert_subtree_is_clean<'le>(el: GeckoElement<'le>) {
-        debug_assert!(
-            !el.has_dirty_descendants() && !el.has_animation_only_dirty_descendants(),
-            "{:?} has still dirty bit {:?} or animation-only dirty bit {:?}",
-            el,
-            el.has_dirty_descendants(),
-            el.has_animation_only_dirty_descendants()
-        );
+        debug_assert!(!el.has_dirty_descendants(), "{:?} has still dirty bit", el);
         for child in el.traversal_children() {
             if let Some(child) = child.as_element() {
                 assert_subtree_is_clean(child);
@@ -8360,12 +8389,12 @@ fn relative_selector_invalidated_at(element: GeckoElement, result: &Invalidation
     }
 }
 
-fn add_relative_selector_attribute_dependency<'a>(
+fn add_relative_selector_attribute_dependency<'a, 'b>(
     element: &GeckoElement<'a>,
     scope: &Option<OpaqueElement>,
     invalidation_map: &'a InvalidationMap,
     attribute: &AtomIdent,
-    collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
+    collector: &mut RelativeSelectorDependencyCollector<'a, 'b, GeckoElement<'a>>,
 ) {
     match invalidation_map
         .other_attribute_affecting_selectors
@@ -8873,10 +8902,11 @@ pub extern "C" fn Servo_StyleSet_MaybeInvalidateRelativeSelectorForRemoval(
 ) {
     let element = GeckoElement(element);
 
+    let search_direction = element.relative_selector_search_direction();
     // This element was in-tree, so we can safely say that if it was not on
     // the relative selector search path, its removal will not invalidate any
     // relative selector.
-    if element.relative_selector_search_direction().is_empty() {
+    if search_direction.is_empty() {
         return;
     }
     let node = element.as_node();
@@ -8886,6 +8916,12 @@ pub extern "C" fn Servo_StyleSet_MaybeInvalidateRelativeSelectorForRemoval(
         inherit_relative_selector_search_direction(element.parent_element(), prev_sibling);
     if inherited.is_empty() {
         return;
+    }
+
+    if let Some(sibling) = next_sibling.as_ref() {
+        // This element may be the one that fully matched the relative selector. In that case,
+        // our next sibling must inherit the information, so that the search can continue.
+        sibling.apply_selector_flags(search_direction);
     }
 
     let data = raw_data.borrow();
@@ -9209,14 +9245,14 @@ pub extern "C" fn Servo_CssUrl_IsLocalRef(url: &url::CssUrl) -> bool {
     url.is_fragment()
 }
 
-fn relative_selector_dependencies_for_id<'a>(
+fn relative_selector_dependencies_for_id<'a, 'b>(
     old_id: *const nsAtom,
     new_id: *const nsAtom,
     element: &GeckoElement<'a>,
     scope: Option<OpaqueElement>,
     quirks_mode: QuirksMode,
     invalidation_map: &'a InvalidationMap,
-    collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
+    collector: &mut RelativeSelectorDependencyCollector<'a, 'b, GeckoElement<'a>>,
 ) {
     [old_id, new_id]
         .iter()
@@ -9235,13 +9271,13 @@ fn relative_selector_dependencies_for_id<'a>(
         });
 }
 
-fn relative_selector_dependencies_for_class<'a>(
+fn relative_selector_dependencies_for_class<'a, 'b>(
     classes_changed: &SmallVec<[Atom; 8]>,
     element: &GeckoElement<'a>,
     scope: Option<OpaqueElement>,
     quirks_mode: QuirksMode,
     invalidation_map: &'a InvalidationMap,
-    collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
+    collector: &mut RelativeSelectorDependencyCollector<'a, 'b, GeckoElement<'a>>,
 ) {
     classes_changed.iter().for_each(|atom| {
         match invalidation_map.class_to_selector.get(atom, quirks_mode) {
@@ -9255,12 +9291,12 @@ fn relative_selector_dependencies_for_class<'a>(
     });
 }
 
-fn relative_selector_dependencies_for_custom_state<'a>(
+fn relative_selector_dependencies_for_custom_state<'a, 'b>(
     state: *const nsAtom,
     element: GeckoElement<'a>,
     scope: Option<OpaqueElement>,
     invalidation_map: &'a InvalidationMap,
-    collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
+    collector: &mut RelativeSelectorDependencyCollector<'a, 'b, GeckoElement<'a>>,
 ) {
     unsafe {
         AtomIdent::with(state, |atom| {
@@ -9838,10 +9874,18 @@ pub extern "C" fn Servo_ParseTransformIntoMatrix(
     true
 }
 
+/// How to treat url() filters.
+#[repr(u8)]
+pub enum FilterUrlHandling {
+    Keep,
+    Reject,
+    Ignore,
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn Servo_ParseFilters(
     value: &nsACString,
-    ignore_urls: bool,
+    url_handling: FilterUrlHandling,
     data: *mut URLExtraData,
     out: &mut style::OwnedSlice<Filter>,
 ) -> bool {
@@ -9886,8 +9930,12 @@ pub extern "C" fn Servo_ParseFilters(
             Err(..) => return false,
         };
 
-        if ignore_urls && matches!(filter, Filter::Url(_)) {
-            continue;
+        if matches!(filter, Filter::Url(_)) {
+            match url_handling {
+                FilterUrlHandling::Ignore => continue,
+                FilterUrlHandling::Reject => return false,
+                FilterUrlHandling::Keep => {},
+            }
         }
 
         filters.push(filter);
@@ -10424,7 +10472,7 @@ pub extern "C" fn Servo_ViewTransitionRule_GetTypes(
     result: &mut nsTArray<*mut nsAtom>,
 ) {
     if let Some(ref types) = rule.descriptors.types {
-        result.extend(types.value.iter().map(|ty| ty.0.as_ptr()));
+        result.extend(types.iter().map(|ty| ty.0.as_ptr()));
     }
 }
 
@@ -10736,6 +10784,7 @@ pub unsafe extern "C" fn Servo_GetRegisteredCustomProperty(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Servo_Value_Matches_Syntax(
+    property: &nsACString,
     value: &nsACString,
     syntax: &nsACString,
     extra_data: *mut URLExtraData,
@@ -10760,14 +10809,17 @@ pub unsafe extern "C" fn Servo_Value_Matches_Syntax(
     }
 
     let url_data = unsafe { UrlExtraData::from_ptr_ref(&extra_data) };
+    let prop_str = unsafe { property.as_str_unchecked() };
+    let property_id = PropertyId::parse_enabled_for_all_content(prop_str).ok();
+    let property_id_ref = property_id.as_ref().map(PropertyIdRef::from);
 
     SpecifiedValue::parse(
         &mut input,
         &syntax,
         url_data,
-        None,
         AllowComputationallyDependent::Yes,
         /* attr_taint */ Default::default(),
+        property_id_ref,
     )
     .is_ok()
 }
@@ -11499,36 +11551,132 @@ pub extern "C" fn Servo_GetShadowRootForScoped(
         .map_or(ptr::null(), |sr| sr.0 as *const _)
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Servo_GetComputationStepsSupportedCSSFunctions(
-    out: &mut nsTArray<nsCString>,
-) {
+fn compute_arbritrary_substitution_functions(
+    string: &str,
+    element: GeckoElement,
+    style: &ComputedValues,
+    data: &PerDocumentStyleDataImpl,
+    parser_context: &ParserContext,
+    context: &Context,
+) -> Option<String> {
+    use style::custom_properties::VariableValue;
     use style::properties::ARBITRARY_SUBSTITUTION_FUNCTIONS;
-    use style::values::specified::calc::MathFunction;
 
-    for func in ARBITRARY_SUBSTITUTION_FUNCTIONS {
-        out.push(nsCString::from(*func));
+    let mut parser = Parser::new(&string);
+
+    // Let's check if we have substitution functions (`var()`, `attr()`, `env()`) to handle.
+    parser.look_for_arbitrary_substitution_functions(ARBITRARY_SUBSTITUTION_FUNCTIONS);
+    let Ok(variable_value) = VariableValue::parse(parser_context, &mut parser) else {
+        return None;
+    };
+
+    if !parser.seen_arbitrary_substitution_functions() || !variable_value.has_references() {
+        return None;
     }
-    for func in MathFunction::variants() {
-        out.push(nsCString::from(func.as_ref()));
+
+    // Build the attributes Map that ComputedSubstitutionFunctions needs
+    let stylist = &data.stylist;
+    let mut attribute_tracker = AttributeTracker::new(&element);
+    let mut substitution_functions = custom_properties::ComputedSubstitutionFunctions::new(
+        Some(style.custom_properties().clone()),
+        None,
+    );
+    let attributes: style::custom_properties_map::OwnMap = variable_value
+        .references
+        .refs
+        .iter()
+        .filter_map(|reference| {
+            let style::substitution::SubstitutionFunction::Attr(attr) = &reference.function else {
+                return None;
+            };
+            let mut replacement_context = style::substitution::SubstitutionReplacementContext::new(
+                None,
+                &substitution_functions,
+                stylist,
+                context,
+                &mut attribute_tracker,
+                parser_context.url_data,
+            );
+            let arg = attr.replace_arg(&variable_value, &mut replacement_context);
+            let arg = arg.value.filter(|arg| arg.has_type())?;
+            let value = arg
+                .name
+                .value_for_cycle_resolution(&mut replacement_context, &variable_value.url_data)
+                .ok()?;
+            Some((arg.name.name.clone(), Some(value)))
+        })
+        .collect();
+    substitution_functions.attributes = attributes;
+
+    let Ok(result) = style::substitution::substitute(
+        &variable_value,
+        // TODO(Bug 2071366) - Thread the property being explained through InspectorUtils so
+        // that random() resolves the same way it does in the cascade.
+        None,
+        &substitution_functions,
+        stylist,
+        &context,
+        &mut attribute_tracker,
+    ) else {
+        return None;
+    };
+
+    Some(result.css.to_string())
+}
+
+struct ContextForSubstitution<'a> {
+    element: GeckoElement<'a>,
+    is_pseudo: bool,
+    parent_style: Option<Arc<ComputedValues>>,
+    conditions: RuleCacheConditions,
+    tree_counting_caches: TreeCountingCaches,
+}
+
+impl<'a> ContextForSubstitution<'a> {
+    fn new(element: GeckoElement<'a>, pseudo_type: PseudoStyleType) -> Self {
+        let pseudo = PseudoElement::from_pseudo_type(pseudo_type, None);
+        let parent_element = if pseudo.is_none() {
+            element.inheritance_parent()
+        } else {
+            Some(element)
+        };
+        let parent_style = parent_element
+            .as_ref()
+            .and_then(|e| e.borrow_data())
+            .map(|d| d.styles.primary().clone());
+        Self {
+            element,
+            is_pseudo: pseudo.is_some(),
+            parent_style,
+            conditions: Default::default(),
+            tree_counting_caches: Default::default(),
+        }
+    }
+
+    fn computed_context<'b>(
+        &'b mut self,
+        data: &'b PerDocumentStyleDataImpl,
+        style: &'b ComputedValues,
+    ) -> Context<'b> {
+        create_context_for_animation(
+            data,
+            style,
+            self.parent_style.as_deref(),
+            /* for_smil_animation = */ false,
+            &mut self.conditions,
+            ContainerSizeQuery::for_element(
+                self.element,
+                self.parent_style.as_deref(),
+                self.is_pseudo,
+            ),
+            &self.element,
+            &mut self.tree_counting_caches,
+        )
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Servo_GetComputationSteps(
-    str: &nsAString,
-    element: &RawGeckoElement,
-    pseudo_type: PseudoStyleType,
-    style: &ComputedValues,
-    raw_data: &PerDocumentStyleData,
-    out: &mut nsTArray<nsCString>,
-) {
-    use style::custom_properties::VariableValue;
-    use style::properties::ARBITRARY_SUBSTITUTION_FUNCTIONS;
-    use style::values::generics::calc::SimplificationResult;
-    use style::values::specified::calc::{CalcNode, CalcParseFlags, Leaf};
-
-    let parser_context = ParserContext::new(
+fn dummy_author_style_rule_context() -> ParserContext<'static> {
+    ParserContext::new(
         Origin::Author,
         unsafe { dummy_url_data() },
         Some(CssRuleType::Style),
@@ -11538,128 +11686,129 @@ pub unsafe extern "C" fn Servo_GetComputationSteps(
         None,
         None,
         /* attr_taint */ Default::default(),
-    );
+    )
+}
 
-    let string = str.to_string();
-    let mut substituted = None;
-    let mut parser = Parser::new(&string);
-
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Servo_GetSubstitutedValue(
+    str: &nsACString,
+    raw_element: &RawGeckoElement,
+    pseudo_type: PseudoStyleType,
+    style: &ComputedValues,
+    raw_data: &PerDocumentStyleData,
+    out: &mut nsACString,
+) {
+    let element = GeckoElement(raw_element);
     let data = raw_data.borrow();
-    let element = GeckoElement(element);
-    let pseudo = PseudoElement::from_pseudo_type(pseudo_type, None);
-    let parent_element = if pseudo.is_none() {
-        element.inheritance_parent()
-    } else {
-        Some(element)
-    };
-    let parent_data = parent_element.as_ref().and_then(|e| e.borrow_data());
-    let parent_style = parent_data
-        .as_ref()
-        .map(|d| d.styles.primary())
-        .map(|x| &**x);
-
-    let container_size_query =
-        ContainerSizeQuery::for_element(element, parent_style, pseudo.is_some());
-    let mut conditions = Default::default();
-    let mut tree_counting_caches = TreeCountingCaches::default();
-    let context = create_context_for_animation(
+    let mut context = ContextForSubstitution::new(element, pseudo_type);
+    let parser_context = dummy_author_style_rule_context();
+    match compute_arbritrary_substitution_functions(
+        unsafe { str.as_str_unchecked() },
+        element,
+        style,
         &data,
-        &style,
-        parent_style,
-        /* for_smil_animation = */ false,
-        &mut conditions,
-        container_size_query,
-        &element,
-        &mut tree_counting_caches,
-    );
-
-    // Let's check if we have substitution functions (`var()`, `attr()`, `env()`) to handle.
-    parser.look_for_arbitrary_substitution_functions(ARBITRARY_SUBSTITUTION_FUNCTIONS);
-    let Ok(variable_value) = VariableValue::parse(
-        &mut parser,
-        Some(&parser_context.namespaces.prefixes),
-        &parser_context.url_data,
-    ) else {
-        return;
+        &parser_context,
+        &context.computed_context(&data, style),
+    ) {
+        Some(s) => out.assign(&s),
+        // Return null when the computation couldn't be done so we can differentiate
+        // from valid empty strings.
+        None => out.set_is_void(true),
     };
+}
 
-    if parser.seen_arbitrary_substitution_functions() {
-        // Build the attributes Map that ComputedSubstitutionFunctions needs
-        let stylist = &data.stylist;
-        let mut attribute_tracker = AttributeTracker::new(&element);
-        let attributes: style::custom_properties_map::OwnMap = variable_value
-            .references
-            .refs
-            .iter()
-            .filter_map(|reference| {
-                if !reference.is_attr_with_type() {
-                    return None;
-                }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Servo_GetComputationStepsSupportedCSSFunctions(
+    out: &mut nsTArray<nsCString>,
+) {
+    use style::properties::ARBITRARY_SUBSTITUTION_FUNCTIONS;
+    use style::substitution::SubstitutionFunctionKind;
+    use style::values::specified::calc::MathFunction;
 
-                let value = custom_properties::get_attr_value_for_cycle_resolution(
-                    &reference.name,
-                    &reference.attribute_data,
-                    &variable_value.url_data,
-                    &mut attribute_tracker,
-                )
-                .ok()?;
-
-                Some((reference.name.clone(), Some(value)))
-            })
-            .collect();
-        let substitution_functions = custom_properties::ComputedSubstitutionFunctions::new(
-            Some(style.custom_properties().clone()),
-            Some(attributes),
-        );
-
-        let Ok(result) = custom_properties::substitute(
-            &variable_value,
-            &substitution_functions,
-            stylist,
-            &context,
-            &mut attribute_tracker,
-        ) else {
-            return;
-        };
-
-        // We successfully substituted, let's add the initial string to the result array
-        out.push(nsCString::from(&string));
-        let result_string = result.css.to_string();
-        // …as well as the substituted string.
-        out.push(nsCString::from(&result_string));
-        substituted = Some(result_string.clone());
+    for func in ARBITRARY_SUBSTITUTION_FUNCTIONS {
+        if SubstitutionFunctionKind::from_ident(func).is_ok() {
+            out.push(nsCString::from(*func));
+        }
     }
+    for func in MathFunction::variants() {
+        out.push(nsCString::from(func.as_ref()));
+    }
+}
 
-    let substituted_str = substituted.as_deref().unwrap_or(&string);
-    // Create a new Parser with the substituted string (even if no substitution occured)
-    // so we have a clean state and can get the computation steps now.
-    parser = Parser::new(substituted_str);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Servo_GetComputationSteps(
+    property: &nsACString,
+    string: &nsACString,
+    raw_element: &RawGeckoElement,
+    pseudo_type: PseudoStyleType,
+    style: &ComputedValues,
+    raw_data: &PerDocumentStyleData,
+    // The percentage basis for the property the expression is used for, in CSS pixels.
+    // This will be NaN if we couldn't compute the percentage basis (see GetPercentageBasisFor in InspectorUtils.cpp)
+    percentage_basis: f32,
+    out: &mut nsTArray<nsCString>,
+) {
+    use style::values::generics::calc::SimplificationResult;
+    use style::values::specified::calc::{CalcNode, CalcParseFlags, CalcPercentageLeaf, Leaf};
 
-    // At the moment, we're only supporting top-level Math function
-    // TODO: we should handle simple values too.
-    let math_func = match parser.next() {
-        Ok(Token::Function(name)) => match CalcNode::math_function(&parser_context, name) {
-            Ok(f) => f,
-            Err(_) => {
-                return;
-            },
-        },
-        _ => {
-            return;
-        },
-    };
+    let property = unsafe { property.as_str_unchecked() };
+    let string = unsafe { string.as_str_unchecked() };
+    let mut parser_context = dummy_author_style_rule_context();
+    let property_id = PropertyId::parse(&property, &parser_context).ok();
+    let mut substituted = None;
+    let element = GeckoElement(raw_element);
+    let data = raw_data.borrow();
+    let mut context = ContextForSubstitution::new(element, pseudo_type);
+    let context = context.computed_context(&data, style);
 
-    let flags = CalcParseFlags {
-        percentage_context: PercentageContext::allowed(),
-        in_place_operations: CalcNodeParseInPlaceOperations::No,
-        ..Default::default()
-    };
-    // Initial parsing
-    let mut node = match CalcNode::parse(&parser_context, &mut parser, math_func, flags) {
-        Ok(n) => n,
-        Err(_) => {
-            return;
+    let node = parser_context.with_property_id(
+        property_id.as_ref().map(PropertyIdRef::from),
+        |parser_context| {
+            if let Some(s) = compute_arbritrary_substitution_functions(
+                &string,
+                element,
+                style,
+                &data,
+                &parser_context,
+                &context,
+            ) {
+                // We successfully substituted, let's add the initial string to the result array
+                out.push(nsCString::from(string));
+                // …as well as the substituted string.
+                out.push(nsCString::from(&s));
+                substituted = Some(s.clone());
+            };
+
+            let substituted_str = substituted.as_deref().unwrap_or(&string);
+            let mut parser = Parser::new(substituted_str);
+
+            let flags = CalcParseFlags {
+                percentage_context: PercentageContext::allowed(),
+                in_place_operations: CalcNodeParseInPlaceOperations::No,
+                ..Default::default()
+            };
+
+            // Initial parsing
+            Some(match parser.next().ok()? {
+                Token::Function(name) => {
+                    let math_func = CalcNode::math_function(&parser_context, name).ok()?;
+                    CalcNode::parse(&parser_context, &mut parser, math_func, flags).ok()?
+                },
+                Token::Percentage { unit_value, .. } => CalcNode::Leaf(Leaf::Percentage(
+                    CalcPercentageLeaf::new(*unit_value, Optional::None),
+                )),
+                Token::Dimension { value, unit, .. } => {
+                    let length =
+                        NoCalcLength::parse_dimension_with_context(&parser_context, *value, unit)
+                            .ok()?;
+                    CalcNode::Leaf(Leaf::Length(length))
+                },
+                _ => return None,
+            })
         },
+    );
+    let Some(mut node) = node else {
+        return;
     };
 
     let mut value = match node.as_leaf() {
@@ -11675,15 +11824,22 @@ pub unsafe extern "C" fn Servo_GetComputationSteps(
         // We only want to put `string` in the array if it's significantly different (as in, it
         // should have more differences than juste whitespace/casing).
         if value.replace(" ", "").to_lowercase() != string.replace(" ", "").to_lowercase() {
-            out.push(nsCString::from(&string));
+            out.push(nsCString::from(string));
         }
         out.push(nsCString::from(&value));
     }
 
     // Go through the leaves so we have consistent units to run the computation
     node = node.map_leaves(|leaf| match *leaf {
-        // TODO: Percentages should be replaced by the appropriate value (See Bug 2041621)
-        // Leaf::Percentage(p) => { },
+        Leaf::Percentage(p) => {
+            // If percentage_basis is NaN, that means we couldn't compute it (see
+            // InspectorUtils.cpp `GetPercentageBasisFor`).
+            if percentage_basis.is_nan() {
+                return leaf.clone();
+            }
+
+            Leaf::Length(NoCalcLength::from_px(p.get() * percentage_basis))
+        },
         Leaf::Length(l) => {
             let result = l.to_computed_value(&context);
             Leaf::Length(NoCalcLength::from_computed_value(&result))
@@ -11691,6 +11847,10 @@ pub unsafe extern "C" fn Servo_GetComputationSteps(
         Leaf::TreeCountingFunction(t) => {
             let result = t.to_computed_value(&context) as f32;
             Leaf::Number(NoCalcNumber::from_computed_value(&result))
+        },
+        Leaf::RandomKey(ref key) => {
+            let base_value = *key.to_computed_value(&context) as f32;
+            Leaf::Number(NoCalcNumber::from_computed_value(&base_value))
         },
         ref l => l.clone(),
     });
@@ -11748,4 +11908,10 @@ pub unsafe extern "C" fn Servo_GetComputationSteps(
 #[unsafe(no_mangle)]
 pub extern "C" fn Servo_TextTransform_Case(text_transform: TextTransform) -> TextTransformCase {
     text_transform.case()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Servo_RuleType_Supports_Declarations(rule_type: CssRuleType) -> bool {
+    rule_type == CssRuleType::NestedDeclarations
+        || CssRuleTypes::from(rule_type).allows_declarations()
 }

@@ -8,27 +8,38 @@ import { UrlbarEventBufferer } from "chrome://browser/content/urlbar/UrlbarEvent
 import { UrlbarView } from "chrome://browser/content/urlbar/UrlbarView.mjs";
 import {
   createEditor,
+  getAgentCommandId,
   isAgentCommand,
 } from "chrome://browser/content/urlbar/SmartbarInputUtils.mjs";
 import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs";
-import * as UrlbarContentUtils from "chrome://browser/content/urlbar/UrlbarContentUtils.mjs";
+import { UrlbarContentUtils } from "chrome://browser/content/urlbar/UrlbarContentUtils.mjs";
 import UrlbarPrefs from "chrome://browser/content/urlbar/UrlbarContentPrefs.mjs";
+import {
+  CONTEXT_MENTION_TYPE,
+  getContextMentionKey,
+} from "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs";
 
-// eslint-disable-next-line import/no-unassigned-import
+/**
+ * @import {ContextMentionType} from "chrome://browser/content/urlbar/SmartbarMentionUtils.mjs"
+ * @import {TabGroupColor} from "chrome://browser/content/tabbrowser/tabgroup.mjs"
+ * @import {UrlbarSearchData} from "moz-src:///browser/components/urlbar/UrlbarParentController.sys.mjs"
+ */
+
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/smartwindow-smartbar-glow.mjs";
-// eslint-disable-next-line import/no-unassigned-import
-import "chrome://browser/content/aiwindow/components/ai-website-chip.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
+import "chrome://browser/content/aiwindow/components/smartwindow-chip.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/input-cta.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/input-model-select.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/memories-icon-button.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/context-icon-button.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/smartwindow-panel-list.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/website-chip-container.mjs";
 
 const { XPCOMUtils } = ChromeUtils.importESModule(
@@ -44,8 +55,8 @@ const { XPCOMUtils } = ChromeUtils.importESModule(
  * @import { WebsiteChipContainer } from "chrome://browser/content/aiwindow/components/website-chip-container.mjs"
  * @import { AIWindow } from "moz-src:///browser/components/aiwindow/ui/components/ai-window/ai-window.mjs"
  * @import { SmartwindowSmartbarGlow } from "moz-src:///browser/components/aiwindow/ui/components/smartwindow-smartbar-glow/smartwindow-smartbar-glow.mjs"
- * @import { WindowMode } from "moz-src:///browser/components/urlbar/content/UrlbarInputBase.mjs"
- * @import { UrlbarLoadRequest } from "chrome://browser/content/urlbar/UrlbarShared.mjs"
+ * @import { WindowMode, SearchMode, SearchModeInput } from "moz-src:///browser/components/urlbar/content/UrlbarInputBase.mjs"
+ * @import { UrlbarLoadRequest, LoadURLParams } from "chrome://browser/content/urlbar/UrlbarShared.mjs"
  */
 
 /**
@@ -54,11 +65,10 @@ const { XPCOMUtils } = ChromeUtils.importESModule(
 
 const lazy = XPCOMUtils.declareLazy({
   BrowserUIUtils: "resource:///modules/BrowserUIUtils.sys.mjs",
+  BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   ExtensionSearchHandler:
     "resource://gre/modules/ExtensionSearchHandler.sys.mjs",
   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
-  handleBounceEventTrigger:
-    "moz-src:///browser/components/urlbar/UrlbarParentController.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   ReaderMode: "moz-src:///toolkit/components/reader/ReaderMode.sys.mjs",
   SearchUIUtils: "moz-src:///browser/components/search/SearchUIUtils.sys.mjs",
@@ -67,6 +77,7 @@ const lazy = XPCOMUtils.declareLazy({
   UrlbarQueryContext: "chrome://browser/content/urlbar/UrlbarQueryContext.mjs",
   UrlbarProviderHeuristicFallback:
     "moz-src:///browser/components/urlbar/UrlbarProviderHeuristicFallback.sys.mjs",
+  UrlbarSession: "moz-src:///browser/components/urlbar/UrlbarSession.sys.mjs",
   UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
   UrlbarValueFormatter:
     "moz-src:///browser/components/urlbar/UrlbarValueFormatter.sys.mjs",
@@ -98,11 +109,11 @@ let getBoundsWithoutFlushing = element =>
 let px = number => number.toFixed(2) + "px";
 
 /**
- * A website context entry used to render website chips.
+ * A tab used as chat context.
  *
- * @typedef {object} ContextWebsite
- * @property {string} type
- *   The source kind; tab|currentTab
+ * @typedef {object} ContextWebsiteTab
+ * @property {Exclude<ContextMentionType, "tabGroup">} type
+ *   The source kind.
  * @property {string} url
  *   URL of the website.
  * @property {string} label
@@ -112,7 +123,27 @@ let px = number => number.toFixed(2) + "px";
  *   via `getIconForUrl`.
  * @property {boolean} [historyDeleted]
  *   Whether the URL has been removed from browsing history.
+ * @property {string} [groupId]
+ *   Id of the tab group the tab was expanded from.
+ * @property {string} [groupLabel]
+ *   Label of that tab group.
  */
+
+/**
+ * An open tab group used as chat context.
+ *
+ * @typedef {object} ContextTabGroup
+ * @property {typeof CONTEXT_MENTION_TYPE.TAB_GROUP} type
+ *   The source kind.
+ * @property {string} groupId
+ *   Id of the tab group.
+ * @property {string} label
+ *   Label of the tab group.
+ * @property {TabGroupColor} [color]
+ *   Unset once the group is closed.
+ */
+
+/** @typedef {ContextWebsiteTab | ContextTabGroup} ContextWebsite */
 
 const MAX_CONTEXT_WEBSITES = 5;
 
@@ -161,9 +192,7 @@ ${
         </html:panel-list>
 
         <html:moz-urlbar-slot name="site-info" />
-        <moz-input-box tooltip="aHTMLTooltip"
-                       class="urlbar-input-box"
-                       flex="1">
+        <html:div class="urlbar-input-box">
           <html:input id="urlbar-scheme"
                       required="required"/>
           <html:input id="urlbar-input"
@@ -171,10 +200,10 @@ ${
                       aria-controls="urlbar-results"
                       role="combobox"
                       aria-autocomplete="both"
-                      inputmode="mozAwesomebar"
+                      inputmode="search"
                       preserveundohistory=""
                       data-l10n-id="smartbar-placeholder"/>
-        </moz-input-box>
+        </html:div>
         <html:smartwindow-panel-list></html:smartwindow-panel-list>
         <html:moz-urlbar-slot name="revert-button" />
         <html:img class="urlbar-icon urlbar-go-button"
@@ -185,15 +214,10 @@ ${
       </html:div>
       <html:div class="urlbarView"
             context=""
-            role="group"
-            tooltip="aHTMLTooltip">
-        <html:div class="urlbarView-body-outer">
-          <html:div class="urlbarView-body-inner">
-            <html:div id="urlbar-results"
-                      class="urlbarView-results"
-                      role="listbox"/>
-          </html:div>
-        </html:div>
+            role="group">
+        <html:div id="urlbar-results"
+                  class="urlbarView-results"
+                  role="listbox"/>
         <html:panel-list class="urlbarView-result-menu"></html:panel-list>
         <html:moz-urlbar-slot name="search-one-offs" />
       </html:div>
@@ -211,9 +235,9 @@ ${
   }
 
   /**
-   * @type {DocumentFragment=}
-   *
    * The cached fragment.
+   *
+   * @type {DocumentFragment=}
    */
   static #fragment;
 
@@ -253,6 +277,7 @@ ${
   #popoverBlockerCount = 0;
   #popoverAnchorUpdateKey = {};
   #isAddressbar = false;
+  #navigationEnabled = false;
 
   /**
    * The container the popover anchors to, which also reserves the space the
@@ -272,7 +297,7 @@ ${
    * The search access point name of the SmartbarInput for use with telemetry or
    * logging, e.g. `urlbar`, `searchbar`.
    *
-   * @type {"newtab_searchbar"|"searchbar"|"smartbar"|"urlbar"}
+   * @type {UrlbarSapName}
    */
   #sapName;
   #scrollAnimationId = null;
@@ -318,27 +343,45 @@ ${
   valueIsTyped = false;
 
   // Properties accessed in tests.
+  /** @type {Promise<void|UrlbarQueryContext>} */
   lastQueryContextPromise = Promise.resolve();
   _autofillPlaceholder = null;
+
+  /**
+   * Created on Enter keydown and resolved on keyup or blur, so that
+   * input is held back until the load has started.
+   *
+   * @type {PromiseWithResolvers<number | void> & {
+   *   loadedContent?: boolean,
+   *   inputEpoch?: number,
+   * } | null}
+   */
+  _keyDownEnterDeferred = null;
+
   _applyingAutofill = false;
   _resultForCurrentValue = null;
   _untrimmedValue = "";
   _wwwIsTrimmed = false;
   _enableAutofillPlaceholder = true;
 
+  /**
+   * The browser window or null in a child process.
+   *
+   * For the addressbar and searchbar, this is the same as the global `window`.
+   * For the smartbar, this is the browser window containing its content window.
+   * For the newtab search bar, this is null.
+   *
+   * @type {?ChromeWindow}
+   */
+  // @ts-expect-error bug 1957626
+  browserWindow = window.browsingContext?.topChromeWindow ?? null;
+
   constructor() {
     super();
 
-    // If the current window context does not have gBrowser,
-    // get the main browser window.
-    this.window = this.documentGlobal;
-    if (!this.window.gBrowser) {
-      logger().debug(`gBrowser not available, get the browser window.`);
-      this.window = window.browsingContext.topChromeWindow;
-    }
-
-    this.document = this.window.document;
-    this.isPrivate = lazy.PrivateBrowsingUtils.isWindowPrivate(this.window);
+    this.isPrivate = lazy.PrivateBrowsingUtils.isWindowPrivate(
+      this.browserWindow
+    );
 
     UrlbarPrefs.addObserver(this);
     window.addEventListener("unload", () => {
@@ -387,19 +430,12 @@ ${
    * Initialization that happens once on the first connect.
    */
   #initOnce() {
-    this.#sapName =
-      /** @type {"newtab_searchbar"|"searchbar"|"smartbar"|"urlbar"} */ (
-        this.getAttribute("sap-name")
-      );
+    this.#sapName = /** @type {UrlbarSapName} */ (
+      this.getAttribute("sap-name")
+    );
     this.#isAddressbar = this.#sapName == "urlbar";
     this.#isSmartbarMode = this.#sapName == "smartbar";
-
-    // This listener must be added before connecting the fragment
-    // because the event could fire while or after connecting it.
-    this.addEventListener(
-      "moz-input-box-rebuilt",
-      this.#onContextMenuRebuilt.bind(this)
-    );
+    this.#navigationEnabled = UrlbarShared.navigationEnabled(this.#sapName);
 
     this.appendChild(SmartbarInput.fragment);
 
@@ -414,7 +450,7 @@ ${
       this.#populateSlots();
     }
 
-    this.panel = this.querySelector(".urlbarView");
+    this.panel = /** @type {HTMLElement} */ (this.querySelector(".urlbarView"));
     this.inputField = /** @type {HTMLInputElement} */ (
       this.querySelector(".urlbar-input")
     );
@@ -433,7 +469,7 @@ ${
         this
       );
       this._inputCta.addEventListener("shown", this);
-      this.addEventListener("ai-website-chip:remove", this);
+      this.addEventListener("smartwindow-chip:remove", this);
       this.#findWebsiteContextChipsContainer();
       this.#updateContextChips();
     }
@@ -499,7 +535,7 @@ ${
     }
 
     // Defer until after layout so listeners can safely interact with the element.
-    this.documentGlobal.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
       this.dispatchEvent(
         new CustomEvent("smartbar-initialized", { bubbles: true })
       );
@@ -530,6 +566,9 @@ ${
       this.#initOnce();
     }
 
+    // After #initOnce(), which creates the view AddSearchEngineHelper needs.
+    this.#initContextMenuItems();
+
     this.searchModeSwitcher.connect();
 
     if (this.sapName == "searchbar") {
@@ -539,8 +578,8 @@ ${
     // Don't attach event listeners if the toolbar is not visible
     // in this window or the urlbar is readonly.
     if (
-      !this.window.toolbar.visible ||
-      this.window.document.documentElement.hasAttribute("taskbartab") ||
+      !this.browserWindow.toolbar.visible ||
+      this.browserWindow.document.documentElement.hasAttribute("taskbartab") ||
       this.readOnly
     ) {
       this.#releasePopoverAnchor();
@@ -554,12 +593,12 @@ ${
     }
 
     // These are on the window to detect focusing shortcuts like F6.
-    this.window.addEventListener("keydown", this);
-    this.window.addEventListener("keyup", this);
+    this.browserWindow.addEventListener("keydown", this);
+    this.browserWindow.addEventListener("keyup", this);
 
-    this.window.addEventListener("mousedown", this);
+    this.browserWindow.addEventListener("mousedown", this);
     if (UrlbarContentUtils.getPlatform() == "win") {
-      this.window.addEventListener("draggableregionleftmousedown", this);
+      this.browserWindow.addEventListener("draggableregionleftmousedown", this);
     }
     this.addEventListener("mousedown", this);
 
@@ -574,10 +613,10 @@ ${
     // This listener handles the overflow scroll fade animation.
     this.view.panel.addEventListener("scroll", this);
 
-    this.window.addEventListener("customizationstarting", this);
-    this.window.addEventListener("aftercustomization", this);
+    this.browserWindow.addEventListener("customizationstarting", this);
+    this.browserWindow.addEventListener("aftercustomization", this);
 
-    if (this.window.gBrowser) {
+    if (this.browserWindow.gBrowser) {
       // On startup, this will be called again by browser-init.js
       // once gBrowser has been initialized.
       this.addGBrowserListeners();
@@ -630,12 +669,15 @@ ${
     }
 
     // These are on the window to detect focusing shortcuts like F6.
-    this.window.removeEventListener("keydown", this);
-    this.window.removeEventListener("keyup", this);
+    this.browserWindow.removeEventListener("keydown", this);
+    this.browserWindow.removeEventListener("keyup", this);
 
-    this.window.removeEventListener("mousedown", this);
+    this.browserWindow.removeEventListener("mousedown", this);
     if (UrlbarContentUtils.getPlatform() == "win") {
-      this.window.removeEventListener("draggableregionleftmousedown", this);
+      this.browserWindow.removeEventListener(
+        "draggableregionleftmousedown",
+        this
+      );
     }
     this.removeEventListener("mousedown", this);
 
@@ -650,20 +692,26 @@ ${
     // This listener handles the overflow scroll fade animation.
     this.view.panel.removeEventListener("scroll", this);
     if (this.#scrollAnimationId) {
-      this.window.cancelAnimationFrame(this.#scrollAnimationId);
+      window.cancelAnimationFrame(this.#scrollAnimationId);
       this.#scrollAnimationId = null;
     }
 
-    this.window.removeEventListener("customizationstarting", this);
-    this.window.removeEventListener("aftercustomization", this);
+    this.browserWindow.removeEventListener("customizationstarting", this);
+    this.browserWindow.removeEventListener("aftercustomization", this);
     if (this.#gBrowserListenersAdded) {
-      this.window.gBrowser.tabContainer.removeEventListener("TabSelect", this);
-      this.window.gBrowser.tabContainer.removeEventListener("TabClose", this);
-      this.window.gBrowser.tabContainer.removeEventListener(
+      this.browserWindow.gBrowser.tabContainer.removeEventListener(
+        "TabSelect",
+        this
+      );
+      this.browserWindow.gBrowser.tabContainer.removeEventListener(
+        "TabClose",
+        this
+      );
+      this.browserWindow.gBrowser.tabContainer.removeEventListener(
         "TabAttrModified",
         this
       );
-      this.window.gBrowser.removeTabsProgressListener(this);
+      this.browserWindow.gBrowser.removeTabsProgressListener(this);
       this.#gBrowserListenersAdded = false;
     }
 
@@ -679,87 +727,139 @@ ${
         this
       );
       this._inputCta.removeEventListener("shown", this);
-      this.removeEventListener("ai-website-chip:remove", this);
+      this.removeEventListener("smartwindow-chip:remove", this);
     }
+
+    this.#removeContextMenuItems();
 
     this._removeObservers();
 
     // Remove pref observer
     UrlbarPrefs.removeObserver(this);
-
-    // Clear window and document references.
-    this.window = null;
-    this.document = null;
   }
 
   /**
-   * This method is used to attach new context menu options to the urlbar
-   * context menu, i.e. the context menu of the moz-input-box.
-   * It is called when the moz-input-box rebuilds its context menu.
+   * The text context menu shared by the inputs of the document this one lives
+   * in. In smartbar mode that document's window isn't this.browserWindow.
    *
-   * Note that it might be called before #init has finished.
+   * @type {object}
    */
-  #onContextMenuRebuilt() {
+  get #editContextMenu() {
+    return window.EditContextMenu;
+  }
+
+  /**
+   * The sets this input registered with the text context menu.
+   *
+   * @type {object[]}
+   */
+  #contextMenuItemSets = [];
+
+  /**
+   * Contributes this input's own items to the text context menu. A document
+   * without one, i.e. any but a chrome document, gets no items.
+   */
+  #initContextMenuItems() {
+    if (!this.#editContextMenu) {
+      return;
+    }
+
     if (this.#isAddressbar || this.#isSmartbarMode) {
       this._initAutofillDismiss();
     }
     if (this.#isSmartbarMode) {
-      this.#initSmartbarContextMenuPaste();
-      this._initPasteAndGo();
+      this.#initPasteAndGo();
       return;
     }
     this._initStripOnShare();
-    this._initPasteAndGo();
+    this.#initPasteAndGo();
+    this.#initAddSearchEngines();
+  }
+
+  /**
+   * The engine items are rebuilt on every open, so the item set claims whatever
+   * AddSearchEngineHelper currently owns.
+   */
+  #initAddSearchEngines() {
+    this.#addContextMenuItems({
+      createItems: () => {
+        let fragment = this.ownerDocument.createDocumentFragment();
+        fragment.appendChild(
+          this.addSearchEngineHelper.createContextSeparator()
+        );
+        return fragment;
+      },
+      onShowing: (input, items) => {
+        items.length = 0;
+        items.push(...this.addSearchEngineHelper.refreshContextMenu());
+      },
+    });
+  }
+
+  /**
+   * Registers an item set with the text context menu, scoped to this input.
+   *
+   * @param {object} itemSet
+   *   As passed to EditContextMenu.addItems(), minus `matches`.
+   */
+  #addContextMenuItems(itemSet) {
+    this.#contextMenuItemSets.push(
+      this.#editContextMenu.addItems({
+        ...itemSet,
+        matches: input => input == this.inputField,
+      })
+    );
+  }
+
+  /**
+   * Unregisters the item sets, so a disconnected input stops contributing to
+   * the menu it shares with the other inputs of the document.
+   */
+  #removeContextMenuItems() {
+    for (let itemSet of this.#contextMenuItemSets) {
+      this.#editContextMenu.removeItems(itemSet);
+    }
+    this.#contextMenuItemSets = [];
   }
 
   // A right-click inside the multiline editor's contenteditable lands in the
-  // editor's shadow DOM, so the moz-input-box context menu isn't shown
-  // automatically. Open it explicitly at the cursor position.
+  // editor's shadow DOM, where the shared text context menu's listener doesn't
+  // reach it. Open the menu explicitly at the cursor position.
   #initSmartbarContextMenu() {
-    const inputBox = this.querySelector("moz-input-box");
-    const menupopup = inputBox?.menupopup;
-    if (!menupopup) {
+    if (!this.#editContextMenu) {
       return;
     }
     this.inputField.addEventListener("contextmenu", event => {
       this.#maybeSelectAll();
       event.preventDefault();
-      if (event.button) {
-        menupopup.openPopupAtScreen(event.screenX, event.screenY, true, event);
-      } else {
-        menupopup.openPopup(
-          this.inputField,
-          "after_start",
-          0,
-          0,
-          true,
-          false,
-          event
-        );
-      }
+      this.#initSmartbarContextMenuPaste();
+      this.#editContextMenu.open(this.inputField, event, {
+        anchor: event.button ? null : this.inputField,
+      });
     });
   }
 
+  #smartbarContextMenuPasteInitialized = false;
+
   // TODO(Bug 2047067): the multiline editor is a ProseMirror contenteditable.
-  // The native cmd_paste command the moz-input-box context menu dispatches
-  // does not reliably reach it inside a shadow DOM on Windows, even though
-  // Ctrl+V works (it fires a native paste event ProseMirror handles).
-  // Intercept cmd_paste on the menupopup and route it through the editor
-  // directly. Remove this workaround once the platform bug is fixed.
+  // The native cmd_paste command the text context menu dispatches does not
+  // reliably reach it inside a shadow DOM on Windows, even though Ctrl+V works
+  // (it fires a native paste event ProseMirror handles). Intercept the command
+  // and route it through the editor directly. Remove this workaround once the
+  // platform bug is fixed.
   #initSmartbarContextMenuPaste() {
-    const inputBox = this.querySelector("moz-input-box");
-    const menupopup = inputBox?.menupopup;
-    if (!menupopup) {
+    if (this.#smartbarContextMenuPasteInitialized) {
       return;
     }
-    menupopup.addEventListener(
-      "command",
-      event => {
-        const menuitem =
-          event.target?.localName == "menuitem"
-            ? event.target
-            : event.originalTarget;
-        if (menuitem?.getAttribute("cmd") != "cmd_paste") {
+    this.#smartbarContextMenuPasteInitialized = true;
+
+    // The paste item carries command="cmd_paste", so activating it dispatches
+    // the command event at the command element, not at the menu.
+    this.ownerDocument
+      .getElementById("cmd_paste")
+      .addEventListener("command", event => {
+        // The menu is shared, so only intercept opens on this input.
+        if (this.#editContextMenu.input != this.inputField) {
           return;
         }
         this.#ensureSmartbarEditor();
@@ -770,10 +870,10 @@ ${
         if (editor && dt) {
           editor.paste(dt);
         }
-        event.stopImmediatePropagation();
-      },
-      true
-    );
+        // Keep editMenuOverlay's commandset listener from dispatching the
+        // native command.
+        event.stopPropagation();
+      });
   }
 
   #readClipboardData() {
@@ -783,8 +883,7 @@ ${
       );
       xferable.init(null);
       xferable.addDataFlavor("text/plain");
-      const windowContext =
-        this.documentGlobal?.browsingContext?.currentWindowContext;
+      const windowContext = window.browsingContext?.currentWindowContext;
       if (windowContext) {
         Services.clipboard.getData(
           xferable,
@@ -809,21 +908,27 @@ ${
   }
 
   addGBrowserListeners() {
-    if (!this.window.gBrowser || this.#gBrowserListenersAdded) {
+    if (!this.browserWindow.gBrowser || this.#gBrowserListenersAdded) {
       return;
     }
 
-    this.window.gBrowser.addTabsProgressListener(this);
+    this.browserWindow.gBrowser.addTabsProgressListener(this);
     this.#gBrowserListenersAdded = true;
 
     // TabSelect/TabClose listeners are needed for both address bar and smartbar modes
     if (this.#isAddressbar || this.#isSmartbarMode) {
-      this.window.gBrowser.tabContainer.addEventListener("TabSelect", this);
-      this.window.gBrowser.tabContainer.addEventListener("TabClose", this);
+      this.browserWindow.gBrowser.tabContainer.addEventListener(
+        "TabSelect",
+        this
+      );
+      this.browserWindow.gBrowser.tabContainer.addEventListener(
+        "TabClose",
+        this
+      );
     }
 
     if (this.#isSmartbarMode) {
-      this.window.gBrowser.tabContainer.addEventListener(
+      this.browserWindow.gBrowser.tabContainer.addEventListener(
         "TabAttrModified",
         this
       );
@@ -1255,7 +1360,9 @@ ${
       this._updateSearchModeUI(this.searchMode);
     }
 
-    let state = this.getBrowserState(this.window.gBrowser.selectedBrowser);
+    let state = this.getBrowserState(
+      this.browserWindow.gBrowser.selectedBrowser
+    );
     this.#handlePersistedSearchTerms({
       state,
       uri,
@@ -1277,11 +1384,13 @@ ${
     // the cross domain resource, although the page is not loaded yet.
     // This url will be set/unset by PromptParent. See bug 791594 for reference.
     if (value === null || (!value && dueToTabSwitch)) {
+      let pendingLoadURI = this.#isOpenedPageInBlankTargetLoading;
       uri =
-        this.window.gBrowser.selectedBrowser.currentAuthPromptURI ||
+        this.browserWindow.gBrowser.selectedBrowser.currentAuthPromptURI ||
         uri ||
-        this.#isOpenedPageInBlankTargetLoading ||
-        this.window.gBrowser.currentURI;
+        pendingLoadURI ||
+        this.browserWindow.gBrowser.currentURI;
+      let showingPendingLoad = uri == pendingLoadURI;
       // Strip off usernames and passwords for the location bar
       try {
         uri = Services.io.createExposableURI(uri);
@@ -1292,9 +1401,9 @@ ${
       // Replace initial page URIs with an empty string
       // only if there's no opener (bug 370555).
       if (
-        this.window.isInitialPage(uri) &&
+        this.browserWindow.isInitialPage(uri) &&
         lazy.BrowserUIUtils.checkEmptyPageOrigin(
-          this.window.gBrowser.selectedBrowser,
+          this.browserWindow.gBrowser.selectedBrowser,
           uri
         )
       ) {
@@ -1309,18 +1418,21 @@ ${
           value = "about:blank";
         }
       }
-      // If we update the URI while restoring a session, set the proxyState to
-      // invalid, because we don't have a valid security state to show via site
-      // identity yet. See Bug 1746383.
       valid =
+        // If we update the URI while restoring a session, set the proxyState to
+        // invalid, because we don't have a valid security state to show via site
+        // identity yet. See Bug 1746383.
         !dueToSessionRestore &&
-        (!this.window.isBlankPageURL(uri.spec) ||
+        // If we are showing the URI of a pending load, set proxystate to
+        // invalid because the site identity refers to the currently loaded site.
+        !showingPendingLoad &&
+        (!this.browserWindow.isBlankPageURL(uri.spec) ||
           lazy.ExtensionUtils.isExtensionUrl(uri) ||
           isInitialPageControlledByWebContent);
     } else if (
-      this.window.isInitialPage(value) &&
+      this.browserWindow.isInitialPage(value) &&
       lazy.BrowserUIUtils.checkEmptyPageOrigin(
-        this.window.gBrowser.selectedBrowser
+        this.browserWindow.gBrowser.selectedBrowser
       )
     ) {
       value = "";
@@ -1381,7 +1493,7 @@ ${
       dueToTabSwitch,
       !isReverting &&
         dueToTabSwitch &&
-        this.getBrowserState(this.window.gBrowser.selectedBrowser)
+        this.getBrowserState(this.browserWindow.gBrowser.selectedBrowser)
           .isUnifiedSearchButtonAvailable
     );
 
@@ -1419,32 +1531,6 @@ ${
   }
 
   /**
-   * Converts an internal URI (e.g. a URI with a username or password) into one
-   * which we can expose to the user.
-   *
-   * @param {nsIURI} uri
-   *   The URI to be converted
-   * @returns {nsIURI}
-   *   The converted, exposable URI
-   */
-  makeURIReadable(uri) {
-    // Avoid copying 'about:reader?url=', and always provide the original URI:
-    // Reader mode ensures we call createExposableURI itself.
-    let readerStrippedURI = lazy.ReaderMode.getOriginalUrlObjectForDisplay(
-      uri.displaySpec
-    );
-    if (readerStrippedURI) {
-      return readerStrippedURI;
-    }
-
-    try {
-      return Services.io.createExposableURI(uri);
-    } catch (ex) {}
-
-    return uri;
-  }
-
-  /**
    * Function for tabs progress listener.
    *
    * @param {nsIBrowser} browser
@@ -1461,15 +1547,15 @@ ${
     }
 
     if (this.#isSmartbarMode) {
-      if (browser == this.window.gBrowser.selectedBrowser) {
+      if (browser == this.browserWindow.gBrowser.selectedBrowser) {
         this.#updateContextChips();
       }
       return;
     }
 
     if (
-      browser != this.window.gBrowser.selectedBrowser &&
-      !this.window.isBlankPageURL(locationURI.spec)
+      browser != this.browserWindow.gBrowser.selectedBrowser &&
+      !this.browserWindow.isBlankPageURL(locationURI.spec)
     ) {
       // If the page is loaded on background tab, make Unified Search Button
       // unavailable when back to the tab.
@@ -1479,7 +1565,7 @@ ${
     // Using browser navigation buttons should potentially trigger a bounce
     // telemetry event.
     if (webProgress.loadType & Ci.nsIDocShell.LOAD_CMD_HISTORY) {
-      lazy.handleBounceEventTrigger(browser);
+      lazy.UrlbarSession.handleBounceEventTrigger(browser);
     }
   }
 
@@ -1506,10 +1592,10 @@ ${
       return;
     }
 
-    // Handle website chip remove events.
-    if (event.type === "ai-website-chip:remove") {
-      const { url } = /** @type {CustomEvent} */ (event).detail;
-      this.removeContextMention(url);
+    // Handle smartwindow chip remove events.
+    if (event.type === "smartwindow-chip:remove") {
+      const { url, groupId } = /** @type {CustomEvent} */ (event).detail;
+      this.removeContextMention(groupId ?? url);
       const { chat_id, message_seq } = this.conversationTelemetryInfo;
       Glean.smartWindow.removeTab.record({
         chat_id,
@@ -1536,7 +1622,7 @@ ${
    * Handles an event which might open text or a URL. If the event requires
    * doing so, handleCommand forwards it to handleNavigation.
    *
-   * @param {Event} [event] The event triggering the open.
+   * @param {MouseEvent | KeyboardEvent} [event] The event triggering the open.
    */
   handleCommand(event = null) {
     let isMouseEvent = MouseEvent.isInstance(event);
@@ -1702,6 +1788,11 @@ ${
     }
 
     this.smartbarAction = event.detail.action;
+    if (!this.focused) {
+      // The CTA can be clicked when the input is not focused:
+      // Start an engagement session if none is currently open.
+      this.controller.session.start(event, null, this.value);
+    }
     this.handleNavigation({ event });
   }
 
@@ -1799,7 +1890,7 @@ ${
     if (!engine) {
       return;
     }
-    this.controller.engagementEvent.record(event, {
+    this.controller.session.record(event, {
       location: this.sapLocation,
       searchString: value,
       searchSource: this.getSearchSource(event),
@@ -1809,10 +1900,9 @@ ${
     });
     let where = this.controller.whereToOpen(event);
     this.#dispatchSmartbarCommitEvent(event, value);
-    this._recordSearch({
+    let searchData = this.#getSearchData({
       engine,
       event,
-      where,
       query: value,
     });
     this.parentController.openSERP(
@@ -1820,7 +1910,8 @@ ${
       value,
       where,
       false,
-      this.#selectedBrowserId
+      this.#selectedBrowserId,
+      searchData
     );
   }
 
@@ -1836,7 +1927,7 @@ ${
       flags |= Ci.nsIURIFixup.FIXUP_FLAG_PRIVATE_CONTEXT;
     }
     const fixupInfo = Services.uriFixup.getFixupURIInfo(value, flags);
-    this.controller.engagementEvent.record(event, {
+    this.controller.session.record(event, {
       location: this.sapLocation,
       searchString: value,
       searchSource: this.getSearchSource(event),
@@ -1933,35 +2024,36 @@ ${
    * @type {?number}
    */
   get #selectedBrowserId() {
-    return this.window.gBrowser?.selectedBrowser?.browserId ?? null;
+    return this.browserWindow.gBrowser?.selectedBrowser?.browserId ?? null;
   }
 
   /**
    * Records the engagement and a search against an engine, adds it to form
-   * history, and opens its SERP through the parent controller, which builds the
-   * submission URL and annotates the load as a search visit. Shared by the
-   * one-off and search-mode Enter paths, which return once it's done. The engine
-   * only needs to carry an id and name -- the parent resolves the full engine
-   * from the id -- so this stays content-safe for a message-path `<moz-urlbar>`.
+   * history, and loads its SERP as a search visit. Shared by the one-off and
+   * search-mode Enter paths, which return once it's done. The engine only needs
+   * to carry an id and name -- the parent resolves the full engine and builds
+   * the submission URL -- so this stays content-safe for a message-path
+   * `<moz-urlbar>`.
    *
-   * @param {PartialSearchEngine} engine The engine to search.
+   * @param {PartialSearchEngine|SearchEngine} engine The engine to search.
    * @param {string} searchString The string to search for.
    * @param {string} where Where the SERP will open.
+   * @param {LoadURLParams} openParams The load's params.
    * @param {object} details
    * @param {?Event} details.event The triggering event.
-   * @param {?Element} details.element The picked view element, if any.
+   * @param {?HTMLElement} details.element The picked view element, if any.
    * @param {string} details.selType The engagement's selection type.
    * @param {string} details.typedValue The value the engagement records.
    * @param {?UrlbarResult} details.result The result Enter acted on, if any.
-   * @param {boolean} [details.inBackground] Whether to open in a background tab.
    */
   #openEngineSearch(
     engine,
     searchString,
     where,
-    { event, element, selType, typedValue, result, inBackground }
+    openParams,
+    { event, element, selType, typedValue, result }
   ) {
-    this.controller.engagementEvent.record(event, {
+    this.controller.session.record(event, {
       element,
       location: this.sapLocation,
       selType,
@@ -1974,19 +2066,27 @@ ${
         null,
       windowMode: this.windowMode,
     });
-    this._recordSearch({
+    let searchData = this.#getSearchData({
       engine,
       event,
       query: searchString,
-      where,
     });
-    this.parentController.openSERP(
-      engine.id,
-      searchString,
+    openParams.allowInheritPrincipal = false;
+    openParams.globalHistoryOptions = {
+      ...openParams.globalHistoryOptions,
+      triggeringSource: this.#sapName,
+      triggeringSearchEngine: engine.name,
+    };
+    this.#loadURL({
+      loadRequest: {
+        engineSearch: { engineName: engine.name, query: searchString },
+      },
+      event,
       where,
-      inBackground,
-      this.#selectedBrowserId
-    );
+      params: openParams,
+      browserId: this.#selectedBrowserId,
+      searchData,
+    });
   }
 
   /**
@@ -2005,7 +2105,7 @@ ${
    *
    * @param {object} options
    *   Options for the navigation.
-   * @param {Event} [options.event]
+   * @param {MouseEvent | KeyboardEvent} [options.event]
    *   The event triggering the open.
    * @param {HandleNavigationOneOffParams} [options.oneOffParams]
    *   Optional. Pass if this navigation was triggered by a one-off. Practically
@@ -2020,6 +2120,17 @@ ${
     // Submit it to chat so the agent router handles it rather
     // than loading it as a file path (e.g. "file:///monitor")
     if (this.#isAgentCommand) {
+      const commandId = getAgentCommandId(this.untrimmedValue);
+      if (commandId) {
+        const { chat_id, message_seq } = this.conversationTelemetryInfo;
+        Glean.smartWindow.agentCommandSelect.record({
+          agent: commandId,
+          chat_id,
+          location: this.sapLocation,
+          message_seq: String(message_seq),
+          source: "manual",
+        });
+      }
       this.submitChat(event, this.untrimmedValue);
       return;
     }
@@ -2117,13 +2228,13 @@ ${
         oneOffParams.engine,
         this.#engineSearchStringForResult(result),
         oneOffParams.openWhere,
+        openParams,
         {
           event,
           element,
           selType: "oneoff",
           typedValue: this._lastSearchString,
           result,
-          inBackground: openParams.inBackground,
         }
       );
       return;
@@ -2133,6 +2244,7 @@ ${
         searchModeEngine,
         typedValue,
         this.controller.whereToOpen(event),
+        openParams,
         { event, element, selType, typedValue, result }
       );
       return;
@@ -2166,7 +2278,7 @@ ${
     url = this._maybeCanonizeURL(event, url) || url.trim();
 
     let selectedResult = result || this.view.selectedResult;
-    this.controller.engagementEvent.record(event, {
+    this.controller.session.record(event, {
       element,
       location: this.sapLocation,
       selType,
@@ -2217,8 +2329,8 @@ ${
     // TODO (Bug 1604927): If the urlbar results are restricted to a specific
     // engine, here we must search with that specific engine; indeed the
     // docshell wouldn't know about our engine restriction.
-    // Also remember to invoke this._recordSearch, after replacing url with
-    // the appropriate engine submission url.
+    // Also remember to pass the search data from this.#getSearchData to the
+    // load, after replacing url with the appropriate engine submission url.
     // The heuristic fetch and its uriFixup fallback are parent-only, and they
     // depend on the current browser's per-tab data and navigation epoch, which
     // a content urlbar can't read; the parent controller owns all of it and
@@ -2266,10 +2378,11 @@ ${
         dueToTabSwitch: true,
         hideSearchTerms: true,
       });
-    } else {
+    } else if (!this.#isSmartbarMode) {
+      // The smartbar has no URI to revert to.
       this.value = "";
     }
-    if (this.value && this.focused) {
+    if (this.#isAddressbar && this.value && this.focused) {
       this.select();
     }
   }
@@ -2278,7 +2391,9 @@ ${
     if (!this.#isAddressbar) {
       return;
     }
-    let state = this.getBrowserState(this.window.gBrowser.selectedBrowser);
+    let state = this.getBrowserState(
+      this.browserWindow.gBrowser.selectedBrowser
+    );
     if (anchorElement?.closest("#urlbar") && state.persist?.shouldPersist) {
       this.handleRevert();
       Glean.urlbarPersistedsearchterms.revertByPopupCount.add(1);
@@ -2309,6 +2424,16 @@ ${
     } else {
       this.search(searchString);
     }
+  }
+
+  /**
+   * Whether pickResult() implements the result menu's commands for opening a
+   * result in a new tab or window. It doesn't, so the menu withholds them.
+   *
+   * @returns {boolean}
+   */
+  get handlesOpenInCommands() {
+    return false;
   }
 
   /**
@@ -2389,7 +2514,7 @@ ${
     ) {
       // The user clicked the "Got it" button inside the dismissal
       // acknowledgment tip. Dismiss the tip.
-      this.controller.engagementEvent.record(event, {
+      this.controller.session.record(event, {
         result,
         element,
         location: this.sapLocation,
@@ -2433,7 +2558,7 @@ ${
     }
 
     if (isCanonized) {
-      this.controller.engagementEvent.record(event, {
+      this.controller.session.record(event, {
         result,
         element,
         location: this.sapLocation,
@@ -2457,7 +2582,8 @@ ${
     let loadRequest = resultUrl
       ? { urlLoad: { url: resultUrl, postData: null } }
       : UrlbarShared.getLoadRequestFromResult(result, { element });
-    let isSplitViewActive = this.window.gBrowser.selectedTab.splitview;
+    let searchData = null;
+    let isSplitViewActive = this.browserWindow.gBrowser.selectedTab.splitview;
 
     switch (result.type) {
       case UrlbarShared.RESULT_TYPE.URL: {
@@ -2519,7 +2645,7 @@ ${
 
         // We cache the search string because switching tab may clear it.
         let searchString = this._lastSearchString;
-        this.controller.engagementEvent.record(event, {
+        this.controller.session.record(event, {
           result,
           element,
           location: this.sapLocation,
@@ -2542,7 +2668,7 @@ ${
       }
       case UrlbarShared.RESULT_TYPE.SEARCH: {
         if (result.payload.providesSearchMode) {
-          this.controller.engagementEvent.record(event, {
+          this.controller.session.record(event, {
             result,
             element,
             location: this.sapLocation,
@@ -2597,10 +2723,9 @@ ${
           result.payload.engine
         );
 
-        this._recordSearch({
+        searchData = this.#getSearchData({
           engine,
           event,
-          where,
           query: result.payload.suggestion || result.payload.query,
           searchActionDetails: actionDetails,
           opensInPrivateWindow: result.payload.inPrivateWindow,
@@ -2612,7 +2737,7 @@ ${
           break;
         }
         this.handleRevert();
-        this.controller.engagementEvent.record(event, {
+        this.controller.session.record(event, {
           result,
           element,
           location: this.sapLocation,
@@ -2631,7 +2756,7 @@ ${
           // reverting, copy the search mode since it's nulled on revert.
           const { searchMode } = this;
           this.handleRevert();
-          this.controller.engagementEvent.record(event, {
+          this.controller.session.record(event, {
             result,
             element,
             location: this.sapLocation,
@@ -2646,7 +2771,7 @@ ${
         break;
       }
       case UrlbarShared.RESULT_TYPE.OMNIBOX: {
-        this.controller.engagementEvent.record(event, {
+        this.controller.session.record(event, {
           result,
           element,
           location: this.sapLocation,
@@ -2674,7 +2799,7 @@ ${
       }
       case UrlbarShared.RESULT_TYPE.RESTRICT: {
         this.handleRevert();
-        this.controller.engagementEvent.record(event, {
+        this.controller.session.record(event, {
           result,
           element,
           location: this.sapLocation,
@@ -2691,7 +2816,7 @@ ${
         return;
       }
       case UrlbarShared.RESULT_TYPE.AI_CHAT: {
-        this.controller.engagementEvent.record(event, {
+        this.controller.session.record(event, {
           result,
           element,
           location: this.sapLocation,
@@ -2729,10 +2854,10 @@ ${
     // Bounce tracking starts on the selected tab and triggers on chrome tab
     // events (navigation, tab close), so it only runs in a browser window. TBD
     // if and how this should work for a moz-urlbar living in a content process.
-    if (this.window.gBrowser) {
-      this.controller.engagementEvent
+    if (this.browserWindow.gBrowser) {
+      this.controller.session
         .startTrackingBounceEvent(
-          this.window.gBrowser.selectedBrowser.browserId,
+          this.browserWindow.gBrowser.selectedBrowser.browserId,
           event,
           {
             result,
@@ -2747,7 +2872,7 @@ ${
         .catch(e => logger().error(e));
     }
 
-    this.controller.engagementEvent.record(event, {
+    this.controller.session.record(event, {
       result,
       element,
       location: this.sapLocation,
@@ -2786,6 +2911,7 @@ ${
         type: result.type,
       },
       browserId,
+      searchData,
     });
   }
 
@@ -2829,7 +2955,7 @@ ${
    * @param {string} [options.urlOverride]
    *   Normally the URL is taken from `result.payload.url`, but if `urlOverride`
    *   is specified, it's used instead. See `#getValueFromResult()`.
-   * @param {Element} [options.element]
+   * @param {HTMLElement} [options.element]
    *   The element that was selected or picked, if available. For results that
    *   have multiple selectable children, the value may be taken from a child
    *   element rather than the result. See `#getValueFromResult()`.
@@ -3179,7 +3305,7 @@ ${
     });
 
     if (event) {
-      this.controller.engagementEvent.start(event, queryContext, searchString);
+      this.controller.session.start(event, queryContext, searchString);
     }
 
     if (this._suppressStartQuery) {
@@ -3223,9 +3349,9 @@ ${
    *   use it as its query.
    * @param {object} [options]
    *   Object options
-   * @param {PartialSearchEngine} [options.searchEngine]
+   * @param {PartialSearchEngine|SearchEngine} [options.searchEngine]
    *   Search engine to use when the search is using a known alias.
-   * @param {UrlbarShared.SEARCH_MODE_ENTRY} [options.searchModeEntry]
+   * @param {string} [options.searchModeEntry]
    *   If provided, we will record this parameter as the search mode entry point
    *   in Telemetry. Consumers should provide this if they expect their call
    *   to enter search mode.
@@ -3284,11 +3410,17 @@ ${
         value = value.slice(1);
       }
     } else if (
-      Object.values(UrlbarShared.RESTRICT_TOKENS).includes(firstToken)
+      /** @type {string[]} */ (
+        Object.values(UrlbarShared.RESTRICT_TOKENS)
+      ).includes(firstToken)
     ) {
       this.searchMode = null;
       // If the entire value is a restricted token, append a space.
-      if (Object.values(UrlbarShared.RESTRICT_TOKENS).includes(value)) {
+      if (
+        /** @type {string[]} */ (
+          Object.values(UrlbarShared.RESTRICT_TOKENS)
+        ).includes(value)
+      ) {
         value += " ";
       }
     }
@@ -3307,7 +3439,7 @@ ${
       let event = new UIEvent("input", {
         bubbles: true,
         cancelable: false,
-        view: this.window,
+        view: window,
         detail: 0,
       });
       this.inputField.dispatchEvent(event);
@@ -3318,11 +3450,10 @@ ${
    * Returns a search mode object if a token should enter search mode when
    * typed. This does not handle engine aliases.
    *
-   * @param {Values<typeof UrlbarShared.RESTRICT_TOKENS>} token
+   * @param {string} token
    *   A restriction token to convert to search mode.
-   * @returns {?object}
-   *   A search mode object. Null if search mode should not be entered. See
-   *   setSearchMode documentation for details.
+   * @returns {?SearchModeInput}
+   *   Null if search mode should not be entered.
    */
   searchModeForToken(token) {
     if (token == UrlbarShared.RESTRICT_TOKENS.SEARCH) {
@@ -3348,7 +3479,7 @@ ${
    *
    * @param {string} value
    * @param {object} options
-   * @param {PartialSearchEngine} options.searchEngine
+   * @param {PartialSearchEngine|SearchEngine} options.searchEngine
    * @param {Event} options.event
    * @param {string} options.where
    * @param {boolean} [options.inBackground]
@@ -3365,10 +3496,9 @@ ${
     let trimmedValue = value.trim();
     this._lastSearchString = trimmedValue;
     if (trimmedValue) {
-      this._recordSearch({
+      let searchData = this.#getSearchData({
         engine: searchEngine,
         event,
-        where,
         query: trimmedValue,
       });
 
@@ -3387,7 +3517,7 @@ ${
             source: UrlbarShared.RESULT_SOURCE.SEARCH,
             isPreview: false,
           },
-          this.window.gBrowser.selectedBrowser
+          this.browserWindow.gBrowser.selectedBrowser
         );
       }
       this.parentController.openSERP(
@@ -3395,7 +3525,8 @@ ${
         trimmedValue,
         where,
         inBackground,
-        this.#selectedBrowserId
+        this.#selectedBrowserId,
+        searchData
       );
     } else {
       // Telemetry is handled by the function.
@@ -3450,9 +3581,8 @@ ${
    *   mode will be returned since it takes precedence.  If this argument is
    *   true, then only confirmed search mode will be returned, or null if
    *   search mode hasn't been confirmed.
-   * @returns {?object}
-   *   A search mode object or null if the browser/window is not in search mode.
-   *   See setSearchMode documentation.
+   * @returns {?SearchMode}
+   *   Null if the browser/window is not in search mode.
    */
   getSearchMode(browser, confirmedOnly = false) {
     let modes = this.#getSearchModesObject(browser);
@@ -3472,21 +3602,8 @@ ${
    * Searchbar: Sets the window-global search mode.
    * If the given browser is selected, then this will also enter search mode.
    *
-   * @param {object} searchMode
-   *   A search mode object.
-   * @param {string} searchMode.engineName
-   *   The name of the search engine to restrict to.
-   * @param {Values<typeof UrlbarShared.RESULT_SOURCE>} searchMode.source
-   *   A result source to restrict to.
-   * @param {string} searchMode.entry
-   *   How search mode was entered. This is recorded in event telemetry. One of
-   *   the values in UrlbarShared.SEARCH_MODE_ENTRY.
-   * @param {boolean} [searchMode.isPreview]
-   *   If true, we will preview search mode. Search mode preview does not record
-   *   telemetry and has slighly different UI behavior. The preview is exited in
-   *   favor of full search mode when a query is executed. False should be
-   *   passed if the caller needs to enter search mode but expects it will not
-   *   be interacted with right away. Defaults to true.
+   * @param {?SearchModeInput} searchMode
+   *   The search mode to enter, or null to exit search mode.
    * @param {MozBrowser} browser
    *   The browser for which to set search mode.
    *   Pass the selected browser for the searchbar.
@@ -3522,25 +3639,34 @@ ${
       isPreview = true,
     } = searchMode || {};
 
-    searchMode = null;
+    if (!UrlbarShared.SEARCH_MODE_ENTRY.has(entry)) {
+      // If we see this value showing up in telemetry, we should review
+      // search mode's entry points.
+      entry = "other";
+    }
+
+    /** @type {?SearchMode} */
+    let newSearchMode = null;
 
     if (engineName) {
-      searchMode = {
+      newSearchMode = {
         engineName,
         isGeneralPurposeEngine: engine.isGeneralPurposeEngine,
+        entry,
+        isPreview,
       };
       if (source) {
-        searchMode.source = source;
-      } else if (searchMode.isGeneralPurposeEngine) {
+        newSearchMode.source = source;
+      } else if (newSearchMode.isGeneralPurposeEngine) {
         // History results for general-purpose search engines are often not
         // useful, so we hide them in search mode. See bug 1658646 for
         // discussion.
-        searchMode.source = UrlbarShared.RESULT_SOURCE.SEARCH;
+        newSearchMode.source = UrlbarShared.RESULT_SOURCE.SEARCH;
       }
     } else if (source) {
       let sourceName = UrlbarShared.getResultSourceName(source);
       if (sourceName) {
-        searchMode = { source };
+        newSearchMode = { source, entry, isPreview };
       } else {
         console.error(`Unrecognized source: ${source}`);
       }
@@ -3548,62 +3674,53 @@ ${
 
     let modes = this.#getSearchModesObject(browser);
 
-    if (searchMode) {
-      searchMode.isPreview = isPreview;
-      if (UrlbarShared.SEARCH_MODE_ENTRY.has(entry)) {
-        searchMode.entry = entry;
-      } else {
-        // If we see this value showing up in telemetry, we should review
-        // search mode's entry points.
-        searchMode.entry = "other";
-      }
-
-      if (!searchMode.isPreview) {
-        modes.confirmed = searchMode;
+    if (newSearchMode) {
+      if (!newSearchMode.isPreview) {
+        modes.confirmed = newSearchMode;
         delete modes.preview;
       } else {
-        modes.preview = searchMode;
+        modes.preview = newSearchMode;
+      }
+      if (restrictType) {
+        newSearchMode.restrictType = restrictType;
       }
     } else {
       delete modes.preview;
       delete modes.confirmed;
     }
 
-    if (restrictType) {
-      searchMode.restrictType = restrictType;
-    }
-
     // Enter search mode if the browser is selected.
-    if (browser == this.window.gBrowser.selectedBrowser) {
-      this._updateSearchModeUI(searchMode);
-      if (searchMode) {
+    if (browser == this.browserWindow.gBrowser.selectedBrowser) {
+      this._updateSearchModeUI(newSearchMode);
+      if (newSearchMode) {
         // Set userTypedValue to the query string so that it's properly restored
         // when switching back to the current tab and across sessions.
         this.userTypedValue = this.untrimmedValue;
         this.valueIsTyped = true;
-        if (!searchMode.isPreview && !areSearchModesSame) {
-          this.parentController.recordSearchMode(searchMode);
+        this._autofillPlaceholder = null;
+        if (!newSearchMode.isPreview && !areSearchModesSame) {
+          this.parentController.recordSearchMode(newSearchMode);
         }
       }
     }
-    lazy.UrlbarSearchTermsPersistence.onSearchModeChanged(this.window);
+    lazy.UrlbarSearchTermsPersistence.onSearchModeChanged(this.browserWindow);
     this.dispatchEvent(new Event("searchmodechanged"));
   }
 
   /**
    * @typedef {object} SearchModesObject
    *
-   * @property {object} [preview] preview search mode
-   * @property {object} [confirmed] confirmed search mode
+   * @property {SearchMode} [preview] preview search mode
+   * @property {SearchMode} [confirmed] confirmed search mode
    */
 
   /**
-   * @type {SearchModesObject|undefined}
-   *
    * The (lazily initialized) search mode object for the searchbar.
    * This is needed because the searchbar has one search mode per window that
    * shouldn't change when switching tabs. For the address bar, the search mode
    * is stored per browser in #browserStates and this is always undefined.
+   *
+   * @type {SearchModesObject|undefined}
    */
   #searchbarSearchModes;
 
@@ -3635,7 +3752,9 @@ ${
     if (this.#isSmartbarMode) {
       return;
     }
-    let state = this.getBrowserState(this.window.gBrowser.selectedBrowser);
+    let state = this.getBrowserState(
+      this.browserWindow.gBrowser.selectedBrowser
+    );
     this.searchMode = state.searchModes?.confirmed;
   }
 
@@ -3692,10 +3811,8 @@ ${
   }
 
   get focused() {
-    return (
-      this.document.activeElement ==
-      (this.#smartbarInputController?.input ?? this.inputField)
-    );
+    const input = this.#smartbarInputController?.input ?? this.inputField;
+    return !!input && input.getRootNode().activeElement === input;
   }
 
   get goButton() {
@@ -3857,13 +3974,13 @@ ${
 
   get userTypedValue() {
     return this.#isAddressbar
-      ? this.window.gBrowser.userTypedValue
+      ? this.browserWindow.gBrowser.userTypedValue
       : this._userTypedValue;
   }
 
   set userTypedValue(val) {
     if (this.#isAddressbar) {
-      this.window.gBrowser.userTypedValue = val;
+      this.browserWindow.gBrowser.userTypedValue = val;
     } else {
       this._userTypedValue = val;
     }
@@ -3874,33 +3991,34 @@ ${
   }
 
   /**
-   * @type {Promise<void>}
-   *
    * Resolves once the search mode last assigned through the `searchMode`
    * setter has been applied. Applying it resolves the engine, which may have
    * to wait for the engine store.
+   *
+   * @type {Promise<void>}
    */
   #searchModeApplied = Promise.resolve();
 
+  /** @returns {?SearchMode} */
   get searchMode() {
     if (this.#isSmartbarMode) {
       return null;
     }
-    if (!this.window.gBrowser) {
+    if (!this.browserWindow.gBrowser) {
       // This only happens before DOMContentLoaded.
       return null;
     }
-    return this.getSearchMode(this.window.gBrowser.selectedBrowser);
+    return this.getSearchMode(this.browserWindow.gBrowser.selectedBrowser);
   }
 
-  set searchMode(searchMode) {
+  set searchMode(/** @type {?SearchModeInput} */ searchMode) {
     if (this.#isSmartbarMode) {
       this.#searchModeApplied = Promise.resolve();
       return;
     }
     this.#searchModeApplied = this.setSearchMode(
       searchMode,
-      this.window.gBrowser.selectedBrowser
+      this.browserWindow.gBrowser.selectedBrowser
     );
 
     this.controller.engineStore
@@ -3921,10 +4039,10 @@ ${
     if (!this.#canOpenPopover) {
       return;
     }
-    if (this.document.fullscreenElement) {
+    if (document.fullscreenElement) {
       // Toolbars are hidden in DOM fullscreen mode, so we can't get proper
       // layout information and need to retry after leaving that mode.
-      this.window.addEventListener(
+      this.browserWindow.addEventListener(
         "fullscreen",
         () => {
           this.#updatePopoverAnchor();
@@ -3951,8 +4069,8 @@ ${
     // Enable the animation only after the first extend call to ensure it
     // doesn't run when opening a new window.
     if (!this.hasAttribute("popover-animate")) {
-      this.window.promiseDocumentFlushed(() => {
-        this.window.requestAnimationFrame(() => {
+      window.promiseDocumentFlushed(() => {
+        window.requestAnimationFrame(() => {
           this.setAttribute("popover-animate", "true");
         });
       });
@@ -4022,9 +4140,9 @@ ${
     if (
       updatePopupNotifications &&
       prevState != state &&
-      this.window.UpdatePopupNotificationsVisibility
+      this.browserWindow.UpdatePopupNotificationsVisibility
     ) {
-      this.window.UpdatePopupNotificationsVisibility();
+      this.browserWindow.UpdatePopupNotificationsVisibility();
     }
   }
 
@@ -4153,7 +4271,9 @@ ${
         return "urlbar_searchmode";
       }
 
-      let state = this.getBrowserState(this.window.gBrowser.selectedBrowser);
+      let state = this.getBrowserState(
+        this.browserWindow.gBrowser.selectedBrowser
+      );
       if (state.persist?.searchTerms && !isOneOff) {
         // Normally, we use state.persist.shouldPersist to check if search terms
         // persisted. However when the user modifies the search term, the boolean
@@ -4218,7 +4338,7 @@ ${
     // unfocused to a focused urlbar, there should be no search session ongoing,
     // so this will be a no-op.
     if (this.focused) {
-      this.controller.engagementEvent.record(event, {
+      this.controller.session.record(event, {
         location: this.sapLocation,
         searchString: this._lastSearchString,
         searchSource: this.getSearchSource(event),
@@ -4269,9 +4389,9 @@ ${
     // finishes, we need to disregard the first one.
     let updateKey = {};
     this.#popoverAnchorUpdateKey = updateKey;
-    await this.window.promiseDocumentFlushed(() => {});
+    await window.promiseDocumentFlushed(() => {});
     await new Promise(resolve => {
-      this.window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
         if (this.#popoverAnchorUpdateKey != updateKey || !this.isConnected) {
           return;
         }
@@ -4349,7 +4469,7 @@ ${
     }
 
     // Dispatch ValueChange event for accessibility.
-    let event = this.document.createEvent("Events");
+    let event = document.createEvent("Events");
     event.initEvent("ValueChange", true, true);
     this.inputField.dispatchEvent(event);
 
@@ -4583,7 +4703,7 @@ ${
       this.getAttribute("domaindir") === "rtl" &&
       UrlbarContentUtils.isTextDirectionRTL(this.value, window);
 
-    this.window.promiseDocumentFlushed(() => {
+    window.promiseDocumentFlushed(() => {
       // Check overflow again to ensure it didn't change in the meanwhile.
       let input = this.inputField;
       if (input && this._overflowing) {
@@ -4608,7 +4728,7 @@ ${
           side = "left";
         }
 
-        this.window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
           // And check once again, since we might have stopped overflowing
           // since the promiseDocumentFlushed callback fired.
           if (this._overflowing) {
@@ -4660,10 +4780,7 @@ ${
 
     let uri;
     if (this.getAttribute("pageproxystate") == "valid") {
-      uri = this.#isOpenedPageInBlankTargetLoading
-        ? this.window.gBrowser.selectedBrowser.browsingContext
-            .nonWebControlledLoadingURI
-        : this.window.gBrowser.currentURI;
+      uri = this.browserWindow.gBrowser.currentURI;
     } else {
       // The value could be:
       // 1. a trimmed url, set by selecting a result
@@ -4685,7 +4802,7 @@ ${
         return selectedVal;
       }
     }
-    uri = this.makeURIReadable(uri);
+    uri = lazy.BrowserUtils.getExposableURI(uri);
     let displaySpec = uri.displaySpec;
 
     // If the entire URL is selected, just use the actual loaded URI,
@@ -4740,7 +4857,7 @@ ${
       if (event.type == "keydown") {
         this._actionOverrideKeyCount++;
         this.toggleAttribute("action-override", true);
-        this.view.panel.setAttribute("action-override", true);
+        this.view.panel.toggleAttribute("action-override", true);
       } else if (
         this._actionOverrideKeyCount &&
         --this._actionOverrideKeyCount == 0
@@ -4770,49 +4887,40 @@ ${
    */
 
   /**
-   * Records search telemetry for a search and adds it to form history.
+   * Gets the data for recording search telemetry and adding the search to form
+   * history. The parent records it once the search's URL is being loaded.
    *
    * @param {object} options
-   * @param {PartialSearchEngine} options.engine
+   * @param {PartialSearchEngine|SearchEngine} options.engine
    *   The engine to record the query for.
    * @param {string} options.query
    *   The search query.
    * @param {Event} options.event
    *   The event that triggered this query.
-   * @param {string} [options.where]
-   *   Where the search opens.
    * @param {SearchActionDetails} [options.searchActionDetails]
    *   The details associated with this search query.
    * @param {boolean} [options.opensInPrivateWindow]
    *   Whether the search opens in a new private window.
+   * @returns {UrlbarSearchData}
    */
-  _recordSearch({
+  #getSearchData({
     engine,
     query,
     event,
-    where = "current",
     searchActionDetails = {},
     opensInPrivateWindow = false,
   }) {
-    const isOneOff = this.view.oneOffSearchButtons?.eventTargetIsAOneOff(event);
-    const searchSource = this.getSearchSource(event);
-
-    let searchData = {
+    return {
       engineId: engine.id,
-      searchSource,
+      searchSource: this.getSearchSource(event),
       query,
       opensInPrivateWindow,
       details: {
         ...searchActionDetails,
-        isOneOff,
+        isOneOff: this.view.oneOffSearchButtons?.eventTargetIsAOneOff(event),
         newtabSessionId: this._handoffSession,
       },
     };
-    if (where.startsWith("tab")) {
-      this.parentController.recordSearchInOpenedTab(searchData);
-    } else {
-      this.parentController.recordSearch(searchData);
-    }
   }
 
   /**
@@ -4860,7 +4968,6 @@ ${
     }
 
     let suffix = Services.locale.urlFixupSuffix;
-    Glean.urlfixup.suffix.get("smartbar", suffix).add(1);
     if (!suffix.endsWith("/")) {
       suffix += "/";
     }
@@ -4964,7 +5071,7 @@ ${
    * @param {HTMLElement} element the picked view element, if available.
    */
   #pickMenuResult(result, event, element) {
-    this.controller.engagementEvent.record(event, {
+    this.controller.session.record(event, {
       result,
       element,
       location: this.sapLocation,
@@ -4975,7 +5082,7 @@ ${
     });
 
     if (element.dataset.command == "manage") {
-      this.window.openPreferences("search-locationBar");
+      this.browserWindow.openPreferences("search-locationBar");
       return;
     }
 
@@ -5013,19 +5120,6 @@ ${
   }
 
   /**
-   * @typedef {object} LoadURLParams
-   *   The parameters related to how and where the result will be opened.
-   *   Further supported parameters are listed in UrlbarChildController.mjs#loadURL.
-   *
-   * @property {object} [triggeringPrincipal]
-   *   The principal that the action was triggered from.
-   * @property {boolean} [allowInheritPrincipal]
-   *   Whether the principal can be inherited.
-   * @property {nsILoadInfo.SchemelessInputType} [schemelessInput]
-   *   Whether the search/URL term was without an explicit scheme.
-   */
-
-  /**
    * @typedef {object} LoadURLResultDetails
    *   Details of the selected result, if any.
    *
@@ -5053,6 +5147,8 @@ ${
    *   The id of the browser to load into. Defaults to the parent resolving the
    *   selected browser at load time; pass it to pin an asynchronously-resolved
    *   load to the tab selected when it was committed.
+   * @param {?UrlbarSearchData} [options.searchData]
+   *   For a search, the data the parent records once the load has gone ahead.
    */
   async #loadURL({
     loadRequest,
@@ -5061,11 +5157,13 @@ ${
     params,
     resultDetails = null,
     browserId = null,
+    searchData = null,
   }) {
     let keyDownEnterDeferred;
     if (
       this._keyDownEnterDeferred &&
-      event?.keyCode === KeyEvent.DOM_VK_RETURN &&
+      KeyboardEvent.isInstance(event) &&
+      event.keyCode === KeyEvent.DOM_VK_RETURN &&
       where === "current"
     ) {
       // In this case, we move the focus to the browser that loads the content
@@ -5131,6 +5229,7 @@ ${
       params,
       browserId,
       userTypedValue,
+      searchData,
     });
     // Hand the loaded browser's id to the deferred-Enter key up handler so it
     // can focus it parent-side.
@@ -5158,56 +5257,20 @@ ${
   }
 
   /**
-   * Searches the context menu for the location of a specific command.
-   *
-   * @param {string} menuItemCommand
-   *    The command to search for.
-   * @returns {HTMLElement}
-   *    Html element that matches the command or
-   *    the last element if we could not find the command.
-   */
-  #findMenuItemLocation(menuItemCommand) {
-    let inputBox = this.querySelector("moz-input-box");
-    let contextMenu = inputBox.menupopup;
-    let insertLocation = contextMenu.firstElementChild;
-    // find the location of the command
-    while (
-      insertLocation.nextElementSibling &&
-      insertLocation.getAttribute("cmd") != menuItemCommand
-    ) {
-      insertLocation = insertLocation.nextElementSibling;
-    }
-
-    return insertLocation;
-  }
-
-  /**
    * Strips known tracking query parameters/ link decorators.
    *
-   * @returns {nsIURI}
-   *   The stripped URI or original URI, if nothing can be
-   *   stripped
+   * @returns {nsIURI|null}
+   *   The exposable, stripped URI, or null if nothing is selected.
    */
   #stripURI() {
     let copyString = this._getSelectedValueForClipboard();
     if (!copyString) {
       return null;
     }
-    let strippedURI = null;
 
     // Error check occurs during isClipboardURIValid
     let uri = Services.io.newURI(copyString);
-    try {
-      strippedURI = lazy.QueryStringStripper.stripForCopyOrShare(uri);
-    } catch (e) {
-      console.warn(`stripForCopyOrShare: ${e.message}`);
-      return uri;
-    }
-
-    if (strippedURI) {
-      return this.makeURIReadable(strippedURI);
-    }
-    return uri;
+    return lazy.BrowserUtils.getExposableURI(uri, { stripTracking: true });
   }
 
   /**
@@ -5334,48 +5397,51 @@ ${
   // The strip-on-share feature will strip known tracking/decorational
   // query params from the URI and copy the stripped version to the clipboard.
   _initStripOnShare() {
-    let contextMenu = this.querySelector("moz-input-box").menupopup;
-    let insertLocation = this.#findMenuItemLocation("cmd_copy");
-    // set up the menu item
-    let stripOnShare = this.document.createXULElement("menuitem");
-    this.document.l10n.setAttributes(
-      stripOnShare,
-      "text-action-copy-clean-link"
-    );
-    stripOnShare.setAttribute("anonid", "strip-on-share");
-    stripOnShare.id = "strip-on-share";
+    this.#addContextMenuItems({
+      after: "edit-contextmenu-copy",
+      createItems: () => {
+        let doc = this.ownerDocument;
+        let fragment = doc.createDocumentFragment();
+        let stripOnShare = doc.createXULElement("menuitem");
+        doc.l10n.setAttributes(stripOnShare, "text-action-copy-clean-link");
+        stripOnShare.setAttribute("anonid", "strip-on-share");
+        stripOnShare.id = "strip-on-share";
 
-    insertLocation.insertAdjacentElement("afterend", stripOnShare);
+        // Register listener that returns the stripped url or falls back
+        // to the original url if nothing can be stripped.
+        stripOnShare.addEventListener("command", () => {
+          let strippedURI = this.#stripURI();
+          lazy.ClipboardHelper.copyString(strippedURI.displaySpec);
+        });
 
-    // Register listener that returns the stripped url or falls back
-    // to the original url if nothing can be stripped.
-    stripOnShare.addEventListener("command", () => {
-      let strippedURI = this.#stripURI();
-      lazy.ClipboardHelper.copyString(strippedURI.displaySpec);
-    });
-
-    // Register a listener that hides the menu item if there is nothing to copy.
-    contextMenu.addEventListener("popupshowing", () => {
-      // feature is not enabled
-      if (!UrlbarPrefs.get("privacy.query_stripping.strip_on_share.enabled")) {
-        stripOnShare.setAttribute("hidden", true);
-        return;
-      }
-      let controller =
-        this.document.commandDispatcher.getControllerForCommand("cmd_copy");
-      if (
-        !controller.isCommandEnabled("cmd_copy") ||
-        !this.#isClipboardURIValid()
-      ) {
-        stripOnShare.setAttribute("hidden", true);
-        return;
-      }
-      stripOnShare.removeAttribute("hidden");
-      if (!this.#canStrip()) {
-        stripOnShare.setAttribute("disabled", true);
-        return;
-      }
-      stripOnShare.removeAttribute("disabled");
+        fragment.appendChild(stripOnShare);
+        return fragment;
+      },
+      // Hide the menu item if there is nothing to copy.
+      onShowing: (input, [stripOnShare]) => {
+        // feature is not enabled
+        if (
+          !UrlbarPrefs.get("privacy.query_stripping.strip_on_share.enabled")
+        ) {
+          stripOnShare.setAttribute("hidden", true);
+          return;
+        }
+        let controller =
+          document.commandDispatcher.getControllerForCommand("cmd_copy");
+        if (
+          !controller.isCommandEnabled("cmd_copy") ||
+          !this.#isClipboardURIValid()
+        ) {
+          stripOnShare.setAttribute("hidden", true);
+          return;
+        }
+        stripOnShare.removeAttribute("hidden");
+        if (!this.#canStrip()) {
+          stripOnShare.setAttribute("disabled", true);
+          return;
+        }
+        stripOnShare.removeAttribute("disabled");
+      },
     });
   }
 
@@ -5391,7 +5457,7 @@ ${
         Ci.nsIClipboard.kGlobalClipboard
       );
     }
-    return this.document.commandDispatcher
+    return document.commandDispatcher
       .getControllerForCommand("cmd_paste")
       .isCommandEnabled("cmd_paste");
   }
@@ -5401,7 +5467,7 @@ ${
    */
   #pasteForPasteAndGo() {
     if (!this.#isSmartbarMode) {
-      this.window.goDoCommand("cmd_paste");
+      window.goDoCommand("cmd_paste");
       return;
     }
     const clipboardText = this.#readClipboardData()?.getData("text/plain");
@@ -5411,90 +5477,104 @@ ${
     this.value = clipboardText;
   }
 
-  _initPasteAndGo() {
-    let inputBox = this.querySelector("moz-input-box");
-    let contextMenu = inputBox.menupopup;
-    let insertLocation = this.#findMenuItemLocation("cmd_paste");
-    if (!insertLocation) {
-      return;
-    }
+  #initPasteAndGo() {
+    this.#addContextMenuItems({
+      after: "edit-contextmenu-paste",
+      createItems: () => {
+        let doc = this.ownerDocument;
+        let fragment = doc.createDocumentFragment();
+        let pasteAndGo = doc.createXULElement("menuitem");
+        pasteAndGo.id = "paste-and-go";
+        pasteAndGo.setAttribute("anonid", "paste-and-go");
+        pasteAndGo.addEventListener("command", () => {
+          this.suppressStartQuery();
 
-    let pasteAndGo = contextMenu.ownerDocument.createXULElement("menuitem");
-    pasteAndGo.id = "paste-and-go";
-    let label = Services.strings
-      .createBundle("chrome://browser/locale/browser.properties")
-      .GetStringFromName("pasteAndGo.label");
-    pasteAndGo.setAttribute("label", label);
-    pasteAndGo.setAttribute("anonid", "paste-and-go");
-    pasteAndGo.addEventListener("command", () => {
-      this.suppressStartQuery();
+          this.select();
+          this.#pasteForPasteAndGo();
+          this.setResultForCurrentValue(null);
+          this.handleCommand();
+          this.parentController.clearLastQueryContextCache();
 
-      this.select();
-      this.#pasteForPasteAndGo();
-      this.setResultForCurrentValue(null);
-      this.handleCommand();
-      this.parentController.clearLastQueryContextCache();
+          if (!this._permanentlySuppressStartQuery) {
+            this.unsuppressStartQuery();
+          }
+        });
 
-      if (!this._permanentlySuppressStartQuery) {
-        this.unsuppressStartQuery();
-      }
+        fragment.appendChild(pasteAndGo);
+        return fragment;
+      },
+      onShowing: async (input, [pasteAndGo]) => {
+        // Close the results pane, because paste and go doesn't want a result
+        // selection. This has to happen before the menu opens: ending
+        // breakout-extend once it's open keeps it from showing (bug 2037468).
+        this.view.close();
+
+        let enabled = this.#pasteAndGoEnabled();
+        pasteAndGo.toggleAttribute("disabled", !enabled);
+        if (!enabled) {
+          return;
+        }
+
+        let l10nId;
+        if (!this.#navigationEnabled || this.searchMode) {
+          l10nId = "urlbar-menuitem-paste-and-search";
+        } else if (!UrlbarShared.keywordEnabled(this.#sapName)) {
+          l10nId = "urlbar-menuitem-paste-and-go";
+        } else {
+          let text = await UrlbarContentUtils.getClipboardTextIfSmallerThan(
+            UrlbarShared.MAX_TEXT_LENGTH,
+            window
+          );
+          let fixup =
+            text && UrlbarContentUtils.getFixupPrimitives(text, this.isPrivate);
+          l10nId = fixup?.keywordAsSent
+            ? "urlbar-menuitem-paste-and-search"
+            : "urlbar-menuitem-paste-and-go";
+        }
+        pasteAndGo.ownerDocument.l10n.setAttributes(pasteAndGo, l10nId);
+      },
     });
-
-    contextMenu.addEventListener("popupshowing", () => {
-      // Close the results pane when the input field contextual menu is open,
-      // because paste and go doesn't want a result selection.
-      this.view.close();
-
-      if (this.#pasteAndGoEnabled()) {
-        pasteAndGo.removeAttribute("disabled");
-      } else {
-        pasteAndGo.setAttribute("disabled", "true");
-      }
-    });
-
-    insertLocation.insertAdjacentElement("afterend", pasteAndGo);
   }
 
   // Adds "Dismiss" and "Forget this site" entries to the urlbar input context
   // menu, both hidden unless the heuristic result is autofill.
   _initAutofillDismiss() {
-    let contextMenu = this.querySelector("moz-input-box").menupopup;
-    let insertLocation = this.#findMenuItemLocation("cmd_selectAll");
-    if (!insertLocation) {
-      return;
-    }
+    this.#addContextMenuItems({
+      after: "edit-contextmenu-select-all",
+      createItems: () => {
+        let doc = this.ownerDocument;
+        let fragment = doc.createDocumentFragment();
 
-    // Use ownerDocument so the elements share a docgroup with the context
-    // menu. In smartbar mode this.document points at the top chrome window,
-    // which is a different docgroup than the AI window that hosts the input.
-    let doc = this.ownerDocument;
-    let separator = doc.createXULElement("menuseparator");
-    separator.setAttribute("anonid", "urlbar-input-autofill-dismiss-separator");
+        let separator = doc.createXULElement("menuseparator");
+        separator.setAttribute(
+          "anonid",
+          "urlbar-input-autofill-dismiss-separator"
+        );
 
-    let dismiss = doc.createXULElement("menuitem");
-    dismiss.setAttribute("anonid", "urlbar-input-dismiss-autofill");
-    doc.l10n.setAttributes(dismiss, "urlbar-input-dismiss-autofill");
-    dismiss.addEventListener("command", () => {
-      this.#dismissAdaptiveAutofillFromContextMenu("dismiss");
-    });
+        let dismiss = doc.createXULElement("menuitem");
+        dismiss.setAttribute("anonid", "urlbar-input-dismiss-autofill");
+        doc.l10n.setAttributes(dismiss, "urlbar-input-dismiss-autofill");
+        dismiss.addEventListener("command", () => {
+          this.#dismissAdaptiveAutofillFromContextMenu("dismiss");
+        });
 
-    let forget = doc.createXULElement("menuitem");
-    forget.setAttribute("anonid", "urlbar-input-remove-from-history");
-    doc.l10n.setAttributes(forget, "urlbar-input-remove-from-history");
-    forget.addEventListener("command", () => {
-      this.#dismissAdaptiveAutofillFromContextMenu("forget");
-    });
+        let forget = doc.createXULElement("menuitem");
+        forget.setAttribute("anonid", "urlbar-input-remove-from-history");
+        doc.l10n.setAttributes(forget, "urlbar-input-remove-from-history");
+        forget.addEventListener("command", () => {
+          this.#dismissAdaptiveAutofillFromContextMenu("forget");
+        });
 
-    insertLocation.insertAdjacentElement("afterend", separator);
-    separator.insertAdjacentElement("afterend", dismiss);
-    dismiss.insertAdjacentElement("afterend", forget);
-
-    contextMenu.addEventListener("popupshowing", () => {
-      let { showDismiss, showForget } =
-        this.#autofillDismissContextMenuVisibility();
-      separator.hidden = !showDismiss && !showForget;
-      dismiss.hidden = !showDismiss;
-      forget.hidden = !showForget;
+        fragment.append(separator, dismiss, forget);
+        return fragment;
+      },
+      onShowing: (input, [separator, dismiss, forget]) => {
+        let { showDismiss, showForget } =
+          this.#autofillDismissContextMenuVisibility();
+        separator.hidden = !showDismiss && !showForget;
+        dismiss.hidden = !showDismiss;
+        forget.hidden = !showForget;
+      },
     });
   }
 
@@ -5570,12 +5650,15 @@ ${
    * We use the observer service, so that we don't need to load extra facilities
    * if they aren't being used, e.g. WebNavigation.
    *
-   * @param {UrlbarResult} result
+   * @param {LoadURLResultDetails} result
    *   Details of the result that was selected, if any.
    */
   #notifyStartNavigation(result) {
     if (this.#isAddressbar) {
-      Services.obs.notifyObservers({ result }, "urlbar-user-start-navigation");
+      Services.obs.notifyObservers(
+        /** @type {any} */ ({ result }),
+        "urlbar-user-start-navigation"
+      );
     }
   }
 
@@ -5588,8 +5671,8 @@ ${
    * @param {string} [entry]
    *   If provided, this will be recorded as the entry point into search mode.
    *   See setSearchMode() documentation for details.
-   * @returns {object} A search mode object. Null if search mode should not be
-   *   entered. See setSearchMode documentation for details.
+   * @returns {?SearchModeInput}
+   *   The search mode to enter, or null if search mode should not be entered.
    */
   _searchModeForResult(result, entry = null) {
     // Search mode is determined by the result's keyword or engine.
@@ -5684,8 +5767,8 @@ ${
   /**
    * Updates the UI so that search mode is either entered or exited.
    *
-   * @param {object} searchMode
-   *   See setSearchMode documentation.  If null, then search mode is exited.
+   * @param {?SearchMode} searchMode
+   *   The search mode to display, or null to exit search mode.
    */
   _updateSearchModeUI(searchMode) {
     let { engineName, source, isGeneralPurposeEngine } = searchMode || {};
@@ -5711,7 +5794,7 @@ ${
       if (engineName) {
         // Set text content for the search mode indicator.
         this._searchModeIndicatorTitle.textContent = engineName;
-        this.document.l10n.setAttributes(
+        document.l10n.setAttributes(
           this.inputField,
           isGeneralPurposeEngine
             ? "urlbar-placeholder-search-mode-web-2"
@@ -5728,14 +5811,8 @@ ${
         };
         let sourceName = UrlbarShared.getResultSourceName(source);
         let l10nID = `urlbar-search-mode-${sourceName}`;
-        this.document.l10n.setAttributes(
-          this._searchModeIndicatorTitle,
-          l10nID
-        );
-        this.document.l10n.setAttributes(
-          this.inputField,
-          messageIDs[sourceName]
-        );
+        document.l10n.setAttributes(this._searchModeIndicatorTitle, l10nID);
+        document.l10n.setAttributes(this.inputField, messageIDs[sourceName]);
       }
     }
 
@@ -5750,7 +5827,7 @@ ${
       this.setPageProxyState("invalid", true);
     }
 
-    lazy.UrlbarSearchTermsPersistence.onSearchModeChanged(this.window);
+    lazy.UrlbarSearchTermsPersistence.onSearchModeChanged(this.browserWindow);
     this.dispatchEvent(new Event("searchmodechanged"));
   }
 
@@ -5798,9 +5875,9 @@ ${
 
     let cachedUriDidChange =
       state.persist?.originalURI &&
-      (!this.window.gBrowser.selectedBrowser.originalURI ||
+      (!this.browserWindow.gBrowser.selectedBrowser.originalURI ||
         !state.persist.originalURI.equals(
-          this.window.gBrowser.selectedBrowser.originalURI
+          this.browserWindow.gBrowser.selectedBrowser.originalURI
         ));
 
     // Capture the shouldPersist property if it exists before
@@ -5810,7 +5887,7 @@ ${
     if (firstView || cachedUriDidChange) {
       lazy.UrlbarSearchTermsPersistence.setPersistenceState(
         state,
-        this.window.gBrowser.selectedBrowser.originalURI
+        this.browserWindow.gBrowser.selectedBrowser.originalURI
       );
     }
     let shouldPersist =
@@ -5818,7 +5895,7 @@ ${
       lazy.UrlbarSearchTermsPersistence.shouldPersist(state, {
         dueToTabSwitch,
         isSameDocument,
-        uri: uri ?? this.window.gBrowser.currentURI,
+        uri: uri ?? this.browserWindow.gBrowser.currentURI,
         userTypedValue: this.userTypedValue,
         firstView,
       });
@@ -5880,7 +5957,7 @@ ${
       await new Promise(r =>
         document.addEventListener("DOMContentLoaded", r, { once: true })
       );
-      await new Promise(r => this.window.requestIdleCallback(r));
+      await new Promise(r => window.requestIdleCallback(r));
     }
 
     await this.controller.engineStore.init();
@@ -5924,7 +6001,7 @@ ${
           this.searchModeSwitcher.updateSearchIcon().catch(console.error);
           this.updatePlaceholder();
           this.inputField.removeEventListener("input", updateListener);
-          this.window.gBrowser.tabContainer.removeEventListener(
+          this.browserWindow.gBrowser.tabContainer.removeEventListener(
             "TabSelect",
             updateListener
           );
@@ -5932,7 +6009,7 @@ ${
       };
 
       this.inputField.addEventListener("input", updateListener);
-      this.window.gBrowser.tabContainer.addEventListener(
+      this.browserWindow.gBrowser.tabContainer.addEventListener(
         "TabSelect",
         updateListener
       );
@@ -5958,7 +6035,7 @@ ${
       switcher.setAttribute("aria-hidden", "true");
     }
     this.getBrowserState(
-      this.window.gBrowser.selectedBrowser
+      this.browserWindow.gBrowser.selectedBrowser
     ).isUnifiedSearchButtonAvailable = available;
   }
 
@@ -5991,12 +6068,12 @@ ${
    */
   _setPlaceholder(engineName) {
     if (this.#isSmartbarMode) {
-      this.document.l10n.setAttributes(this.inputField, "smartbar-placeholder");
+      document.l10n.setAttributes(this.inputField, "smartbar-placeholder");
       return;
     }
 
     if (!this.#isAddressbar) {
-      this.document.l10n.setAttributes(this.inputField, "searchbar-input");
+      document.l10n.setAttributes(this.inputField, "searchbar-input");
       return;
     }
 
@@ -6009,7 +6086,7 @@ ${
       l10nId = "urlbar-placeholder-keyword-disabled";
     }
 
-    this.document.l10n.setAttributes(
+    document.l10n.setAttributes(
       this.inputField,
       l10nId,
       l10nId == "urlbar-placeholder-with-name"
@@ -6023,6 +6100,9 @@ ${
    *  Urlbar state, and whether the selection is empty.
    */
   #maybeSelectAll() {
+    if (this.#isSmartbarMode) {
+      return;
+    }
     if (
       !this._preventClickSelectsAll &&
       this.#compositionState != UrlbarShared.COMPOSITION.COMPOSING &&
@@ -6045,7 +6125,7 @@ ${
       (!event.target.classList.contains("searchbar-engine-one-off-item") ||
         this.searchMode?.entry != "oneoff")
     ) {
-      this.controller.engagementEvent.discard();
+      this.controller.session.discard();
     }
   }
 
@@ -6061,7 +6141,7 @@ ${
     // the oneoff settings button.
     // For now we detect that case by discarding the event on command, but we
     // may want to figure out a more robust way to detect abandonment.
-    this.controller.engagementEvent.record(event, {
+    this.controller.session.record(event, {
       location: this.sapLocation,
       searchString: this._lastSearchString,
       searchSource: this.getSearchSource(event),
@@ -6072,6 +6152,7 @@ ${
     this._handoffSession = undefined;
     this._isHandoffSession = false;
     this.removeAttribute("focused");
+    this._preventClickSelectsAll = false;
 
     if (this._autofillPlaceholder && this.userTypedValue) {
       // If we were autofilling, remove the autofilled portion, by restoring
@@ -6120,9 +6201,9 @@ ${
     // We may have hidden popup notifications, show them again if necessary.
     if (
       this.getAttribute("pageproxystate") != "valid" &&
-      this.window.UpdatePopupNotificationsVisibility
+      this.browserWindow.UpdatePopupNotificationsVisibility
     ) {
-      this.window.UpdatePopupNotificationsVisibility();
+      this.browserWindow.UpdatePopupNotificationsVisibility();
     }
 
     // If user move the focus to another component while pressing Enter key,
@@ -6172,10 +6253,6 @@ ${
   }
 
   _on_contextmenu(event) {
-    if (!this.#isSmartbarMode) {
-      this.addSearchEngineHelper.refreshContextMenu();
-    }
-
     // Context menu opened via keyboard shortcut.
     if (!event.button) {
       return;
@@ -6247,9 +6324,9 @@ ${
     // Hide popup notifications, to reduce visual noise.
     if (
       this.getAttribute("pageproxystate") != "valid" &&
-      this.window.UpdatePopupNotificationsVisibility
+      this.browserWindow.UpdatePopupNotificationsVisibility
     ) {
-      this.window.UpdatePopupNotificationsVisibility();
+      this.browserWindow.UpdatePopupNotificationsVisibility();
     }
 
     Services.obs.notifyObservers(null, "urlbar-focus");
@@ -6270,7 +6347,7 @@ ${
       case this: {
         this._mousedownOnUrlbarDescendant = true;
         if (
-          event.composedTarget != this.inputField &&
+          !this.#isInsideContainer(event.composedTarget, this.inputField) &&
           event.composedTarget != this._inputContainer
         ) {
           if (
@@ -6290,7 +6367,7 @@ ${
         // Keep the focus status, since the attribute may be changed
         // upon calling this.focus().
         const hasFocus = this.hasAttribute("focused");
-        if (event.composedTarget != this.inputField) {
+        if (!this.#isInsideContainer(event.composedTarget, this.inputField)) {
           this.focus();
         }
 
@@ -6301,7 +6378,7 @@ ${
 
         // Clear any previous selection unless we are focused, to ensure it
         // doesn't affect drag selection.
-        if (this.focusedViaMousedown) {
+        if (this.focusedViaMousedown && !this.#isSmartbarMode) {
           this.setSelectionRange(0, 0);
         }
 
@@ -6314,7 +6391,7 @@ ${
         });
         break;
       }
-      case this.window:
+      case this.browserWindow:
         if (this._mousedownOnUrlbarDescendant) {
           this._mousedownOnUrlbarDescendant = false;
           break;
@@ -6336,7 +6413,7 @@ ${
             let blurEvent = new FocusEvent("blur", {
               relatedTarget: this.inputField,
             });
-            this.controller.engagementEvent.record(blurEvent, {
+            this.controller.session.record(blurEvent, {
               location: this.sapLocation,
               searchString: this._lastSearchString,
               searchSource: this.getSearchSource(blurEvent),
@@ -6351,6 +6428,10 @@ ${
   }
 
   _on_input(event) {
+    // Don't let the click following a focusing mousedown select-all and
+    // clobber text typed in between.
+    this._preventClickSelectsAll = true;
+
     // A new input starts a fresh search; bump the epoch so a pending
     // deferred-Enter's async keyup won't reset this search's caret.
     this.#inputEpoch++;
@@ -6363,6 +6444,10 @@ ${
       // Take a telemetry if user deleted whole autofilled value.
       this.parentController.recordAutofillDeletion();
     }
+
+    const previousCommandId = this.#isAgentCommand
+      ? getAgentCommandId(this.untrimmedValue)
+      : null;
 
     let value = this.value;
     this.valueIsTyped = true;
@@ -6390,7 +6475,7 @@ ${
       this.#compositionHadText = true;
     }
 
-    this.toggleAttribute("usertyping", value);
+    this.toggleAttribute("usertyping", !!value);
     this.removeAttribute("actiontype");
 
     if (
@@ -6401,7 +6486,9 @@ ${
     }
 
     if (this.#isAddressbar) {
-      let state = this.getBrowserState(this.window.gBrowser.selectedBrowser);
+      let state = this.getBrowserState(
+        this.browserWindow.gBrowser.selectedBrowser
+      );
       if (
         state.persist?.shouldPersist &&
         this.value !== state.persist.searchTerms
@@ -6409,6 +6496,17 @@ ${
         state.persist.shouldPersist = false;
         this.removeAttribute("persistsearchterms");
       }
+    }
+
+    if (previousCommandId && event.inputType && !this.#isAgentCommand) {
+      const { chat_id, message_seq } = this.conversationTelemetryInfo;
+      Glean.smartWindow.agentCommandRemove.record({
+        agent: previousCommandId,
+        chat_id,
+        location: this.sapLocation,
+        message_seq: String(message_seq),
+        source: "manual",
+      });
     }
 
     // Suppress queries when there are inline mentions or command.
@@ -6427,7 +6525,7 @@ ${
         // UrlbarView rolls up all popups when it opens, but we should
         // do the same for SmartbarInput when it's already open in case
         // a tab preview was opened
-        this.window.docShell.treeOwner
+        window.docShell.treeOwner
           .QueryInterface(Ci.nsIInterfaceRequestor)
           .getInterface(Ci.nsIAppWindow)
           .rollupAllPopups();
@@ -6519,7 +6617,7 @@ ${
       this._suppressPrimaryAdjustment ||
       // The check on isHandlingUserInput filters out async "select" events
       // from setSelectionRange(), which occur when autofill text is selected.
-      !this.window.windowUtils.isHandlingUserInput ||
+      !window.windowUtils.isHandlingUserInput ||
       !Services.clipboard.isClipboardTypeSupported(
         Services.clipboard.kSelectionClipboard
       )
@@ -6534,7 +6632,11 @@ ${
 
     lazy.ClipboardHelper.copyStringToClipboard(
       val,
-      Services.clipboard.kSelectionClipboard
+      Services.clipboard.kSelectionClipboard,
+      null,
+      this.isPrivate
+        ? Ci.nsIClipboardHelper.Sensitive
+        : Ci.nsIClipboardHelper.NotSensitive
     );
   }
 
@@ -6587,7 +6689,7 @@ ${
       if (this.getAttribute("pageproxystate") == "valid") {
         this.setPageProxyState("invalid");
       }
-      this.toggleAttribute("usertyping", this._untrimmedValue);
+      this.toggleAttribute("usertyping", !!this._untrimmedValue);
 
       // Fix up cursor/selection:
       let newCursorPos = oldStart.length + pasteData.length;
@@ -6646,12 +6748,15 @@ ${
     };
 
     // Only add gBrowser-dependent properties if we're in a browser window.
-    if (this.window.gBrowser) {
+    if (this.browserWindow.gBrowser) {
       options.userContextId = parseInt(
-        this.window.gBrowser.selectedBrowser?.getAttribute("usercontextid") ?? 0
+        this.browserWindow.gBrowser.selectedBrowser?.getAttribute(
+          "usercontextid"
+        ) ?? 0
       );
-      options.tabGroup = this.window.gBrowser.selectedTab.group?.id ?? null;
-      const currentPageSpec = this.window.gBrowser.currentURI?.spec;
+      options.tabGroup =
+        this.browserWindow.gBrowser.selectedTab.group?.id ?? null;
+      const currentPageSpec = this.browserWindow.gBrowser.currentURI?.spec;
       // currentURI is transiently null during a tab-drag docshell swap
       // (Bug 2025776); omit currentPage rather than passing "" which fails
       // UrlbarQueryContext validation.
@@ -6664,7 +6769,8 @@ ${
       options.searchMode = this.searchMode;
       if (
         this.searchMode.source &&
-        !UrlbarPrefs.get("unifiedSearchButton.historyInSearchMode")
+        (!this.searchMode.engineName ||
+          !UrlbarPrefs.get("unifiedSearchButton.historyInSearchMode"))
       ) {
         options.sources = [this.searchMode.source];
       }
@@ -6698,7 +6804,7 @@ ${
     if (this.#scrollAnimationId) {
       return;
     }
-    this.#scrollAnimationId = this.window.requestAnimationFrame(() => {
+    this.#scrollAnimationId = window.requestAnimationFrame(() => {
       this.#scrollAnimationId = null;
 
       const { scrollTop, scrollHeight, clientHeight } = this.view.panel;
@@ -6733,7 +6839,7 @@ ${
   _on_TabAttrModified(event) {
     if (
       this.#isSidebarMode &&
-      event.target == this.window.gBrowser.selectedTab &&
+      event.target == this.browserWindow.gBrowser.selectedTab &&
       (event.detail.changed.includes("image") ||
         event.detail.changed.includes("label"))
     ) {
@@ -6742,7 +6848,7 @@ ${
   }
 
   _on_TabClose(event) {
-    lazy.handleBounceEventTrigger(event.target.linkedBrowser);
+    lazy.UrlbarSession.handleBounceEventTrigger(event.target.linkedBrowser);
 
     if (this.view.isOpen) {
       // Refresh results when a tab is closed while the results view is open.
@@ -6777,7 +6883,7 @@ ${
       return;
     }
 
-    if (event.currentTarget == this.window) {
+    if (event.currentTarget == this.browserWindow) {
       // Tab/Shift+Tab/Escape on the smartbar action buttons goes through
       // a dedicated handler. We detect membership via a manual ancestor
       // walk so we work across shadow root boundaries regardless of mode.
@@ -6847,6 +6953,10 @@ ${
         event.keyCode == KeyEvent.DOM_VK_LEFT;
 
       this._toggleActionOverride(event);
+    } else if (event.keyCode == KeyEvent.DOM_VK_RETURN) {
+      // Ignore repeated Enter, so holding it loads only once.
+      event.preventDefault();
+      return;
     }
 
     // Due to event deferring, it's possible preventDefault() won't be invoked
@@ -6865,7 +6975,7 @@ ${
   }
 
   _on_keyup(event) {
-    if (event.currentTarget == this.window) {
+    if (event.currentTarget == this.browserWindow) {
       this._untrimOnFocusAfterKeydown = false;
       return;
     }
@@ -6911,7 +7021,9 @@ ${
     try {
       if (keyDownEnterDeferred.loadedContent) {
         try {
-          const browserId = await keyDownEnterDeferred.promise;
+          const browserId = /** @type {number} */ (
+            await keyDownEnterDeferred.promise
+          );
           // The parent focuses the loading browser if it's still selected,
           // since only it can reach the browser element and the chrome window.
           let { focused } = await this.parentController.focusBrowser(browserId);
@@ -7031,9 +7143,11 @@ ${
       return;
     }
 
-    let uri = this.makeURIReadable(this.window.gBrowser.currentURI);
+    let uri = lazy.BrowserUtils.getExposableURI(
+      this.browserWindow.gBrowser.currentURI
+    );
     let href = uri.displaySpec;
-    let title = this.window.gBrowser.contentTitle || href;
+    let title = this.browserWindow.gBrowser.contentTitle || href;
 
     event.dataTransfer.setData("text/x-moz-url", `${href}\n${title}`);
     event.dataTransfer.setData("text/plain", href);
@@ -7066,7 +7180,10 @@ ${
     let droppedURL = URL.isInstance(droppedItem)
       ? droppedItem.href
       : droppedItem;
-    if (droppedURL && droppedURL !== this.window.gBrowser.currentURI.spec) {
+    if (
+      droppedURL &&
+      droppedURL !== this.browserWindow.gBrowser.currentURI.spec
+    ) {
       let principal = Services.droppedLinkHandler.getTriggeringPrincipal(event);
       this.value = droppedURL;
       this.setPageProxyState("invalid");
@@ -7075,7 +7192,7 @@ ${
       // telemetry, to replace the missing input event.
       let queryContext = this.#makeQueryContext({ searchString: droppedURL });
       this.parentController.setLastQueryContextCache(queryContext);
-      this.controller.engagementEvent.start(event, queryContext);
+      this.controller.session.start(event, queryContext);
       this.handleNavigation({ triggeringPrincipal: principal });
       if (this.#isAddressbar) {
         // For safety reasons, in the drop case we don't want to immediately show
@@ -7129,9 +7246,9 @@ ${
 
   get #isOpenedPageInBlankTargetLoading() {
     return (
-      this.window.gBrowser.selectedBrowser.browsingContext.sessionHistory
+      this.browserWindow.gBrowser.selectedBrowser.browsingContext.sessionHistory
         ?.count === 0 &&
-      this.window.gBrowser.selectedBrowser.browsingContext
+      this.browserWindow.gBrowser.selectedBrowser.browsingContext
         .nonWebControlledLoadingURI
     );
   }
@@ -7257,7 +7374,7 @@ ${
     if (!this.#isSidebarMode) {
       return null;
     }
-    const currentTabUrl = lazy.getCurrentTabUrl(this.window);
+    const currentTabUrl = lazy.getCurrentTabUrl(this.browserWindow);
     if (currentTabUrl?.spec == this.#removedImplicitTabUrl) {
       return null;
     }
@@ -7278,7 +7395,7 @@ ${
     // "default" context is consistently visible and doesn't get pushed out by
     // explicit chips, unless the user has explicitly removed it.
     if (this.#isSidebarMode) {
-      const tab = this.window.gBrowser?.selectedTab;
+      const tab = this.browserWindow.gBrowser?.selectedTab;
       const url = tab?.linkedBrowser.currentURI?.spec;
       if (url && url != this.#removedImplicitTabUrl) {
         candidates.unshift({
@@ -7292,7 +7409,10 @@ ${
 
     const seen = new Set();
     return candidates
-      .filter(site => site.url && !seen.has(site.url) && seen.add(site.url))
+      .filter(site => {
+        const key = getContextMentionKey(site);
+        return key && !seen.has(key) && seen.add(key);
+      })
       .slice(0, MAX_CONTEXT_WEBSITES);
   }
 
@@ -7351,7 +7471,7 @@ ${
   restoreContextChips(chips = [], removedImplicitContextChip = false) {
     this.#contextWebsites = [...chips];
     const currentTabUrl =
-      this.window.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec;
+      this.browserWindow.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.spec;
     this.#removedImplicitTabUrl = removedImplicitContextChip
       ? currentTabUrl
       : null;
@@ -7380,9 +7500,10 @@ ${
    * @param {ContextWebsite} site
    */
   #ensureWebsiteIcon(site) {
-    if (!site.iconSrc) {
-      site.iconSrc = site.url ? UrlbarShared.getIconForUrl(site.url) : "";
+    if (site.type == CONTEXT_MENTION_TYPE.TAB_GROUP || site.iconSrc) {
+      return;
     }
+    site.iconSrc = site.url ? UrlbarShared.getIconForUrl(site.url) : "";
   }
 
   // Cache the container reference to avoid repeated querySelector calls
@@ -7420,23 +7541,20 @@ ${
   }
 
   /**
-   * Add a website to the context chips.
+   * Add a tab or tab group to the context chips, once per mention key.
    *
-   * @param {object} mention - The mention to add
-   * @param {string} mention.type - The type of context
-   * @param {string} mention.url - The mention URL
-   * @param {string} mention.label - The mention label
-   * @param {string} [mention.iconSrc] - The mention icon source
+   * @param {ContextWebsite} mention
    */
   addContextMention(mention) {
-    const hasMention = this.#contextWebsites.some(
-      site => site.url === mention.url
-    );
-    if (hasMention) {
+    const key = getContextMentionKey(mention);
+    if (
+      !key ||
+      this.#contextWebsites.some(site => getContextMentionKey(site) == key)
+    ) {
       return;
     }
 
-    if (this.#removedImplicitTabUrl == mention.url) {
+    if (mention.url && this.#removedImplicitTabUrl == mention.url) {
       this.#removedImplicitTabUrl = null;
       this.#contextWebsites = [mention, ...this.#contextWebsites];
     } else {
@@ -7453,19 +7571,22 @@ ${
   /**
    * Remove a context mention.
    *
-   * @param {string} url - The URL of the mention
+   * @param {string} urlOrGroupId - Tab URL or tab group id
    */
-  removeContextMention(url) {
+  removeContextMention(urlOrGroupId) {
     const originalLength = this.#contextWebsites.length;
-    this.#contextWebsites = this.#contextWebsites.filter(
-      site => site.url !== url
+    this.#contextWebsites = this.#contextWebsites.filter(site =>
+      site.type == CONTEXT_MENTION_TYPE.TAB_GROUP
+        ? site.groupId != urlOrGroupId
+        : site.url != urlOrGroupId
     );
 
     const isCurrentTab =
       this.#isSidebarMode &&
-      this.window.gBrowser.selectedTab.linkedBrowser.currentURI?.spec == url;
+      this.browserWindow.gBrowser.selectedTab.linkedBrowser.currentURI?.spec ==
+        urlOrGroupId;
     if (isCurrentTab) {
-      this.#removedImplicitTabUrl = url;
+      this.#removedImplicitTabUrl = urlOrGroupId;
     }
 
     if (this.#contextWebsites.length !== originalLength || isCurrentTab) {
@@ -7662,13 +7783,19 @@ class CopyCutController {
       let event = new UIEvent("input", {
         bubbles: true,
         cancelable: false,
-        view: urlbar.window,
+        view: window,
         detail: 0,
       });
       urlbar.inputField.dispatchEvent(event);
     }
 
-    lazy.ClipboardHelper.copyString(val);
+    lazy.ClipboardHelper.copyString(
+      val,
+      null,
+      urlbar.isPrivate
+        ? Ci.nsIClipboardHelper.Sensitive
+        : Ci.nsIClipboardHelper.NotSensitive
+    );
   }
 
   /**
@@ -7708,13 +7835,19 @@ class CopyCutController {
  *
  * Note: setEnginesFromBrowser must be invoked from the outside when the
  *       page provided engines list changes.
- *       refreshContextMenu must be invoked when the context menu is opened.
  */
 class AddSearchEngineHelper {
   /**
    * @type {UrlbarSearchOneOffs}
    */
   shortcutButtons;
+
+  /**
+   * The engines the page offers, empty until OpenSearchManager reports any.
+   *
+   * @type {object[]}
+   */
+  engines = [];
 
   /**
    * @param {SmartbarInput} input The parent SmartbarInput.
@@ -7761,11 +7894,13 @@ class AddSearchEngineHelper {
   }
 
   _createMenuitem(engine, index) {
-    let elt = this.input.document.createXULElement("menuitem");
+    let doc = this.input.ownerDocument;
+    let elt = doc.createXULElement("menuitem");
     elt.setAttribute("anonid", `add-engine-${index}`);
     elt.classList.add("menuitem-iconic");
     elt.classList.add("context-menu-add-engine");
-    this.input.document.l10n.setAttributes(elt, "search-one-offs-add-engine", {
+    elt.setAttribute("auto-accesskey", "digit");
+    doc.l10n.setAttributes(elt, "search-one-offs-add-engine", {
       engineName: engine.title,
     });
     elt.setAttribute("uri", engine.uri);
@@ -7779,45 +7914,61 @@ class AddSearchEngineHelper {
   }
 
   _createMenu(engine) {
-    let elt = this.input.document.createXULElement("menu");
+    let doc = this.input.ownerDocument;
+    let elt = doc.createXULElement("menu");
     elt.setAttribute("anonid", "add-engine-menu");
     elt.classList.add("menu-iconic");
     elt.classList.add("context-menu-add-engine");
-    this.input.document.l10n.setAttributes(
-      elt,
-      "search-one-offs-add-engine-menu"
-    );
+    doc.l10n.setAttributes(elt, "search-one-offs-add-engine-menu2");
     if (engine.icon) {
       elt.setAttribute("image", ChromeUtils.encodeURIForSrcset(engine.icon));
     }
-    let popup = this.input.document.createXULElement("menupopup");
+    let popup = doc.createXULElement("menupopup");
     elt.appendChild(popup);
     return elt;
   }
 
+  /**
+   * The items this helper has put in the context menu, after its separator.
+   *
+   * @type {Element[]}
+   */
+  #contextItems = [];
+
+  /**
+   * Creates the separator the engine items go after. The context menu is shared
+   * with other inputs, so it's owned as part of this input's item set rather
+   * than looked up in the menu.
+   *
+   * @returns {Element}
+   *   The separator.
+   */
+  createContextSeparator() {
+    this.contextSeparator =
+      this.input.ownerDocument.createXULElement("menuseparator");
+    this.contextSeparator.setAttribute("anonid", "add-engine-separator");
+    this.contextSeparator.classList.add("menuseparator-add-engine");
+    this.contextSeparator.collapsed = true;
+    return this.contextSeparator;
+  }
+
+  /**
+   * Rebuilds the engine items.
+   *
+   * @returns {Element[]}
+   *   The separator and the items, for the item set to claim.
+   */
   refreshContextMenu() {
     let engines = this.engines;
-    let contextMenu = this.input.querySelector("moz-input-box").menupopup;
-
-    // Certain operations, like customization, destroy and recreate widgets,
-    // so we cannot rely on cached elements.
-    if (!contextMenu.querySelector(".menuseparator-add-engine")) {
-      this.contextSeparator =
-        this.input.document.createXULElement("menuseparator");
-      this.contextSeparator.setAttribute("anonid", "add-engine-separator");
-      this.contextSeparator.classList.add("menuseparator-add-engine");
-      this.contextSeparator.collapsed = true;
-      contextMenu.appendChild(this.contextSeparator);
-    }
 
     this.contextSeparator.collapsed = !engines.length;
+    /** @type {Element} */
     let curElt = this.contextSeparator;
     // Remove the previous items, if any.
-    for (let elt = curElt.nextElementSibling; elt; ) {
-      let nextElementSibling = elt.nextElementSibling;
+    for (let elt of this.#contextItems) {
       elt.remove();
-      elt = nextElementSibling;
     }
+    this.#contextItems = [];
 
     // If the page provides too many engines, we only show a single menu entry
     // with engines in a submenu.
@@ -7827,6 +7978,7 @@ class AddSearchEngineHelper {
       // choice here.
       let elt = this._createMenu(engines[0]);
       this.contextSeparator.insertAdjacentElement("afterend", elt);
+      this.#contextItems.push(elt);
       curElt = elt.lastElementChild;
     }
 
@@ -7837,9 +7989,12 @@ class AddSearchEngineHelper {
         curElt.appendChild(elt);
       } else {
         curElt.insertAdjacentElement("afterend", elt);
+        this.#contextItems.push(elt);
       }
       curElt = elt;
     }
+
+    return [this.contextSeparator, ...this.#contextItems];
   }
 
   async _onCommand(event) {

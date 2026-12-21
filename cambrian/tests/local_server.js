@@ -42,7 +42,7 @@ function record(req, protocol) {
 
 function response(req, res, protocol) {
   const item = record(req, protocol);
-  res.setHeader("cache-control", "no-store");
+  res.setHeader("cache-control", req.url === "/cached" ? "private, max-age=300" : "no-store");
   if (req.url !== "/cors-deny") {
     res.setHeader("access-control-allow-origin", req.headers.origin || "*");
     res.setHeader("access-control-allow-credentials", "true");

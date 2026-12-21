@@ -10,7 +10,7 @@ import android.os.Bundle
 import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
-import mozilla.components.feature.ipprotection.IPProtectionFxaAuthFlow.Companion.INTENT_ON_COMPLETE
+import mozilla.components.feature.ipprotection.auth.fxa.IPProtectionFxaAuthFlow.Companion.INTENT_ON_COMPLETE
 import org.mozilla.fenix.HomeActivity
 import org.mozilla.fenix.ext.components
 
@@ -28,9 +28,9 @@ class AuthIntentReceiverActivity : Activity() {
             val intent = intent?.let { Intent(intent) } ?: Intent()
 
             if (components.settings.lastKnownMode.isPrivate) {
-                components.intentProcessors.privateCustomTabIntentProcessor.process(intent)
+                components.intentProcessors.privateAuthCustomTabIntentProcessor.process(intent)
             } else {
-                components.intentProcessors.customTabIntentProcessor.process(intent)
+                components.intentProcessors.authCustomTabIntentProcessor.process(intent)
             }
 
             intent.setClassName(applicationContext, AuthCustomTabActivity::class.java.name)

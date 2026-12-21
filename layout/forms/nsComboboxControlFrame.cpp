@@ -37,8 +37,7 @@ using namespace mozilla::gfx;
 
 nsComboboxControlFrame* NS_NewComboboxControlFrame(PresShell* aPresShell,
                                                    ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsComboboxControlFrame(aStyle, aPresShell->GetPresContext());
+  return new nsComboboxControlFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsComboboxControlFrame)
@@ -112,7 +111,7 @@ nscoord nsComboboxControlFrame::GetLongestOptionISize(
   auto textTransform = textStyle->mTextTransform.IsNone()
                            ? Nothing()
                            : Some(textStyle->mTextTransform);
-  nsAtom* language = StyleFont()->mLanguage;
+  nsAtom* language = StyleFont()->GetLangAtom();
   AutoTArray<bool, 50> charsToMergeArray;
   AutoTArray<bool, 50> deletedCharsArray;
   auto GetOptionSize = [&](uint32_t aIndex) -> nscoord {
@@ -281,8 +280,7 @@ void ComboboxLabelFrame::Reflow(nsPresContext* aPresContext,
 
 nsIFrame* NS_NewComboboxLabelFrame(PresShell* aPresShell,
                                    ComputedStyle* aStyle) {
-  return new (aPresShell)
-      ComboboxLabelFrame(aStyle, aPresShell->GetPresContext());
+  return new ComboboxLabelFrame(aStyle, aPresShell->GetPresContext());
 }
 
 void nsComboboxControlFrame::Destroy(DestroyContext& aContext) {

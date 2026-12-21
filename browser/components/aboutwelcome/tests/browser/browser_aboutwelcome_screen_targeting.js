@@ -28,6 +28,7 @@ const OS_WITH_WIN_PIN_PROMPT = {
 };
 const OS_MAC = { isMac: true, isWindows: false };
 const OS_WINDOWS_ONE_CLICK_DEFAULT = { isMac: false, isWindows: true };
+const OS_LINUX = { isLinux: true, isMac: false, isWindows: false };
 
 function makeSplashScreen() {
   const message = OnboardingMessageProvider.getPreonboardingMessages().find(
@@ -129,7 +130,7 @@ add_task(async function test_aboutwelcome_mr_template_easy_setup_default() {
   const sandbox = sinon.createSandbox();
   await pushPrefs(["browser.shell.checkDefaultBrowser", true]);
   sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
-  sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+  sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
   sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_WITHOUT_PIN_PROMPT);
 
   await clearHistoryAndBookmarks();
@@ -156,7 +157,7 @@ add_task(async function test_aboutwelcome_mr_template_easy_setup_needs_pin() {
   const sandbox = sinon.createSandbox();
   await pushPrefs(["browser.shell.checkDefaultBrowser", true]);
   sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
-  sandbox.stub(ShellService, "isDefaultBrowser").returns(true);
+  sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(true);
   sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_WITHOUT_PIN_PROMPT);
 
   await clearHistoryAndBookmarks();
@@ -193,7 +194,7 @@ add_task(
       ["browser.bypassAutoTriggerActions", false]
     );
     sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
-    sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
     sandbox.stub(ShellService, "isOneClickSetDefaultEnabled").returns(true);
     sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_WITH_WIN_PIN_PROMPT);
 
@@ -226,7 +227,7 @@ add_task(
     await pushPrefs(["browser.shell.checkDefaultBrowser", true]);
     sandbox.stub(ShellService, "doesAppNeedPin").returns(false);
     sandbox.stub(ShellService, "doesAppNeedStartMenuPin").returns(false);
-    sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
     sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_WITHOUT_PIN_PROMPT);
 
     await clearHistoryAndBookmarks();
@@ -262,7 +263,7 @@ add_task(
       ["browser.bypassAutoTriggerActions", false]
     );
     sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
-    sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
     sandbox.stub(ShellService, "isOneClickSetDefaultEnabled").returns(false);
     sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_MAC);
 
@@ -301,7 +302,7 @@ add_task(
       ["browser.bypassAutoTriggerActions", false]
     );
     sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
-    sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
     sandbox.stub(ShellService, "isOneClickSetDefaultEnabled").returns(true);
     sandbox
       .stub(ClientEnvironmentBase, "os")
@@ -341,7 +342,7 @@ add_task(
       ["browser.bypassAutoTriggerActions", false]
     );
     sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
-    sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
     sandbox.stub(ShellService, "isOneClickSetDefaultEnabled").returns(false);
     sandbox
       .stub(ClientEnvironmentBase, "os")
@@ -382,7 +383,7 @@ add_task(
     );
     sandbox.stub(ShellService, "doesAppNeedPin").returns(false);
     sandbox.stub(ShellService, "doesAppNeedStartMenuPin").returns(false);
-    sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
     sandbox.stub(ShellService, "isOneClickSetDefaultEnabled").returns(false);
     sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_MAC);
 
@@ -420,7 +421,7 @@ add_task(
       ["browser.bypassAutoTriggerActions", true]
     );
     sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
-    sandbox.stub(ShellService, "isDefaultBrowser").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(false);
     sandbox.stub(ShellService, "isOneClickSetDefaultEnabled").returns(false);
     sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_MAC);
 
@@ -435,6 +436,92 @@ add_task(
       ["main.AW_EASY_SETUP", "#checkbox-1", "#checkbox-2"],
       //Unexpected selectors:
       []
+    );
+
+    await cleanup();
+    await popPrefs();
+    sandbox.restore();
+  }
+);
+
+/**
+ * Test MR template restore-from-backup CTA - Browser is not pinned but is on
+ * Windows, where the OS-level prompt handles pinning, and is already the
+ * default browser, so AW_EASY_SETUP has no checkbox left to offer and is
+ * skipped. The restore-from-backup CTA it normally includes should fall
+ * through to AW_IMPORT_SETTINGS_EMBEDDED so it stays reachable in the flow.
+ */
+add_task(
+  async function test_aboutwelcome_mr_template_restore_cta_when_easy_setup_skipped() {
+    const sandbox = sinon.createSandbox();
+    await pushPrefs(
+      ["browser.shell.checkDefaultBrowser", true],
+      ["browser.bypassAutoTriggerActions", false],
+      ["browser.backup.restore.enabled", true]
+    );
+    sandbox.stub(ShellService, "doesAppNeedPin").returns(true);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(true);
+    sandbox.stub(ShellService, "isOneClickSetDefaultEnabled").returns(true);
+    sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_WITH_WIN_PIN_PROMPT);
+    sandbox
+      .stub(ASRouterTargeting.Environment, "backupRestoreEnabled")
+      .get(() => true);
+    // Keep the AW_BACKUP_RESTORE_EMBEDDED_* screens out of the flow
+    sandbox
+      .stub(ASRouterTargeting.Environment, "backupsInfo")
+      .get(() => Promise.resolve({ found: false }));
+
+    await clearHistoryAndBookmarks();
+
+    const { browser, cleanup } = await openMRAboutWelcome();
+
+    await test_screen_content(
+      browser,
+      "renders the restore from backup CTA on the import screen when easy setup is skipped",
+      //Expected selectors:
+      [
+        "main.AW_IMPORT_SETTINGS_EMBEDDED",
+        "button[data-l10n-id='restore-from-backup-secondary-top-button']",
+      ],
+      //Unexpected selectors:
+      ["main.AW_EASY_SETUP"]
+    );
+
+    await cleanup();
+    await popPrefs();
+    sandbox.restore();
+  }
+);
+
+/**
+ * Test MR template import screen on Linux - the embedded migration wizard is
+ * enabled, but the import screen is skipped there. Browser is pinned and
+ * already the default, so AW_EASY_SETUP is skipped too and the flow should
+ * start on a later screen.
+ */
+add_task(
+  async function test_aboutwelcome_mr_template_import_skipped_on_linux() {
+    const sandbox = sinon.createSandbox();
+    await pushPrefs(
+      ["browser.shell.checkDefaultBrowser", true],
+      ["browser.migrate.content-modal.about-welcome-behavior", "embedded"]
+    );
+    sandbox.stub(ShellService, "doesAppNeedPin").returns(false);
+    sandbox.stub(ShellService, "doesAppNeedStartMenuPin").returns(false);
+    sandbox.stub(ShellService, "isDefaultBrowserAsync").resolves(true);
+    sandbox.stub(ClientEnvironmentBase, "os").get(() => OS_LINUX);
+
+    await clearHistoryAndBookmarks();
+
+    const { browser, cleanup } = await openMRAboutWelcome();
+
+    await test_screen_content(
+      browser,
+      "does not render the import screen on Linux",
+      //Expected selectors:
+      ["main.screen"],
+      //Unexpected selectors:
+      ["main.AW_EASY_SETUP", "main.AW_IMPORT_SETTINGS_EMBEDDED"]
     );
 
     await cleanup();

@@ -13,14 +13,15 @@ use std::{
     time::Instant,
 };
 
-use neqo_common::{Buffer, Encoder, Header, MessageType, qdebug, qtrace, to_u64};
+use neqo_common::{Buffer, Encoder, Header, MessageType, to_u64};
 use neqo_qpack as qpack;
 use neqo_transport::{Connection, StreamId};
+use tracing::{debug, trace};
 
 use crate::{
     BufferedStream, CloseType, Error, Http3StreamInfo, Http3StreamType, HttpSendStream, Res,
     SendStream, SendStreamEvents, Stream,
-    frames::HFrame,
+    frames::{HFrame, HFrameType},
     headers_checks::{headers_valid, is_interim, trailers_valid},
 };
 
@@ -61,15 +62,15 @@ impl MessageState {
     fn new_headers(&mut self, headers: &[Header], message_type: MessageType) -> Res<()> {
         match &self {
             Self::WaitingForHeaders => {
-                // This is only a debug assertion because we expect that application will
-                // do the right thing here and performing the check costs.
-                debug_assert!(headers_valid(headers, message_type).is_ok());
                 match message_type {
                     MessageType::Request => {
-                        *self = Self::WaitingForData;
+                        *self = Self::WaitingForData; // Validated by `RequestDescription::new`.
                     }
                     MessageType::Response => {
-                        if !is_interim(headers)? {
+                        let interim = headers_valid(headers, message_type)
+                            .and_then(|()| is_interim(headers))
+                            .map_err(|_| Error::InvalidInput)?;
+                        if !interim {
                             *self = Self::WaitingForData;
                         }
                     }
@@ -127,7 +128,7 @@ impl SendMessage {
         encoder: Rc<RefCell<qpack::Encoder>>,
         conn_events: Box<dyn SendStreamEvents>,
     ) -> Self {
-        qdebug!("Create a request stream_id={stream_id}");
+        debug!("Create a request stream_id={stream_id}");
         Self {
             state: MessageState::WaitingForHeaders,
             stream_info: Http3StreamInfo::new(stream_id, Http3StreamType::Http),
@@ -137,6 +138,16 @@ impl SendMessage {
             encoder,
             conn_events,
         }
+    }
+
+    /// Bytes a `DATA` frame carrying `payload_len` payload bytes takes on the
+    /// stream: the frame's type and length varints plus the payload. Mirrors
+    /// what [`Self::send_data_atomic`] writes.
+    #[must_use]
+    pub(crate) fn data_frame_len(payload_len: usize) -> usize {
+        Encoder::varint_len(u64::from(HFrameType::DATA))
+            + Encoder::varint_len(to_u64(payload_len))
+            + payload_len
     }
 
     /// # Errors
@@ -150,7 +161,7 @@ impl SendMessage {
         conn: &mut Connection,
         stream_id: StreamId,
     ) {
-        qdebug!("Encoding headers");
+        debug!("Encoding headers");
         let header_block = qpack_encoder.encode_header_block(conn, headers, stream_id);
         let hframe = HFrame::Headers {
             header_block: header_block.to_vec(),
@@ -158,8 +169,8 @@ impl SendMessage {
         hframe.encode(encoder);
     }
 
-    fn stream_id(&self) -> StreamId {
-        Option::<StreamId>::from(&self.stream).expect("stream has ID")
+    const fn stream_id(&self) -> StreamId {
+        self.stream_info.stream_id()
     }
 }
 
@@ -170,7 +181,7 @@ impl Stream for SendMessage {
 }
 impl SendStream for SendMessage {
     fn send_data(&mut self, conn: &mut Connection, buf: &[u8], now: Instant) -> Res<usize> {
-        qtrace!("[{self}] send_body: len={}", buf.len());
+        trace!("[{self}] send_body: len={}", buf.len());
 
         self.state.new_data()?;
 
@@ -178,9 +189,7 @@ impl SendStream for SendMessage {
         if self.has_data_to_send() {
             return Ok(0);
         }
-        let available = conn
-            .stream_avail_send_space(self.stream_id())
-            .map_err(|e| Error::map_stream_send_errors(&e.into()))?;
+        let available = conn.stream_avail_send_space(self.stream_id())?;
         if available < MIN_DATA_FRAME_SIZE {
             // Setting this once, instead of every time the available send space
             // is exhausted, would suffice. That said, function call should be
@@ -204,21 +213,17 @@ impl SendStream for SendMessage {
             min(buf.len(), available - 9)
         };
 
-        qdebug!("[{self}] send_request_body: available={available} to_send={to_send}");
+        debug!("[{self}] send_request_body: available={available} to_send={to_send}");
 
         let data_frame = HFrame::Data {
             len: to_u64(to_send),
         };
         let sent_fh = self
             .stream
-            .send_atomic_with(conn, |e| data_frame.encode(e), now)
-            .map_err(|e| Error::map_stream_send_errors(&e))?;
+            .send_atomic_with(conn, |e| data_frame.encode(e), now)?;
         debug_assert!(sent_fh);
 
-        let sent = self
-            .stream
-            .send_atomic(conn, &buf[..to_send], now)
-            .map_err(|e| Error::map_stream_send_errors(&e))?;
+        let sent = self.stream.send_atomic(conn, &buf[..to_send], now)?;
         debug_assert!(sent);
         Ok(to_send)
     }
@@ -238,23 +243,18 @@ impl SendStream for SendMessage {
 
     /// # Errors
     ///
-    /// `InternalError` if an unexpected error occurred.
-    /// `InvalidStreamId` if the stream does not exist,
-    /// `AlreadyClosed` if the stream has already been closed.
     /// `TransportStreamDoesNotExist` if the transport stream does not exist (this may happen if
     /// `process_output` has not been called when needed, and HTTP3 layer has not picked up the
     /// info that the stream has been closed.)
+    /// `InvalidInput` if the underlying transport call rejects the data.
     fn send(&mut self, conn: &mut Connection, now: Instant) -> Res<()> {
-        let sent = Error::map_error(self.stream.send_buffer(conn, now), Error::HttpInternal(5))?;
+        let sent = self.stream.send_buffer(conn, now)?;
 
-        qtrace!("[{self}] {sent} bytes sent");
+        trace!("[{self}] {sent} bytes sent");
         if !self.has_data_to_send() {
             if self.state.done() {
-                Error::map_error(
-                    conn.stream_close_send(self.stream_id()),
-                    Error::HttpInternal(6),
-                )?;
-                qtrace!("[{self}] done sending request");
+                conn.stream_close_send(self.stream_id())?;
+                trace!("[{self}] done sending request");
             } else {
                 // DataWritable is just a signal for an application to try to write more data,
                 // if writing fails it is fine. Therefore we do not need to properly check
@@ -270,7 +270,7 @@ impl SendStream for SendMessage {
         // the commitment would fall short, so fail rather than silently under-commit.
         self.stream.send_buffer(conn, now)?;
         if self.has_data_to_send() {
-            qdebug!("buffered data at neqo-http3 layer, failing to commit");
+            debug!("buffered data at neqo-http3 layer, failing to commit");
             return Err(Error::FlowControlLimit);
         }
         conn.stream_commit(self.stream_id())?;
@@ -335,5 +335,55 @@ impl HttpSendStream for SendMessage {
 impl Display for SendMessage {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "SendMessage {}", self.stream_id())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use neqo_transport::StreamType;
+    use test_fixture::{connect, now};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct NoopEvents;
+    impl SendStreamEvents for NoopEvents {}
+
+    /// Regression test for <https://bugzilla.mozilla.org/show_bug.cgi?id=2071513>.
+    #[test]
+    fn send_after_transport_reset_is_an_error_not_a_panic() {
+        let (mut client, _server) = connect();
+        let stream_id = client.stream_create(StreamType::BiDi).unwrap();
+
+        let encoder = Rc::new(RefCell::new(qpack::Encoder::new(
+            &qpack::Settings::default(),
+            true,
+        )));
+        let mut msg = SendMessage::new(
+            MessageType::Request,
+            Http3StreamType::Http,
+            stream_id,
+            encoder,
+            Box::new(NoopEvents),
+        );
+        msg.send_headers(
+            &[
+                Header::new(":method", "GET"),
+                Header::new(":scheme", "https"),
+                Header::new(":authority", "something.com"),
+                Header::new(":path", "/"),
+            ],
+            &mut client,
+        )
+        .unwrap();
+
+        client.stream_reset_send(stream_id, 0).unwrap();
+
+        assert!(matches!(
+            msg.send(&mut client, now()),
+            Err(Error::TransportStreamDoesNotExist)
+        ));
+        assert!(client.state().connected());
     }
 }

@@ -12,6 +12,7 @@
 
 #include "MainThreadUtils.h"
 #include "mozilla/AspectRatio.h"
+#include "mozilla/Atomics.h"
 #include "mozilla/EndianUtils.h"
 #include "mozilla/IntegerRange.h"
 #include "mozilla/SVGContentUtils.h"
@@ -209,17 +210,9 @@ inline bool StyleArcInner<T>::DecrementRef() {
   if (count.load(std::memory_order_relaxed) == kStaticRefcount) {
     return false;
   }
-  if (count.fetch_sub(1, std::memory_order_release) != 1) {
+  if (AtomicRefCountDecrement(count) != 0) {
     return false;
   }
-#ifdef MOZ_TSAN
-  // TSan doesn't understand std::atomic_thread_fence, so in order
-  // to avoid a false positive for every time a refcounted object
-  // is deleted, we replace the fence with an atomic operation.
-  count.load(std::memory_order_acquire);
-#else
-  std::atomic_thread_fence(std::memory_order_acquire);
-#endif
   MOZ_LOG_DTOR(this, "ServoArc", 8);
   return true;
 }
@@ -483,6 +476,9 @@ inline StyleLoadData& StyleComputedUrl::MutLoadData() const {
 }
 inline StyleCorsMode StyleComputedUrl::CorsMode() const {
   return _0._0->cors_mode;
+}
+inline StyleUrlInitiator StyleComputedUrl::Initiator() const {
+  return _0._0->initiator;
 }
 inline nsIURI* StyleComputedUrl::GetURI() const { return _0.GetURI(); }
 
@@ -1372,26 +1368,19 @@ StyleCommandEndPoint<StylePosition, LengthPercentage>::ToGfxPoint(
 }
 
 template <>
-inline gfx::Coord StyleAxisEndPoint<StyleCSSFloat>::ToGfxCoord(
+inline gfx::Coord StyleAxisEndPoint<StyleCSSFloat, StyleCSSFloat>::ToGfxCoord(
     const StyleCSSFloat* aBasis) const {
-  if (IsToPosition()) {
-    const auto pos = AsToPosition();
-    MOZ_ASSERT(pos.IsLengthPercent());
-    return gfx::Coord(pos.AsLengthPercent());
-  }
-  return gfx::Coord(AsByCoordinate());
+  return gfx::Coord(IsToPosition() ? AsToPosition() : AsByCoordinate());
 }
 
 template <>
-inline gfx::Coord StyleAxisEndPoint<LengthPercentage>::ToGfxCoord(
+inline gfx::Coord
+StyleAxisEndPoint<LengthPercentage, LengthPercentage>::ToGfxCoord(
     const StyleCSSFloat* aBasis) const {
   MOZ_ASSERT(aBasis);
-  if (IsToPosition()) {
-    const auto pos = AsToPosition();
-    MOZ_ASSERT(pos.IsLengthPercent());
-    return gfx::Coord(pos.AsLengthPercent().ResolveToCSSPixels(*aBasis));
-  }
-  return gfx::Coord(AsByCoordinate().ResolveToCSSPixels(*aBasis));
+  return gfx::Coord(IsToPosition()
+                        ? AsToPosition().ResolveToCSSPixels(*aBasis)
+                        : AsByCoordinate().ResolveToCSSPixels(*aBasis));
 }
 
 template <>
@@ -1598,6 +1587,16 @@ inline bool StyleNumericType::MatchesNumber() const {
 inline bool StyleNumericType::operator==(const StyleNumericType& aOther) const {
   return ArrayEqual(exponents, aOther.exponents) &&
          percent_hint == aOther.percent_hint;
+}
+
+inline bool BackgroundClipIncludesText(StyleBackgroundClip aClip) {
+  return aClip == StyleBackgroundClip::Text ||
+         aClip == StyleBackgroundClip::BorderAreaText;
+}
+
+inline bool BackgroundClipIncludesBorderArea(StyleBackgroundClip aClip) {
+  return aClip == StyleBackgroundClip::BorderArea ||
+         aClip == StyleBackgroundClip::BorderAreaText;
 }
 
 }  // namespace mozilla

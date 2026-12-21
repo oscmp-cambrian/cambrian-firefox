@@ -6,7 +6,6 @@
 
 #include "mozilla/BinarySearch.h"
 #include "mozilla/CheckedInt.h"
-#include "mozilla/MemoryReporting.h"
 #include "mozilla/ScopeExit.h"
 
 #include <algorithm>
@@ -31,6 +30,7 @@
 #include "vm/Interpreter.h"
 
 #include "debugger/DebugAPI-inl.h"
+#include "gc/BufferAllocator-inl.h"
 #include "gc/GC-inl.h"
 #include "gc/WeakMap-inl.h"
 #include "jit/JitHints-inl.h"
@@ -62,11 +62,13 @@ static bool CheckFrame(InterpreterFrame* fp) {
     return false;
   }
 
-  if (fp->isFunctionFrame() && TooManyActualArguments(fp->numActualArgs())) {
-    // Fall back to the interpreter to avoid running out of stack space.
-    JitSpew(JitSpew_BaselineAbort, "Too many arguments (%u)",
-            fp->numActualArgs());
-    return false;
+  if (fp->isFunctionFrame()) {
+    uint32_t pushedArgs = std::max(fp->numActualArgs(), fp->numFormalArgs());
+    if (TooManyActualArguments(pushedArgs)) {
+      // Fall back to the interpreter to avoid running out of stack space.
+      JitSpew(JitSpew_BaselineAbort, "Too many arguments (%u)", pushedArgs);
+      return false;
+    }
   }
 
   return true;
@@ -162,8 +164,7 @@ static JitExecStatus EnterBaseline(JSContext* cx, EnterJitData& data) {
   // Release temporary buffer used for OSR into Ion.
   cx->runtime()->jitRuntime()->freeIonOsrTempData();
 
-  MOZ_ASSERT_IF(data.result.isMagic(), data.result.isMagic(JS_ION_ERROR));
-  return data.result.isMagic() ? JitExec_Error : JitExec_Ok;
+  return data.result.isMagic(JS_ION_ERROR) ? JitExec_Error : JitExec_Ok;
 }
 
 JitExecStatus jit::EnterBaselineInterpreterAtBranch(JSContext* cx,
@@ -280,7 +281,7 @@ static bool DispatchOffThreadBaselineCompile(JSContext* cx,
 // Either through stencil instantiation where we perform eager baseline
 // compilations speculatively based on Jit Hints, or on demand through the JIT.
 static bool DispatchOffThreadBaselineBatchImpl(JSContext* cx, bool isEager) {
-  BaselineCompileQueue& queue = cx->realm()->baselineCompileQueue();
+  BaselineCompileQueue& queue = cx->realm()->jitRealm().baselineCompileQueue();
   MOZ_ASSERT(queue.numQueued() > 0);
 
   // We maintain the invariant that there's always room to push an entry into
@@ -354,7 +355,8 @@ static bool DispatchOffThreadBaselineBatchImpl(JSContext* cx, bool isEager) {
 
     auto* offThreadSnapshot = alloc->new_<OffThreadBaselineSnapshot>(
         script, globalLexical, globalThis, baseWarmUpThreshold,
-        isIonCompileable, compileDebugInstrumentation);
+        isIonCompileable, compileDebugInstrumentation,
+        /* compileDebugModeOSRResumeTargets = */ false);
     if (!offThreadSnapshot) {
       ReportOutOfMemory(cx);
       return false;
@@ -408,6 +410,8 @@ MethodStatus jit::BaselineCompile(JSContext* cx, JSScript* script,
   bool compileDebugInstrumentation =
       script->isDebuggee() ||
       options.hasFlag(BaselineOption::ForceDebugInstrumentation);
+  bool compileDebugModeOSRResumeTargets =
+      options.hasFlag(BaselineOption::CompileDebugModeOSRResumeTargets);
   bool forceMainThread =
       compileDebugInstrumentation ||
       options.hasFlag(BaselineOption::ForceMainThreadCompilation);
@@ -430,9 +434,9 @@ MethodStatus jit::BaselineCompile(JSContext* cx, JSScript* script,
       OptimizationInfo::baseWarmUpThresholdForScript(cx, script);
   bool isIonCompileable = IsIonEnabled(cx) && CanIonCompileScript(cx, script);
 
-  BaselineSnapshot snapshot(script, globalLexical, globalThis,
-                            baseWarmUpThreshold, isIonCompileable,
-                            compileDebugInstrumentation);
+  BaselineSnapshot snapshot(
+      script, globalLexical, globalThis, baseWarmUpThreshold, isIonCompileable,
+      compileDebugInstrumentation, compileDebugModeOSRResumeTargets);
 
   if (BaselineCompileTask::OffThreadBaselineCompilationAvailable(cx, script) &&
       !forceMainThread) {
@@ -447,7 +451,7 @@ MethodStatus jit::BaselineCompile(JSContext* cx, JSScript* script,
 
   mozilla::Maybe<JSAutoNullableRealm> ar;
   if (IsRealmIndependentBaselineCode(script)) {
-    // realm-independent scripts should not have a realm set
+    // Realm-independent scripts should not have a realm set.
     ar.emplace(cx, nullptr);
   }
   StackMacroAssembler masm(cx, temp);
@@ -582,41 +586,6 @@ bool jit::CanBaselineCompileScript(JSContext* cx, JSScript* script) {
   return true;
 }
 
-static bool MaybeCreateBaselineInterpreterEntryScript(JSContext* cx,
-                                                      JSScript* script) {
-  MOZ_ASSERT(script->hasJitScript());
-
-  Zone* zone = script->zone();
-  EntryTrampolineMap* map =
-      zone->jitZone()->getOrCreateInterpreterEntryMap(zone);
-  if (!map) {
-    return false;
-  }
-
-  JitRuntime* jitRuntime = cx->runtime()->jitRuntime();
-  if (script->jitCodeRaw() != jitRuntime->baselineInterpreter().codeRaw()) {
-    // script already has an updated interpreter trampoline.
-#ifdef DEBUG
-    auto ptr = map->lookup(script);
-    MOZ_ASSERT(ptr);
-    MOZ_ASSERT(ptr->value()->raw() == script->jitCodeRaw());
-#endif
-    return true;
-  }
-
-  auto ptr = map->lookupForAdd(script);
-  if (!ptr) {
-    Rooted<JitCode*> code(
-        cx, jitRuntime->generateEntryTrampolineForScript(cx, script));
-    if (!code || !map->relookupOrAdd(ptr, script, code)) {
-      return false;
-    }
-  }
-
-  script->updateJitCodeRaw(cx->runtime());
-  return true;
-}
-
 static MethodStatus CanEnterBaselineInterpreter(JSContext* cx,
                                                 JSScript* script) {
   MOZ_ASSERT(IsBaselineInterpreterEnabled());
@@ -644,12 +613,12 @@ static MethodStatus CanEnterBaselineInterpreter(JSContext* cx,
     return Method_Error;
   }
 
-  if (JitOptions.emitInterpreterEntryTrampoline) {
-    if (!MaybeCreateBaselineInterpreterEntryScript(cx, script)) {
-      ReportOutOfMemory(cx);
-      return Method_Error;
-    }
+  if (!JitOptions.disableJitHints &&
+      cx->runtime()->jitRuntime()->hasJitHintsMap()) {
+    JitHintsMap* jitHints = cx->runtime()->jitRuntime()->getJitHintsMap();
+    jitHints->setEagerBaselineInterpreterHint(script);
   }
+
   return Method_Compiled;
 }
 
@@ -764,6 +733,27 @@ void BaselineCompileQueue::trace(JSTracer* trc) {
   }
 }
 
+JSScript* BaselineCompileQueue::pop() {
+  // To keep our invariants simple, we pop from the end of the queue.
+  MOZ_ASSERT(!isEmpty());
+  assertInvariants();
+  numQueued_--;
+  JSScript* result = queue_[numQueued_];
+  queue_[numQueued_] = nullptr;
+  assertInvariants();
+  return result;
+}
+
+bool BaselineCompileQueue::enqueue(JSScript* script) {
+  if (numQueued_ >= JitOptions.baselineQueueCapacity) {
+    return false;  // Queue is full
+  }
+  queue_[numQueued_] = script;
+  numQueued_++;
+  assertInvariants();
+  return true;
+}
+
 void BaselineCompileQueue::remove(JSScript* script) {
   assertInvariants();
   for (uint32_t i = 0; i < numQueued_; i++) {
@@ -776,13 +766,11 @@ void BaselineCompileQueue::remove(JSScript* script) {
   assertInvariants();
 }
 
-BaselineScript* BaselineScript::New(JSContext* cx,
-                                    uint32_t warmUpCheckPrologueOffset,
-                                    uint32_t profilerEnterToggleOffset,
-                                    uint32_t profilerExitToggleOffset,
-                                    size_t retAddrEntries, size_t osrEntries,
-                                    size_t debugTrapEntries,
-                                    size_t resumeEntries) {
+BaselineScript* BaselineScript::New(
+    JSContext* cx, uint32_t warmUpCheckPrologueOffset,
+    uint32_t profilerEnterToggleOffset, uint32_t profilerExitToggleOffset,
+    uint32_t debugModeOSREpilogueOffset, size_t retAddrEntries,
+    size_t osrEntries, size_t debugTrapEntries, size_t resumeEntries) {
   // Compute size including trailing arrays.
   CheckedInt<Offset> size = sizeof(BaselineScript);
   size += CheckedInt<Offset>(resumeEntries) * sizeof(uintptr_t);
@@ -795,15 +783,17 @@ BaselineScript* BaselineScript::New(JSContext* cx,
     return nullptr;
   }
 
-  // Allocate contiguous raw buffer.
-  void* raw = cx->pod_malloc<uint8_t>(size.value());
-  MOZ_ASSERT(uintptr_t(raw) % alignof(BaselineScript) == 0);
+  // Allocate contiguous buffer from the buffer allocator.
+  JS::Zone* zone = cx->zone();
+  void* raw = gc::AllocBuffer(zone, size.value(), /* nurseryOwned = */ false);
   if (!raw) {
+    ReportOutOfMemory(cx);
     return nullptr;
   }
+  MOZ_ASSERT(uintptr_t(raw) % alignof(BaselineScript) == 0);
   BaselineScript* script = new (raw)
       BaselineScript(warmUpCheckPrologueOffset, profilerEnterToggleOffset,
-                     profilerExitToggleOffset);
+                     profilerExitToggleOffset, debugModeOSREpilogueOffset);
 
   Offset cursor = sizeof(BaselineScript);
 
@@ -835,9 +825,9 @@ BaselineScript* BaselineScript::New(JSContext* cx,
 BaselineScript* BaselineScript::Copy(JSContext* cx, BaselineScript* bs) {
   BaselineScript* script = jit::BaselineScript::New(
       cx, bs->warmUpCheckPrologueOffset_, bs->profilerEnterToggleOffset_,
-      bs->profilerExitToggleOffset_, bs->retAddrEntries().size(),
-      bs->osrEntries().size(), bs->debugTrapEntries().size(),
-      bs->resumeEntryList().size());
+      bs->profilerExitToggleOffset_, bs->debugModeOSREpilogueOffset_,
+      bs->retAddrEntries().size(), bs->osrEntries().size(),
+      bs->debugTrapEntries().size(), bs->resumeEntryList().size());
   if (!script) {
     return nullptr;
   }
@@ -864,6 +854,8 @@ BaselineScript* BaselineScript::Copy(JSContext* cx, BaselineScript* bs) {
              bs->profilerEnterToggleOffset_);
   MOZ_ASSERT(script->profilerExitToggleOffset_ ==
              bs->profilerExitToggleOffset_);
+  MOZ_ASSERT(script->debugModeOSREpilogueOffset_ ==
+             bs->debugModeOSREpilogueOffset_);
   MOZ_ASSERT(script->resumeEntriesOffset_ == bs->resumeEntriesOffset_);
   MOZ_ASSERT(script->retAddrEntriesOffset_ == bs->retAddrEntriesOffset_);
   MOZ_ASSERT(script->osrEntriesOffset_ == bs->osrEntriesOffset_);
@@ -877,20 +869,28 @@ void BaselineScript::trace(JSTracer* trc) {
   TraceEdge(trc, &method_, "baseline-method");
 }
 
-void BaselineScript::Destroy(JS::GCContext* gcx, BaselineScript* script) {
+void BaselineScript::addSizeOfIncludingThis(JS::Zone* zone,
+                                            size_t* data) const {
+  *data += gc::GetAllocSize(zone, this);
+}
+
+void BaselineScript::Destroy(JS::Zone* zone, BaselineScript* script) {
   MOZ_ASSERT(!script->hasPendingIonCompileTask());
+  MOZ_ASSERT(!CurrentThreadIsGCSweeping() && !CurrentThreadIsGCFinalizing());
 
   // Trigger write barrier since we are destroying this outside GC.
   script->method_ = nullptr;
 
-  // This allocation is tracked by JSScript::setBaselineScriptImpl.
-  gcx->deleteUntracked(script);
+  // This calls the destructor to run assertions in field destructors. This
+  // doesn't happen when the baseline script is reclaimed by GC.
+  gc::DeleteBuffer(zone, script);
 }
 
-void JS::DeletePolicy<js::jit::BaselineScript>::operator()(
-    const js::jit::BaselineScript* script) {
-  BaselineScript::Destroy(rt_->gcContext(),
-                          const_cast<BaselineScript*>(script));
+void JS::GCPolicy<js::jit::BaselineScript*>::trace(
+    JSTracer* trc, js::jit::BaselineScript** thingp, const char* name) {
+  // Used to trace the JSRuntime::selfHostJitCache map.
+  TraceBufferRoot(trc, thingp, name);
+  (*thingp)->trace(trc);
 }
 
 const RetAddrEntry& BaselineScript::retAddrEntryFromReturnOffset(
@@ -1281,14 +1281,20 @@ void jit::FinishDiscardBaselineScript(JS::GCContext* gcx, JSScript* script) {
 
   BaselineScript* baseline =
       script->jitScript()->clearBaselineScript(gcx, script);
-  BaselineScript::Destroy(gcx, baseline);
+  MOZ_ASSERT(!baseline->hasPendingIonCompileTask());
+
+  if (gcx->isPreparing()) {
+    // We're discarding JIT code at the start of GC. The BaselineScript will be
+    // collected automatically.
+    return;
+  }
+
+  BaselineScript::Destroy(script->zone(), baseline);
 }
 
-void jit::AddSizeOfBaselineData(JSScript* script,
-                                mozilla::MallocSizeOf mallocSizeOf,
-                                size_t* data) {
+void jit::AddSizeOfBaselineData(JSScript* script, size_t* data) {
   if (script->hasBaselineScript()) {
-    script->baselineScript()->addSizeOfIncludingThis(mallocSizeOf, data);
+    script->baselineScript()->addSizeOfIncludingThis(script->zone(), data);
   }
 }
 
@@ -1353,7 +1359,7 @@ void BaselineInterpreter::init(
     uint32_t profilerExitToggleOffset, uint32_t debugTrapHandlerOffset,
     CodeOffsetVector&& debugInstrumentationOffsets,
     CodeOffsetVector&& debugTrapOffsets, CodeOffsetVector&& codeCoverageOffsets,
-    ICReturnOffsetVector&& icReturnOffsets,
+    ICBailoutStubOffsetVector&& icBailoutStubOffsets,
     const CallVMOffsets& callVMOffsets) {
   code_ = code;
   interpretOpOffset_ = interpretOpOffset;
@@ -1366,12 +1372,12 @@ void BaselineInterpreter::init(
   debugInstrumentationOffsets_ = std::move(debugInstrumentationOffsets);
   debugTrapOffsets_ = std::move(debugTrapOffsets);
   codeCoverageOffsets_ = std::move(codeCoverageOffsets);
-  icReturnOffsets_ = std::move(icReturnOffsets);
+  icBailoutStubOffsets_ = std::move(icBailoutStubOffsets);
   callVMOffsets_ = callVMOffsets;
 }
 
-uint8_t* BaselineInterpreter::retAddrForIC(JSOp op) const {
-  for (const ICReturnOffset& entry : icReturnOffsets_) {
+uint8_t* BaselineInterpreter::bailoutStubAddrForIC(JSOp op) const {
+  for (const ICBailoutStubOffset& entry : icBailoutStubOffsets_) {
     if (entry.op == op) {
       return codeAtOffset(entry.offset);
     }

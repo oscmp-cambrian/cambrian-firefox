@@ -70,7 +70,7 @@ class NimbusMessagingSurveyTest {
             )
 
         // Remove some homescreen features not needed for testing
-        FxNimbus.features.homescreen.withInitializer { _, _ ->
+        FxNimbus.features.homescreen.withInitializer { _ ->
             // These are FML generated objects and enums
             Homescreen(
                 sectionsEnabled =
@@ -78,8 +78,6 @@ class NimbusMessagingSurveyTest {
                         HomeScreenSection.JUMP_BACK_IN to false,
                         HomeScreenSection.POCKET to false,
                         HomeScreenSection.POCKET_SPONSORED_STORIES to false,
-                        HomeScreenSection.RECENT_EXPLORATIONS to false,
-                        HomeScreenSection.BOOKMARKS to false,
                         HomeScreenSection.TOP_SITES to false,
                     )
             )

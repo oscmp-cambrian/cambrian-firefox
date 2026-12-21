@@ -236,6 +236,8 @@ const DEFAULT_IMPRESSION = {
   is_shopping_page: "false",
   shopping_tab_displayed: "false",
   has_ai_summary: "false",
+  prescan: "none_found",
+  scan: "complete",
 };
 
 /**
@@ -255,14 +257,16 @@ function assertSERPTelemetry(expectedEvents) {
   expectedEvents = structuredClone(expectedEvents);
 
   for (let expectedEvent of expectedEvents) {
-    if (expectedEvent.impression) {
-      expectedEvent.impression = {
-        ...DEFAULT_IMPRESSION,
-        ...expectedEvent.impression,
-      };
-    } else {
-      expectedEvent.impression = { ...DEFAULT_IMPRESSION };
-    }
+    // The prescan finds ads whenever an ad component is expected, unless the
+    // test specifies otherwise.
+    let hasAds = !!expectedEvent.adImpressions?.some(adImpression =>
+      adImpression.component?.startsWith("ad_")
+    );
+    expectedEvent.impression = {
+      ...DEFAULT_IMPRESSION,
+      prescan: hasAds ? "found" : "none_found",
+      ...expectedEvent.impression,
+    };
   }
 
   // A single test might run assertImpressionEvents more than once
@@ -757,6 +761,10 @@ async function initSinglePageAppTest({ baseProviderOverrides = {} } = {}) {
 
   // Shorten delay to avoid potential TV timeouts.
   Services.ppmm.sharedData.set(SEARCH_TELEMETRY_SHARED.SPA_LOAD_TIMEOUT, 100);
+
+  await SpecialPowers.pushPrefEnv({
+    set: [["dom.ipc.processCount.webIsolated", 1]],
+  });
 
   registerCleanupFunction(function () {
     Services.ppmm.sharedData.set(

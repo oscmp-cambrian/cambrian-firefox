@@ -338,20 +338,14 @@ discopane-notice-recommendations2 =
         extensions you’ve installed, profile preferences, and usage statistics.
 discopane-notice-learn-more = Learn more
 
-# Notice for the colorway theme removal
-colorway-removal-notice-message =
-    .heading = Your colorway theme(s) were removed.
-    .message =
-        { -brand-product-name } updated its colorways collection. We removed
-        the old version(s) from your “Saved Themes” list. Get new versions on
-        the add-ons site.
-colorway-removal-notice-learn-more = Learn more
-colorway-removal-notice-button = Get updated colorways themes
-
 # Notice to make user aware that themes are not applied in forced colors mode.
 # This notice is only visible on Windows.
 forced-colors-theme-notice =
     .message = Your Windows contrast settings are overriding { -brand-short-name } themes. Turn off these settings to use themes in { -brand-short-name }.
+
+# Message-bar notice shown in the about:addons themes list view after users opt in into the Smart Window mode.
+smartwindow-themes-notice =
+    .message = { -smart-window-brand-name } has its own built-in light and dark themes that follow your system settings.
 
 privacy-policy = Privacy Policy
 
@@ -400,8 +394,10 @@ permissions-addon-button = Permissions
 extension-enabled-heading = Enabled
 extension-disabled-heading = Disabled
 
-theme-enabled-heading = Enabled
-theme-disabled-heading2 = Saved Themes
+theme-enabled-heading2 =
+  .heading = Active Theme
+theme-disabled-heading3 =
+  .heading = Saved Themes
 
 plugin-enabled-heading = Enabled
 plugin-disabled-heading = Disabled
@@ -529,7 +525,9 @@ addon-permissions-learnmore = Learn more about permissions
 addon-permissions-managed-by-policy = Some permissions are managed by your organization.
 
 recommended-extensions-heading = Recommended Extensions
-recommended-themes-heading = Recommended Themes
+
+recommended-themes-card-heading =
+  .heading = Recommended Themes
 
 # Variables:
 #   $hostname (string) - Host where the permissions are granted
@@ -717,6 +715,12 @@ themes-mode =
 # Heading for the in-product themes picker section in about:addons
 aboutaddons-themes-picker-heading =
     .heading = { -brand-product-name } themes
+
+# Heading for the section of the themes picker listing the classic themes
+# (a selection of official Firefox themes from previous Firefox releases,
+# for users who prefer a gradient-free look).
+aboutaddons-classic-themes-heading =
+    .heading = Classic themes
 
 # Show more / show less button at the bottom of the themes picker
 aboutaddons-themes-picker-see-more = Show more

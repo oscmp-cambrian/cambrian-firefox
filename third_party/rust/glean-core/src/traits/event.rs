@@ -22,11 +22,7 @@ pub trait ExtraKeys {
     /// List of allowed extra keys as strings.
     const ALLOWED_KEYS: &'static [&'static str];
 
-    /// Convert the event extras into 2 lists:
-    ///
-    /// 1. The list of extra key indices.
-    ///    Unset keys will be skipped.
-    /// 2. The list of extra values.
+    /// Convert the event extras into a hashmap of extra key to extra value.
     fn into_ffi_extra(self) -> HashMap<String, String>;
 }
 
@@ -54,22 +50,6 @@ pub enum EventRecordingError {
     InvalidId,
     /// The value doesn't correspond to a valid extra key
     InvalidExtraKey,
-}
-
-impl TryFrom<i32> for NoExtraKeys {
-    type Error = EventRecordingError;
-
-    fn try_from(_value: i32) -> Result<Self, Self::Error> {
-        Err(EventRecordingError::InvalidExtraKey)
-    }
-}
-
-impl TryFrom<&str> for NoExtraKeys {
-    type Error = EventRecordingError;
-
-    fn try_from(_value: &str) -> Result<Self, Self::Error> {
-        Err(EventRecordingError::InvalidExtraKey)
-    }
 }
 
 /// A description for the [`EventMetric`](crate::metrics::EventMetric) type.

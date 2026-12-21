@@ -23,7 +23,7 @@ const baseConfig = env => ({
     rules: [
       {
         test: /\.jsx?$/,
-        exclude: /node_modules[\\/](?!@fluent[\\/]).*/,
+        exclude: /node_modules[\\/]/,
         loader: vendored("babel-loader"),
         options: {
           presets: [vendored("@babel/preset-react")],
@@ -148,10 +148,6 @@ module.exports = (env = {}) => {
         new ResourceUriPlugin({
           resourcePathRegExes: [
             [new RegExp("^resource://newtab/"), path.join(__dirname, "./")],
-            [
-              new RegExp("^resource:///modules/topsites/"),
-              path.join(__dirname, "../../components/topsites/"),
-            ],
             [
               new RegExp("^resource:///modules/Dedupe.sys.mjs"),
               path.join(__dirname, "../../modules/Dedupe.sys.mjs"),

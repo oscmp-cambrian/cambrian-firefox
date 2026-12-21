@@ -5,6 +5,7 @@
  */
 
 import { openAIEngine } from "moz-src:///browser/components/aiwindow/models/openAIEngine.sys.mjs";
+import { clearTimeout, setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 // Re-exported for back-compat with existing tests that import openAIEngine
@@ -14,8 +15,8 @@ export { openAIEngine };
 export const MODEL_PREF = "browser.smartwindow.model";
 export const GENERIC_MODEL_NAME = "generic";
 const MODEL_CHOICE_PREF = "browser.smartwindow.firstrun.modelChoice";
-// TODO Bug 2053495: remove with mistral release pref
-const MISTRAL_RELEASE_PREF = "browser.smartwindow.mistralRelease";
+const AUTO_MODEL_PREF = "browser.smartwindow.firstrun.singlePageWithAutoModel";
+export const AUTO_MODEL_CHOICE_ID = "4";
 
 const RS_AI_WINDOW_COLLECTION = "ai-window-prompts";
 
@@ -27,6 +28,29 @@ let _remoteClient = null;
 
 /** @type {Promise<object[]>|null} */
 let _recordsPromise = null;
+let _recordsIdleTimer = null;
+
+// The repeat reads worth collapsing all happen within one chat turn, so the
+// cache is released once idle rather than held for the session.
+const RECORDS_IDLE_MS = 15_000;
+let _recordsIdleMs = RECORDS_IDLE_MS;
+
+function dropRecordsCache() {
+  if (_recordsIdleTimer) {
+    clearTimeout(_recordsIdleTimer);
+    _recordsIdleTimer = null;
+  }
+  _recordsPromise = null;
+}
+
+// Re-armed on every read, so the window tracks idleness rather than age and a
+// long turn can't have the records dropped out from under it mid-flight.
+function touchRecordsCache() {
+  if (_recordsIdleTimer) {
+    clearTimeout(_recordsIdleTimer);
+  }
+  _recordsIdleTimer = setTimeout(dropRecordsCache, _recordsIdleMs);
+}
 
 /**
  * Gets the Remote Settings client for AI window configurations. Subscribes
@@ -44,7 +68,7 @@ export function getRemoteClient() {
   });
   client.on("sync", async () => {
     // Dropped before the models refresh below, which reads records back.
-    _recordsPromise = null;
+    dropRecordsCache();
     try {
       await refreshModelsDataCache();
     } catch (e) {
@@ -56,16 +80,17 @@ export function getRemoteClient() {
 }
 
 /**
- * Every record in the AI window collection, memoized for the session and
- * dropped on sync. `client.get()` is not a cheap repeat read: each call lists
- * the whole collection out of IndexedDB and re-runs the JEXL filter over every
- * record, and a single chat submit resolves records three to five times
- * (model config, system prompt assembly, per-turn browser context).
+ * Every record in the AI window collection, memoized until idle and dropped on
+ * sync. `client.get()` is not a cheap repeat read: each call lists the whole
+ * collection out of IndexedDB and re-runs the JEXL filter over every record,
+ * and a single chat submit resolves records three to five times (model config,
+ * system prompt assembly, per-turn browser context).
  *
  * @returns {Promise<object[]>}
  */
 export function getRemoteRecords() {
   if (_recordsPromise) {
+    touchRecordsCache();
     return _recordsPromise;
   }
   const promise = getRemoteClient()
@@ -75,11 +100,12 @@ export function getRemoteRecords() {
       // served for the rest of the session. Guarded so a sync that landed
       // while this read was in flight keeps its fresher entry.
       if (_recordsPromise === promise) {
-        _recordsPromise = null;
+        dropRecordsCache();
       }
       throw error;
     });
   _recordsPromise = promise;
+  touchRecordsCache();
   return promise;
 }
 
@@ -91,7 +117,7 @@ export function getRemoteRecords() {
  */
 export function _setRemoteClientForTesting(client) {
   _remoteClient = client;
-  _recordsPromise = null;
+  dropRecordsCache();
 }
 
 /**
@@ -99,7 +125,7 @@ export function _setRemoteClientForTesting(client) {
  */
 export function _clearRemoteClientForTesting() {
   _remoteClient = null;
-  _recordsPromise = null;
+  dropRecordsCache();
 }
 
 /**
@@ -107,7 +133,18 @@ export function _clearRemoteClientForTesting() {
  * tests that mutate a fake client's data between reads.
  */
 export function _clearRecordsCacheForTesting() {
-  _recordsPromise = null;
+  dropRecordsCache();
+}
+
+/**
+ * Test-only seam: shortens the idle window so a test can observe the release
+ * without waiting it out. Pass null to restore the default.
+ *
+ * @param {number|null} ms
+ */
+export function _setRecordsIdleMsForTesting(ms) {
+  _recordsIdleMs = ms ?? RECORDS_IDLE_MS;
+  dropRecordsCache();
 }
 
 const modelPrefObserver = {
@@ -117,7 +154,7 @@ const modelPrefObserver = {
         "Model preference changed, invalidating Remote Settings cache"
       );
       _remoteClient = null;
-      _recordsPromise = null;
+      dropRecordsCache();
     }
   },
 };
@@ -163,13 +200,22 @@ export const MODEL_FEATURES = Object.freeze({
   REAL_TIME_CONTEXT_DATE: "real-time-context-date",
   REAL_TIME_CONTEXT_TAB: "real-time-context-tab",
   REAL_TIME_CONTEXT_MENTIONS: "real-time-context-mentions",
+  // per-turn active tab and @mention fragments
+  BROWSER_CONTEXT: "browser-context",
   MEMORIES_CONTEXT: "memories-context",
   // agents
   AGENT_MONITOR: "agent-monitor",
+  AGENT_MONITOR_SETUP: "agent-monitor-setup",
   // search agent
   SEARCH_ANSWER_GENERATION: "search-answer-generation",
+  // Exa /answers service. Not Remote Settings-backed — the model and service
+  // type are pinned by the search flow — so it has no FEATURE_MAJOR_VERSIONS
+  // entry; it only names the engine and its telemetry.
+  SEARCH_ANSWERS: "search-answers",
   // aitab structured-page generation
   AITAB: "aitab",
+  // widget generation
+  WIDGET_GENERATION: "widget-generation",
 });
 
 /** @typedef {(typeof MODEL_FEATURES)[keyof typeof MODEL_FEATURES]} ModelFeature */
@@ -181,6 +227,9 @@ export const SERVICE_TYPES = Object.freeze({
   AI: "ai",
   MEMORIES: "memories",
   AGENT: "agent",
+  CONVERSATION_STARTERS: "convo-starters",
+  SW_ANSWER: "sw-answer",
+  WIDGET_GENERATION: "widget-generation",
 });
 
 /**
@@ -191,12 +240,14 @@ export const PURPOSES = Object.freeze({
   SMART_FORM_FILL: "smart-form-fill",
   TITLE_GENERATION: "title-generation",
   TAB_GROUP_NAMING: "auto-tab-grouping",
-  CONVERSATION_STARTERS_SIDEBAR: "convo-starters-sidebar",
   MEMORY_GENERATION: "memory-generation",
+  // convo-starters
+  CONVERSATION_STARTERS_SIDEBAR: "convo-starters-sidebar",
   // agents
   MONITOR: "monitor",
   // aitab structured-page generation
   AITAB: "aitab",
+  WIDGET_GENERATION: "widget-generation",
 });
 
 /**
@@ -209,13 +260,10 @@ export const PURPOSES = Object.freeze({
  * Keep ui/test/browser/head.js MOCK_RS_RECORDS aligned with this table.
  */
 export const FEATURE_MAJOR_VERSIONS = Object.freeze({
-  // TODO Bug 2053495: remove with mistral release pref (CHAT becomes 11)
-  get [MODEL_FEATURES.CHAT]() {
-    return Services.prefs.getBoolPref(MISTRAL_RELEASE_PREF, false) ? 11 : 10;
-  },
+  [MODEL_FEATURES.CHAT]: 12,
   [MODEL_FEATURES.SMART_FORM_FILL]: 1,
-  [MODEL_FEATURES.TITLE_GENERATION]: 1,
-  [MODEL_FEATURES.TAB_GROUP_NAMING]: 1,
+  [MODEL_FEATURES.TITLE_GENERATION]: 2,
+  [MODEL_FEATURES.TAB_GROUP_NAMING]: 2,
   [MODEL_FEATURES.CONVERSATION_STARTERS_SIDEBAR_SYSTEM]: 1,
   [MODEL_FEATURES.CONVERSATION_SUGGESTIONS_SIDEBAR_STARTER]: 3,
   [MODEL_FEATURES.CONVERSATION_SUGGESTIONS_FOLLOWUP]: 1,
@@ -237,12 +285,16 @@ export const FEATURE_MAJOR_VERSIONS = Object.freeze({
   [MODEL_FEATURES.REAL_TIME_CONTEXT_DATE]: 1,
   [MODEL_FEATURES.REAL_TIME_CONTEXT_TAB]: 1,
   [MODEL_FEATURES.REAL_TIME_CONTEXT_MENTIONS]: 1,
+  [MODEL_FEATURES.BROWSER_CONTEXT]: 1,
   // agents
   [MODEL_FEATURES.AGENT_MONITOR]: 2,
+  [MODEL_FEATURES.AGENT_MONITOR_SETUP]: 1,
   // search agent
   [MODEL_FEATURES.SEARCH_ANSWER_GENERATION]: 1,
-  // aitab structured-page generation
-  [MODEL_FEATURES.AITAB]: 1,
+  // aitab structured-page generation. Paired with the `version` major in
+  // models/aitab/component_schema.json (AITab.loadAssets rejects a mismatch).
+  // Bump both, plus the aitab records in the packaged dump, in one patch.
+  [MODEL_FEATURES.AITAB]: 2,
 });
 
 /**
@@ -317,30 +369,8 @@ export function checkMajorVersion(recordVersion, comparisonVersion) {
 /*
  * Fallback model data - matches Remote Settings shape
  * Used when Remote Settings lookup fails
- *
- * TODO Bug 2053495: remove with mistral release pref (delete FALLBACK_MODELS,
- * keep FALLBACK_MODELS_V2)
  */
 export const FALLBACK_MODELS = {
-  0: { model: "custom-model", ownerName: "", labelId: "custom" },
-  1: {
-    model: "gemini-3.1-flash-lite",
-    ownerName: "Google",
-    labelId: "fast",
-  },
-  2: {
-    model: "qwen3-235b-a22b-instruct-2507-maas",
-    ownerName: "Alibaba",
-    labelId: "allpurpose",
-  },
-  3: {
-    model: "gpt-oss-120b",
-    ownerName: "OpenAI",
-    labelId: "personal",
-  },
-};
-
-export const FALLBACK_MODELS_V2 = {
   0: { model: "custom-model", ownerName: "", labelId: "custom" },
   1: {
     model: "gemini-3.1-flash-lite",
@@ -363,6 +393,7 @@ export const FALLBACK_MODELS_V2 = {
     shortName: "Mistral Small 4",
     brandName: "Mistral",
   },
+  [AUTO_MODEL_CHOICE_ID]: { model: "auto", ownerName: "", labelId: "auto" },
 };
 
 /**
@@ -520,7 +551,7 @@ export async function resolveChatModelChoice(
   if (choiceId === "0") {
     // Custom model - no RS lookup needed. Return the complete custom entry from
     // the fallback so it carries its label like every other choice.
-    return getActiveFallbackModels()[choiceId];
+    return FALLBACK_MODELS[choiceId];
   }
 
   try {
@@ -542,12 +573,17 @@ export async function resolveChatModelChoice(
     }
 
     const details = parseModelDetails(record);
+    const ownDetails = choiceId === AUTO_MODEL_CHOICE_ID ? null : details;
     return {
       model: record.model,
-      ownerName: details?.ownerName || record.owner_name || "",
-      labelId: details?.labelId ?? "",
-      shortName: details?.shortName ?? "",
-      brandName: details?.brandName ?? "",
+      ownerName: ownDetails?.ownerName || record.owner_name || "",
+      labelId: ownDetails?.labelId ?? "",
+      shortName: ownDetails?.shortName ?? "",
+      brandName: ownDetails?.brandName ?? "",
+      ...(record.inference_model && {
+        inferenceModel: record.inference_model,
+        inferenceShortName: details?.shortName ?? "",
+      }),
     };
   } catch (error) {
     console.warn(
@@ -559,30 +595,28 @@ export async function resolveChatModelChoice(
 }
 
 /**
- * Returns the active fallback models based on the mistral release pref.
- *
- * @returns {typeof FALLBACK_MODELS}
- */
-function getActiveFallbackModels() {
-  // TODO Bug 2053495: remove with mistral release pref (always FALLBACK_MODELS_V2)
-  return Services.prefs.getBoolPref(MISTRAL_RELEASE_PREF, false)
-    ? FALLBACK_MODELS_V2
-    : FALLBACK_MODELS;
-}
-
-/**
  * Single source of truth for the order model choices are shown in across the
  * UI (smartbar selector, settings, onboarding). Choice IDs keep their
  * server-defined identity; only the display position lives here. Change this
- * list to reorder every surface at once.
+ * list to reorder every surface at once. Custom ("0") is not listed; each
+ * surface places it.
  *
  * @returns {string[]} Choice IDs in display order.
  */
 export function getModelDisplayOrder() {
-  // TODO Bug 2053495: remove with mistral release pref (always ["3", "1", "2"])
-  return Services.prefs.getBoolPref(MISTRAL_RELEASE_PREF, false)
-    ? ["3", "1", "2"]
-    : ["1", "2", "3"];
+  return isAutoModelEnabled()
+    ? [AUTO_MODEL_CHOICE_ID, "2", "3", "1"]
+    : ["3", "1", "2"];
+}
+
+/**
+ * Whether the Auto model choice is offered. Shares its pref with the
+ * single-page onboarding.
+ *
+ * @returns {boolean}
+ */
+export function isAutoModelEnabled() {
+  return Services.prefs.getBoolPref(AUTO_MODEL_PREF, false);
 }
 
 /**
@@ -601,7 +635,7 @@ export async function getModelForChoice(choiceId = getCurrentModelChoiceId()) {
     return resolved;
   }
 
-  const fallbackModels = getActiveFallbackModels();
+  const fallbackModels = FALLBACK_MODELS;
   if (choiceId in fallbackModels) {
     return fallbackModels[choiceId];
   }
@@ -616,6 +650,8 @@ export async function getModelForChoice(choiceId = getCurrentModelChoiceId()) {
  * @property {string} [labelId] - Fallback label identifier for the choice
  * @property {string} [shortName] - Display name of the model collection
  * @property {string} [brandName] - Short brand name for the model
+ * @property {string} [inferenceModel] - Model the request is routed to
+ * @property {string} [inferenceShortName] - Display name of inferenceModel
  */
 
 /**
@@ -626,17 +662,21 @@ export async function getModelForChoice(choiceId = getCurrentModelChoiceId()) {
  */
 let _modelsDataCache = null;
 
-// The active model set depends on the mistral release pref. If it changes at
-// runtime, drop the cached data so the next read rebuilds against the new pref.
-// TODO Bug 2053495: remove with mistral release pref
-Services.prefs.addObserver(MISTRAL_RELEASE_PREF, () => {
-  _modelsDataCache = null;
-});
+export const MODELS_DATA_CHANGED_TOPIC = "smartwindow-models-data-changed";
 
 export async function refreshModelsDataCache() {
   _modelsDataCache = null;
   await getAllModelsData();
+  Services.obs.notifyObservers(null, MODELS_DATA_CHANGED_TOPIC);
 }
+
+// The cache only holds models in getModelDisplayOrder(), which changes with the
+// Auto pref, so reload it when the pref flips.
+Services.prefs.addObserver(AUTO_MODEL_PREF, () => {
+  refreshModelsDataCache().catch(e =>
+    console.error("Failed to refresh models cache on Auto pref change", e)
+  );
+});
 
 /**
  * Gets metadata for all models, with fallback. Result is cached after first call.
@@ -647,7 +687,7 @@ export async function getAllModelsData() {
   if (_modelsDataCache) {
     return _modelsDataCache;
   }
-  const fallbackModels = getActiveFallbackModels();
+  const fallbackModels = FALLBACK_MODELS;
   const modelData = { ...fallbackModels };
   // RS reads from a local dump. Only the first call sets up RS state,
   // subsequent calls are cached
@@ -672,7 +712,7 @@ export async function getAllModelsData() {
  * @returns {{[key: string]: ModelChoiceData}}
  */
 export function getCachedModelsData() {
-  return _modelsDataCache ?? getActiveFallbackModels();
+  return _modelsDataCache ?? FALLBACK_MODELS;
 }
 
 export function getCurrentModelName() {
@@ -690,22 +730,44 @@ export function _clearModelsDataCacheForTesting() {
   _modelsDataCache = null;
 }
 
+// `{#key}...{/key}` alone on its line(s), with its indent and line end, so a
+// dropped section takes its line with it. The body stops at the nearest
+// `{/key}`, so a section followed by other text is never paired with a later
+// one's closing tag.
+const PROMPT_STANDALONE_SECTION_REGEX =
+  /^([ \t]*)\{#(\w+)\}((?:(?!\{\/\2\})[\s\S])*?)\{\/\2\}([ \t]*(?:\r?\n|$))/gm;
+const PROMPT_INLINE_SECTION_REGEX = /\{#(\w+)\}([\s\S]*?)\{\/\1\}/g;
+
 /**
  * Renders a prompt from a string, replacing placeholders with provided strings.
+ *
+ * `{key}` is replaced with the value of `key`. `{#key}...{/key}` keeps its
+ * content only when `key` has a non-empty value; otherwise the section is
+ * removed, along with its whole line when nothing else is on that line.
  *
  * @param {string} rawPromptContent               The raw prompt as a string
  * @param {Map<string, string>} stringsToReplace  A map of placeholder strings to their replacements
  * @returns {Promise<string>}                     The rendered prompt
  */
 export function renderPrompt(rawPromptContent, stringsToReplace = {}) {
-  let finalPromptContent = rawPromptContent;
-
-  for (const [orig, repl] of Object.entries(stringsToReplace)) {
-    const regex = new RegExp(`{${orig}}`, "g");
-    finalPromptContent = finalPromptContent.replace(regex, () => repl);
-  }
-
-  return finalPromptContent;
+  const hasValue = key => {
+    const value = stringsToReplace[key];
+    return Boolean(value) || value === 0;
+  };
+  return rawPromptContent
+    .replace(
+      PROMPT_STANDALONE_SECTION_REGEX,
+      (match, indent, key, content, lineEnd) =>
+        hasValue(key) ? indent + content + lineEnd : ""
+    )
+    .replace(PROMPT_INLINE_SECTION_REGEX, (match, key, content) =>
+      hasValue(key) ? content : ""
+    )
+    .replace(/\{(\w+)\}/g, (match, key) =>
+      Object.hasOwn(stringsToReplace, key)
+        ? String(stringsToReplace[key])
+        : match
+    );
 }
 
 /**

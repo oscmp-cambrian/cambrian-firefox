@@ -52,18 +52,6 @@
             "default": "{button.background.color.@base}"
           }
         },
-        "active": {
-          "value": {
-            "nativeTheme": "color-mix(in srgb, currentColor 30%, transparent)",
-            "default": "{button.background.color.active}"
-          }
-        },
-        "hover": {
-          "value": {
-            "nativeTheme": "color-mix(in srgb, currentColor 17%, transparent)",
-            "default": "{button.background.color.hover}"
-          }
-        },
         "selected": {
           "value": "{button.background.color.selected}"
         }
@@ -100,14 +88,6 @@
           "value": {
             "default": "{button.background.color.muted.active}",
             "forcedColors": "{button.background.color.ghost.active}"
-          }
-        }
-      },
-      "menu": {
-        "@base": {
-          "value": {
-            "default": "{button.background.color.ghost.@base}",
-            "forcedColors": "{button.background.color.@base}"
           }
         }
       },
@@ -315,19 +295,10 @@
         }
       },
       "menu": {
-        "disabled": {
+        "@base": {
           "value": {
-            "light": "{button.text.color.ghost.disabled}",
-            "dark": "{button.text.color.disabled}",
-            "forcedColors": "{button.text.color.disabled}"
-          }
-        },
-        "selected": {
-          "value": {
-            "nativeTheme": "currentColor",
-            "light": "{button.text.color.ghost.selected}",
-            "dark": "{button.text.color.selected}",
-            "forcedColors": "{button.text.color.primary.selected}"
+            "default": "{button.text.color.ghost.@base}",
+            "forcedColors": "MenuText"
           }
         }
       },

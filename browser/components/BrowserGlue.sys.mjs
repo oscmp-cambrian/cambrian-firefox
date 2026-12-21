@@ -15,7 +15,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "resource:///modules/asrouter/ASRouterDefaultConfig.sys.mjs",
   ASRouterNewTabHook: "resource:///modules/asrouter/ASRouterNewTabHook.sys.mjs",
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
-  BackupService: "resource:///modules/backup/BackupService.sys.mjs",
+  BackupService: "moz-src:///browser/components/backup/BackupService.sys.mjs",
   BrowserSearchTelemetry:
     "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
@@ -30,17 +30,17 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///browser/components/DefaultBrowserCheck.sys.mjs",
   DesktopActorRegistry:
     "moz-src:///browser/components/DesktopActorRegistry.sys.mjs",
-  DistributionManagement: "resource:///modules/distribution.sys.mjs",
+  DistributionManagement: "moz-src:///browser/components/distribution.sys.mjs",
   DownloadsViewableInternally:
     "moz-src:///browser/components/downloads/DownloadsViewableInternally.sys.mjs",
   ExtensionsUI: "resource:///modules/ExtensionsUI.sys.mjs",
   FormAutofillUtils: "resource://gre/modules/shared/FormAutofillUtils.sys.mjs",
   Interactions: "moz-src:///browser/components/places/Interactions.sys.mjs",
-  LaunchOnLogin: "resource://gre/modules/LaunchOnLogin.sys.mjs",
   LoginBreaches:
     "moz-src:///browser/components/aboutlogins/LoginBreaches.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
-  MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
+  MigrationUtils:
+    "moz-src:///browser/components/migration/MigrationUtils.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   OnboardingMessageProvider:
     "resource:///modules/asrouter/OnboardingMessageProvider.sys.mjs",
@@ -64,8 +64,6 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///browser/components/search/SearchSERPTelemetry.sys.mjs",
   SessionStartup:
     "moz-src:///browser/components/sessionstore/SessionStartup.sys.mjs",
-  SessionWindowUI:
-    "moz-src:///browser/components/sessionstore/SessionWindowUI.sys.mjs",
   ShortcutUtils: "resource://gre/modules/ShortcutUtils.sys.mjs",
   SpecialMessageActions:
     "resource://messaging-system/lib/SpecialMessageActions.sys.mjs",
@@ -75,10 +73,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
   TelemetryReportingPolicy:
     "resource://gre/modules/TelemetryReportingPolicy.sys.mjs",
   TRRRacer: "resource:///modules/TRRPerformance.sys.mjs",
+  WeaveService: "moz-src:///services/sync/Weave.sys.mjs",
   WebChannel: "resource://gre/modules/WebChannel.sys.mjs",
   WebProtocolHandlerRegistrar:
-    "resource:///modules/WebProtocolHandlerRegistrar.sys.mjs",
-  WindowsRegistry: "resource://gre/modules/WindowsRegistry.sys.mjs",
+    "moz-src:///browser/components/protocolhandler/WebProtocolHandlerRegistrar.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
@@ -112,12 +110,6 @@ if (AppConstants.ENABLE_WEBDRIVER) {
 }
 
 const PREF_PDFJS_ISDEFAULT_CACHE_STATE = "pdfjs.enabledCache.state";
-
-ChromeUtils.defineLazyGetter(
-  lazy,
-  "WeaveService",
-  () => Cc["@mozilla.org/weave/service;1"].getService().wrappedJSObject
-);
 
 if (AppConstants.MOZ_CRASHREPORTER) {
   ChromeUtils.defineESModuleGetters(lazy, {
@@ -176,12 +168,37 @@ BrowserGlue.prototype = {
   _isNewProfile: undefined,
   _defaultCookieBehaviorAtStartup: null,
 
-  _setPrefToSaveSession: function BG__setPrefToSaveSession(aForce) {
+  /**
+   * Make the next startup resume the current session.
+   *
+   * @param {boolean} aForce
+   *        Set the pref even if no "restart" quit was requested.
+   * @param {boolean} aOSInitiated
+   *        The OS session manager asked us to save (XSMP SaveYourself on
+   *        Linux). The next startup should then only resume if the session
+   *        manager restarts us too, not if the user starts Firefox manually.
+   */
+  _setPrefToSaveSession(aForce, aOSInitiated) {
     if (!this._saveSession && !aForce) {
       return;
     }
 
     if (!lazy.PrivateBrowsingUtils.permanentPrivateBrowsing) {
+      if (
+        aOSInitiated &&
+        !Services.prefs.getBoolPref("browser.sessionstore.resume_session_once")
+      ) {
+        // Same logic as SessionStore's "os-restart" quit handling. If
+        // resume_session_once is already set, something else asked to resume
+        // unconditionally (an in-app restart, for example), so leave that
+        // request alone. Otherwise mark the resume as OS initiated;
+        // SessionStartup clears resume_session_once again on a start that
+        // Services.appinfo.restartedByOS does not report.
+        Services.prefs.setBoolPref(
+          "browser.sessionstore.resuming_after_os_restart",
+          true
+        );
+      }
       Services.prefs.setBoolPref(
         "browser.sessionstore.resume_session_once",
         true
@@ -237,7 +254,7 @@ BrowserGlue.prototype = {
         }
         break;
       case "session-save":
-        this._setPrefToSaveSession(true);
+        this._setPrefToSaveSession(true, true);
         subject.QueryInterface(Ci.nsISupportsPRBool);
         subject.data = true;
         break;
@@ -255,20 +272,20 @@ BrowserGlue.prototype = {
       case "handle-xul-text-link": {
         let linkHandled = subject.QueryInterface(Ci.nsISupportsPRBool);
         if (!linkHandled.data) {
+          // The caller reads linkHandled.data as soon as notifyObservers
+          // returns, so claim the link before waiting for a new window.
+          linkHandled.data = true;
           let win =
             lazy.BrowserWindowTracker.getTopWindow() ??
             (await lazy.BrowserWindowTracker.promiseOpenWindow());
-          if (win) {
-            data = JSON.parse(data);
-            let where = lazy.BrowserUtils.whereToOpenLink(data);
-            // Preserve legacy behavior of non-modifier left-clicks
-            // opening in a new selected tab.
-            if (where == "current") {
-              where = "tab";
-            }
-            win.openTrustedLinkIn(data.href, where);
-            linkHandled.data = true;
+          data = JSON.parse(data);
+          let where = lazy.BrowserUtils.whereToOpenLink(data);
+          // Preserve legacy behavior of non-modifier left-clicks
+          // opening in a new selected tab.
+          if (where == "current") {
+            where = "tab";
           }
+          win.openTrustedLinkIn(data.href, where);
         }
         break;
       }
@@ -281,12 +298,13 @@ BrowserGlue.prototype = {
         // This notification is broadcast by the docshell when it "fixes up" a
         // URI that it's been asked to load into a keyword search.
         let engine = null;
+        let info = null;
         try {
-          engine = lazy.SearchService.getEngineById(
-            subject.QueryInterface(Ci.nsISupportsString).data
-          );
+          info = subject.QueryInterface(Ci.nsIURIFixupInfo);
+          engine = lazy.SearchService.getEngineById(info.keywordProviderId);
         } catch (ex) {
           console.error(ex);
+          return;
         }
         let win = lazy.BrowserWindowTracker.getTopWindow({
           allowFromInactiveWorkspace: true,
@@ -294,7 +312,15 @@ BrowserGlue.prototype = {
         lazy.BrowserSearchTelemetry.recordSearch(
           win.gBrowser.selectedBrowser,
           engine,
-          "urlbar"
+          "urlbar",
+          {
+            submission: info
+              ? {
+                  partnerCode: info.keywordPartnerCode,
+                  telemetryId: info.keywordTelemetryId || undefined,
+                }
+              : undefined,
+          }
         );
         break;
       }
@@ -330,9 +356,6 @@ BrowserGlue.prototype = {
           "os-autostart",
           false
         );
-        if (lazy.LaunchOnLogin.isSupported()) {
-          lazy.StartupOSIntegration.checkForLaunchOnLogin();
-        }
         break;
       }
     }
@@ -509,73 +532,6 @@ BrowserGlue.prototype = {
     }
   },
 
-  /**
-   * Show a notification bar offering a reset.
-   *
-   * @param reason
-   *        String of either "unused" or "uninstall", specifying the reason
-   *        why a profile reset is offered.
-   */
-  _resetProfileNotification(reason) {
-    let win = lazy.BrowserWindowTracker.getTopWindow({
-      allowFromInactiveWorkspace: true,
-    });
-    if (!win) {
-      return;
-    }
-
-    const { ResetProfile } = ChromeUtils.importESModule(
-      "resource://gre/modules/ResetProfile.sys.mjs"
-    );
-    if (!ResetProfile.resetSupported()) {
-      return;
-    }
-
-    let productName = lazy.gBrandBundle.GetStringFromName("brandShortName");
-    let resetBundle = Services.strings.createBundle(
-      "chrome://global/locale/resetProfile.properties"
-    );
-
-    let message;
-    if (reason == "unused") {
-      message = resetBundle.formatStringFromName("resetUnusedProfile.message", [
-        productName,
-      ]);
-    } else if (reason == "uninstall") {
-      message = resetBundle.formatStringFromName("resetUninstalled.message", [
-        productName,
-      ]);
-    } else {
-      throw new Error(
-        `Unknown reason (${reason}) given to _resetProfileNotification.`
-      );
-    }
-    let buttons = [
-      {
-        label: resetBundle.formatStringFromName(
-          "refreshProfile.resetButton.label",
-          [productName]
-        ),
-        accessKey: resetBundle.GetStringFromName(
-          "refreshProfile.resetButton.accesskey"
-        ),
-        callback() {
-          ResetProfile.openConfirmationDialog(win);
-        },
-      },
-    ];
-
-    win.gNotificationBox.appendNotification(
-      "reset-profile-notification",
-      {
-        label: message,
-        image: "chrome://global/skin/icons/question-64.png",
-        priority: win.gNotificationBox.PRIORITY_INFO_LOW,
-      },
-      buttons
-    );
-  },
-
   _notifyUnsignedAddonsDisabled() {
     let win = lazy.BrowserWindowTracker.getTopWindow({
       allowFromInactiveWorkspace: true,
@@ -584,17 +540,9 @@ BrowserGlue.prototype = {
       return;
     }
 
-    let message = win.gNavigatorBundle.getString(
-      "unsignedAddonsDisabled.message"
-    );
     let buttons = [
       {
-        label: win.gNavigatorBundle.getString(
-          "unsignedAddonsDisabled.learnMore.label"
-        ),
-        accessKey: win.gNavigatorBundle.getString(
-          "unsignedAddonsDisabled.learnMore.accesskey"
-        ),
+        "l10n-id": "unsigned-addons-disabled-learn-more",
         callback() {
           win.BrowserAddonUI.openAddonsMgr(
             "addons://list/extension?unsigned=true"
@@ -606,7 +554,7 @@ BrowserGlue.prototype = {
     win.gNotificationBox.appendNotification(
       "unsigned-addons-disabled",
       {
-        label: message,
+        label: { "l10n-id": "unsigned-addons-disabled-message" },
         priority: win.gNotificationBox.PRIORITY_WARNING_MEDIUM,
       },
       buttons
@@ -641,7 +589,8 @@ BrowserGlue.prototype = {
         cmdLine.findFlag("width", false) != -1 ||
         cmdLine.findFlag("height", false) != -1 ||
         cmdLine.findFlag("left", false) != -1 ||
-        cmdLine.findFlag("top", false) != -1
+        cmdLine.findFlag("top", false) != -1 ||
+        cmdLine.findFlag("start-maximized", false) != -1
       ) {
         return false;
       }
@@ -802,8 +751,6 @@ BrowserGlue.prototype = {
       }
     });
 
-    this._maybeOfferProfileReset();
-
     this._checkForOldBuildUpdates();
 
     // Check if Sync is configured
@@ -820,56 +767,6 @@ BrowserGlue.prototype = {
     );
 
     this._firstWindowTelemetry(aWindow);
-  },
-
-  _maybeOfferProfileReset() {
-    // Offer to reset a user's profile if it hasn't been used for 60 days.
-    const OFFER_PROFILE_RESET_INTERVAL_MS = 60 * 24 * 60 * 60 * 1000;
-    let lastUse = Services.appinfo.replacedLockTime;
-    let disableResetPrompt = Services.prefs.getBoolPref(
-      "browser.disableResetPrompt",
-      false
-    );
-
-    // Also check prefs.js last modified timestamp as a backstop.
-    // This helps for cases where the lock file checks don't work,
-    // e.g. NFS or because the previous time Firefox ran, it ran
-    // for a very long time. See bug 1054947 and related bugs.
-    lastUse = Math.max(
-      lastUse,
-      Services.prefs.userPrefsFileLastModifiedAtStartup
-    );
-
-    if (
-      !disableResetPrompt &&
-      lastUse &&
-      Date.now() - lastUse >= OFFER_PROFILE_RESET_INTERVAL_MS
-    ) {
-      this._resetProfileNotification("unused");
-    } else if (AppConstants.platform == "win" && !disableResetPrompt) {
-      // Check if we were just re-installed and offer Firefox Reset
-      let updateChannel;
-      try {
-        updateChannel = ChromeUtils.importESModule(
-          "resource://gre/modules/UpdateUtils.sys.mjs"
-        ).UpdateUtils.UpdateChannel;
-      } catch (ex) {}
-      if (updateChannel) {
-        let uninstalledValue = lazy.WindowsRegistry.readRegKey(
-          Ci.nsIWindowsRegKey.ROOT_KEY_CURRENT_USER,
-          "Software\\Mozilla\\Firefox",
-          `Uninstalled-${updateChannel}`
-        );
-        let removalSuccessful = lazy.WindowsRegistry.removeRegKey(
-          Ci.nsIWindowsRegKey.ROOT_KEY_CURRENT_USER,
-          "Software\\Mozilla\\Firefox",
-          `Uninstalled-${updateChannel}`
-        );
-        if (removalSuccessful && uninstalledValue == "True") {
-          this._resetProfileNotification("uninstall");
-        }
-      }
-    }
   },
 
   /**
@@ -921,23 +818,6 @@ BrowserGlue.prototype = {
         failureHandler(ex);
       }
     }
-  },
-
-  _monitorWebcompatReporterPref() {
-    const PREF = "extensions.webcompat-reporter.enabled";
-    const ID = "webcompat-reporter@mozilla.org";
-    Services.prefs.addObserver(PREF, async () => {
-      let addon = await lazy.AddonManager.getAddonByID(ID);
-      if (!addon) {
-        return;
-      }
-      let enabled = Services.prefs.getBoolPref(PREF, false);
-      if (enabled && !addon.isActive) {
-        await addon.enable({ allowSystemAddons: true });
-      } else if (!enabled && addon.isActive) {
-        await addon.disable({ allowSystemAddons: true });
-      }
-    });
   },
 
   // All initial windows have opened.
@@ -997,7 +877,6 @@ BrowserGlue.prototype = {
     }
 
     lazy.Sanitizer.onStartup();
-    lazy.SessionWindowUI.maybeShowRestoreSessionInfoBar();
     this._scheduleStartupIdleTasks();
     this._lateTasksIdleObserver = (idleService, topic) => {
       if (topic == "idle") {
@@ -1013,8 +892,6 @@ BrowserGlue.prototype = {
       this._lateTasksIdleObserver,
       LATE_TASKS_IDLE_TIME_SEC
     );
-
-    this._monitorWebcompatReporterPref();
 
     // Loading the MigrationUtils module does the work of registering the
     // migration wizard JSWindowActor pair. In case nothing else has done
@@ -1413,11 +1290,7 @@ BrowserGlue.prototype = {
         false
       )
     ) {
-      lazy
-        .RemoteSettings(lazy.LoginBreaches.REMOTE_SETTINGS_COLLECTION)
-        .on("sync", async event => {
-          await lazy.LoginBreaches.update(event.data.current);
-        });
+      lazy.LoginBreaches.subscribeToBreachUpdates();
     }
   },
 
@@ -1633,7 +1506,7 @@ BrowserGlue.prototype = {
     // Use an increasing number to keep track of the current state of the user's
     // profile, so we can move data around as needed as the browser evolves.
     // Completely unrelated to the current Firefox release number.
-    const APP_DATA_VERSION = 183;
+    const APP_DATA_VERSION = 185;
     const PREF = "browser.migration.version";
 
     let profileDataVersion = Services.prefs.getIntPref(PREF, -1);
@@ -1707,7 +1580,10 @@ BrowserGlue.prototype = {
     try {
       const win = browser.documentGlobal;
       const shellService = win.getShellService();
-      const isNowDefault = shellService.isDefaultBrowser(false, false);
+      const isNowDefault = await shellService.isDefaultBrowserAsync(
+        false,
+        false
+      );
       const resultEnum =
         (isNowDefault ? 0 : 1) * 2 +
         (shellService.shouldCheckDefaultBrowser ? 1 : 0);
@@ -1765,9 +1641,10 @@ BrowserGlue.prototype = {
       return;
     }
 
-    const willPrompt = await lazy.DefaultBrowserCheck.willCheckDefaultBrowser(
+    let willPrompt = await lazy.DefaultBrowserCheck.willCheckDefaultBrowser(
       /* isStartupCheck */ true
     );
+    let defaultPromptSuppressed = false;
     if (willPrompt) {
       let win = lazy.BrowserWindowTracker.getTopWindow({
         allowFromInactiveWorkspace: true,
@@ -1779,10 +1656,13 @@ BrowserGlue.prototype = {
       await setToDefaultFeature.ready();
       await setToDefaultFeature.recordExposureEvent();
 
-      const { showSpotlightPrompt, message } =
+      const { showSpotlightPrompt, message, disablePrompt } =
         setToDefaultFeature.getAllVariables();
 
-      if (showSpotlightPrompt && message) {
+      if (disablePrompt) {
+        defaultPromptSuppressed = true;
+        willPrompt = false;
+      } else if (showSpotlightPrompt && message) {
         // Show experimental spotlight in place of the default browser prompt.
         //
         // Note: Spotlight.showSpotlightDialog guards on gDialogBox.isOpen and
@@ -1798,10 +1678,10 @@ BrowserGlue.prototype = {
           win.gBrowser.selectedBrowser
         );
         return;
+      } else {
+        // Intentionally don't await the returned user's response promise.
+        lazy.DefaultBrowserCheck.prompt(win);
       }
-
-      // Intentionally don't await the returned user's response promise.
-      lazy.DefaultBrowserCheck.prompt(win);
     }
 
     await lazy.ASRouter.waitForInitialized;
@@ -1811,7 +1691,11 @@ BrowserGlue.prototype = {
       })?.gBrowser.selectedBrowser,
       // triggerId and triggerContext
       id: "defaultBrowserCheck",
-      context: { willShowDefaultPrompt: willPrompt, source: "startup" },
+      context: {
+        willShowDefaultPrompt: willPrompt,
+        defaultPromptSuppressed,
+        source: "startup",
+      },
     });
   },
 

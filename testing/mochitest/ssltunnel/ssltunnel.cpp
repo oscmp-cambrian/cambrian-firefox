@@ -229,7 +229,7 @@ int ClientAuthValueComparator(const void* v1, const void* v2) {
   return -1;
 }
 
-static int match_hostname(PLHashEntry* he, int index, void* arg) {
+static int match_hostname(PLHashEntry* he, int /*index*/, void* arg) {
   server_match_t* match = (server_match_t*)arg;
   if (match->fullHost.find((char*)he->key) != string::npos)
     match->matched = true;
@@ -979,7 +979,11 @@ void StartServer(void* data) {
     return;
   }
 
-  if (PR_Listen(listen_socket.get(), 1) != PR_SUCCESS) {
+  // Tests can open many connections at once, and a single thread accepts them.
+  // Connects that overflow the backlog are reset (macOS) or delayed by SYN
+  // retransmits (Linux); resets can exhaust necko's retries. 128 is SOMAXCONN
+  // on macOS.
+  if (PR_Listen(listen_socket.get(), 128) != PR_SUCCESS) {
     LOG_ERROR(("failed to listen on socket\n"));
     SignalShutdown();
     return;
@@ -1012,7 +1016,7 @@ void StartServer(void* data) {
 }
 
 // bogus password func, just don't use passwords. :-P
-char* password_func(PK11SlotInfo* slot, PRBool retry, void* arg) {
+char* password_func(PK11SlotInfo* /*slot*/, PRBool retry, void* /*arg*/) {
   if (retry) return nullptr;
 
   return PL_strdup("");
@@ -1482,35 +1486,35 @@ int parseConfigFile(const char* filePath) {
   return 0;
 }
 
-int freeHostCertHashItems(PLHashEntry* he, int i, void* arg) {
+int freeHostCertHashItems(PLHashEntry* he, int /*i*/, void* /*arg*/) {
   delete[] (char*)he->key;
   delete[] (char*)he->value;
   return HT_ENUMERATE_REMOVE;
 }
 
-int freeHostRedirHashItems(PLHashEntry* he, int i, void* arg) {
+int freeHostRedirHashItems(PLHashEntry* he, int /*i*/, void* /*arg*/) {
   delete[] (char*)he->key;
   delete[] (char*)he->value;
   return HT_ENUMERATE_REMOVE;
 }
 
-int freeClientAuthHashItems(PLHashEntry* he, int i, void* arg) {
+int freeClientAuthHashItems(PLHashEntry* he, int /*i*/, void* /*arg*/) {
   delete[] (char*)he->key;
   delete (client_auth_option*)he->value;
   return HT_ENUMERATE_REMOVE;
 }
 
-int freeSSL3HashItems(PLHashEntry* he, int i, void* arg) {
+int freeSSL3HashItems(PLHashEntry* he, int /*i*/, void* /*arg*/) {
   delete[] (char*)he->key;
   return HT_ENUMERATE_REMOVE;
 }
 
-int freeTLSHashItems(PLHashEntry* he, int i, void* arg) {
+int freeTLSHashItems(PLHashEntry* he, int /*i*/, void* /*arg*/) {
   delete[] (char*)he->key;
   return HT_ENUMERATE_REMOVE;
 }
 
-int free3DESHashItems(PLHashEntry* he, int i, void* arg) {
+int free3DESHashItems(PLHashEntry* he, int /*i*/, void* /*arg*/) {
   delete[] (char*)he->key;
   return HT_ENUMERATE_REMOVE;
 }
@@ -1586,7 +1590,7 @@ int main(int argc, char** argv) {
   if (NSS_Init(nssconfigdir.c_str()) != SECSuccess) {
     int32_t errorlen = PR_GetErrorTextLength();
     if (errorlen) {
-      auto err = mozilla::MakeUnique<char[]>(errorlen + 1);
+      auto err = std::make_unique<char[]>(errorlen + 1);
       PR_GetErrorText(err.get());
       LOG_ERROR(("Failed to init NSS: %s", err.get()));
     } else {

@@ -6,7 +6,6 @@
 #define ds_LifoAlloc_h
 
 #include "mozilla/Attributes.h"
-#include "mozilla/CheckedArithmetic.h"
 #include "mozilla/MemoryChecking.h"
 #include "mozilla/MemoryReporting.h"
 
@@ -175,17 +174,6 @@
 // This magic number is enabled in all MOZ_DIAGNOSTIC_ASSERT_ENABLED builds,
 // which implies that all Nightly and dev-edition versions of
 // Firefox/SpiderMonkey contain this instrumentation.
-//
-// ** Memory protection
-//
-// LifoAlloc chunks are holding a lot of memory. When the memory is known to be
-// unused, unchanged for some period of time, such as moving from one thread to
-// another. Then the memory can be set as read-only with LifoAlloc::setReadOnly
-// and reset as read-write with LifoAlloc::setReadWrite.
-//
-// This code is guarded by LIFO_CHUNK_PROTECT and at the moment only enabled in
-// DEBUG builds in order to avoid the fragmentation of the TLB which might run
-// out-of-memory when calling mprotect.
 //
 
 #include "js/UniquePtr.h"
@@ -417,10 +405,6 @@ class BumpChunk : public SingleLinkedListElement<BumpChunk> {
   static constexpr uintptr_t magicNumber = uintptr_t(0x4c6966);
 #endif
 
-#if defined(DEBUG)
-#  define LIFO_CHUNK_PROTECT 1
-#endif
-
   // Poison the memory with memset, in order to catch errors due to
   // use-after-free, with JS_LIFO_UNDEFINED_PATTERN pattern, or to catch
   // use-before-init with JS_LIFO_UNINITIALIZED_PATTERN.
@@ -644,14 +628,6 @@ class BumpChunk : public SingleLinkedListElement<BumpChunk> {
     setBump(newBump);
     return aligned;
   }
-
-#ifdef LIFO_CHUNK_PROTECT
-  void setReadOnly();
-  void setReadWrite();
-#else
-  void setReadOnly() const {}
-  void setReadWrite() const {}
-#endif
 };
 
 // Space reserved for the BumpChunk internal data, and the alignment of the
@@ -995,15 +971,6 @@ class LifoAlloc {
     }
   }
 
-  // Protect the content of the LifoAlloc chunks.
-#ifdef LIFO_CHUNK_PROTECT
-  void setReadOnly();
-  void setReadWrite();
-#else
-  void setReadOnly() const {}
-  void setReadWrite() const {}
-#endif
-
   // Get the total "used" (occupied bytes) count for the arena chunks.
   size_t used() const {
     size_t accum = 0;
@@ -1203,11 +1170,7 @@ class LifoAllocPolicy : public AllocPolicyBase {
     if (MOZ_UNLIKELY(!n)) {
       return nullptr;
     }
-    size_t oldLength;
-    [[maybe_unused]] bool nooverflow =
-        mozilla::SafeMul(oldSize, sizeof(T), &oldLength);
-    MOZ_ASSERT(nooverflow);
-    memcpy(n, p, std::min(oldLength, newSize * sizeof(T)));
+    std::copy_n(p, std::min(oldSize, newSize), n);
     return n;
   }
   template <typename T>

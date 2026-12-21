@@ -76,7 +76,7 @@ class MOZ_STACK_CLASS DebugOnly {
 #else
   DebugOnly() = default;
   MOZ_IMPLICIT DebugOnly(const T&) {}
-  DebugOnly(const DebugOnly&) {}
+  DebugOnly(const DebugOnly&) = default;
   DebugOnly& operator=(const T&) { return *this; }
   MOZ_IMPLICIT DebugOnly(T&&) {}
   DebugOnly& operator=(T&&) { return *this; }
@@ -94,7 +94,7 @@ class MOZ_STACK_CLASS DebugOnly {
    * generate "unused variable" warnings, exactly what it's intended
    * to avoid!
    */
-  ~DebugOnly() {}
+  ~DebugOnly() {}  // NOLINT(modernize-use-equals-default)
 };
 
 }  // namespace mozilla

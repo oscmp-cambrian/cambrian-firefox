@@ -89,7 +89,9 @@ class SettingsAutofillPage(composeRule: AndroidComposeTestRule<HomeActivityInten
         waitForKeyboardDismiss()
 
         val saveButton = composeRule.onNodeWithTag(EditAddressTestTag.SAVE_BUTTON)
-        runCatching { saveButton.performScrollTo() }
+        try {
+            saveButton.performScrollTo()
+        } catch (_: Throwable) {}
         saveButton.performClick()
 
         mozVerify(SettingsAutofillSelectors.MANAGE_ADDRESSES_BUTTON)
@@ -118,10 +120,62 @@ class SettingsAutofillPage(composeRule: AndroidComposeTestRule<HomeActivityInten
         waitForKeyboardDismiss()
 
         val saveButton = composeRule.onNodeWithTag(CreditCardEditorTestTags.SAVE_BUTTON)
-        runCatching { saveButton.performScrollTo() }
+        try {
+            saveButton.performScrollTo()
+        } catch (_: Throwable) {}
         saveButton.performClick()
 
         mozVerify(SettingsAutofillSelectors.MANAGE_SAVED_CREDIT_CARDS_BUTTON)
+        return this
+    }
+
+    /**
+     * Assert the Credit cards section on the Autofill screen, mirroring the legacy
+     * SettingsSubMenuAutofillRobot.verifyCreditCardsAutofillSection: the section title, the save-and-autofill option
+     * with its summary and the sync button, then either "Manage cards" or "Add card" depending on whether a card is
+     * saved, and finally the save-and-autofill toggle's state.
+     */
+    fun verifyCreditCardsAutofillSection(
+        cardsAutofillEnabled: Boolean,
+        userHasSavedCreditCard: Boolean,
+    ): SettingsAutofillPage {
+        mozVerify(SettingsAutofillSelectors.SETTINGS_AUTOFILL_TITLE)
+        mozVerify(SettingsAutofillSelectors.CREDIT_CARDS_SECTION_TITLE)
+        mozVerify(SettingsAutofillSelectors.SAVE_AND_AUTOFILL_CREDIT_CARDS_SUMMARY)
+        mozVerify(SettingsAutofillSelectors.SYNC_CREDIT_CARDS_ACROSS_DEVICES_BUTTON)
+        if (userHasSavedCreditCard) {
+            mozVerify(SettingsAutofillSelectors.MANAGE_SAVED_CREDIT_CARDS_BUTTON)
+        } else {
+            mozVerify(SettingsAutofillSelectors.ADD_CREDIT_CARD_BUTTON)
+        }
+        if (cardsAutofillEnabled) {
+            mozVerifyOptionSwitchIsChecked(SettingsAutofillSelectors.SAVE_AND_AUTOFILL_CREDIT_CARDS_OPTION)
+        } else {
+            mozVerifyOptionSwitchIsNotChecked(SettingsAutofillSelectors.SAVE_AND_AUTOFILL_CREDIT_CARDS_OPTION)
+        }
+        return this
+    }
+
+    /**
+     * Open "Manage cards" and decline the optional prompt offering to secure saved cards behind a device lock, leaving
+     * the screen on the Saved cards list.
+     */
+    fun openManageSavedCreditCards(): SettingsAutofillPage {
+        mozClick(SettingsAutofillSelectors.MANAGE_SAVED_CREDIT_CARDS_BUTTON)
+        mozClickIfPresent(SettingsAutofillSelectors.SECURED_CREDIT_CARDS_LATER_BUTTON)
+        return this
+    }
+
+    /**
+     * Assert the Saved cards list, mirroring the legacy verifySavedCreditCardsSection: the back button, the "Saved
+     * cards" toolbar title, the "Add card" button, and the saved card's masked last digits and expiry.
+     */
+    fun verifySavedCreditCardsSection(lastDigits: String, expiryMonthAndYear: String): SettingsAutofillPage {
+        mozVerify(SettingsSelectors.GO_BACK_BUTTON)
+        mozVerify(SettingsAutofillSelectors.SAVED_CREDIT_CARDS_TOOLBAR_TITLE)
+        mozVerify(SettingsAutofillSelectors.ADD_CREDIT_CARD_BUTTON)
+        mozVerify(SettingsAutofillSelectors.SAVED_CREDIT_CARD_DETAIL(lastDigits))
+        mozVerify(SettingsAutofillSelectors.SAVED_CREDIT_CARD_DETAIL(expiryMonthAndYear))
         return this
     }
 
@@ -141,14 +195,18 @@ class SettingsAutofillPage(composeRule: AndroidComposeTestRule<HomeActivityInten
      */
     private fun selectDropdownOption(dropdownTag: String, optionText: String, substring: Boolean = false) {
         waitForKeyboardDismiss()
-        runCatching { waitForPopupToDismiss() }
+        try {
+            waitForPopupToDismiss()
+        } catch (_: Throwable) {}
         composeRule.waitForIdle()
 
         for (attempt in 1..3) {
             if (attempt > 1) {
                 // A failed attempt can leave the popup open; clicking the trigger again would toggle
                 // it shut instead of re-opening it. Best-effort dismiss before retrying.
-                runCatching { waitForPopupToDismiss(2_000L) }
+                try {
+                    waitForPopupToDismiss(2_000L)
+                } catch (_: Throwable) {}
             }
             composeRule.onNodeWithTag(dropdownTag).performTouchInput { click() }
 
@@ -158,10 +216,10 @@ class SettingsAutofillPage(composeRule: AndroidComposeTestRule<HomeActivityInten
                     composeRule.onAllNodes(option).fetchSemanticsNodes().isNotEmpty()
                 }
                 val nodeCount = composeRule.onAllNodes(option).fetchSemanticsNodes().size
-                runCatching {
+                try {
                     composeRule.onAllNodes(option)[nodeCount - 1].performScrollTo()
                     composeRule.waitForIdle()
-                }
+                } catch (_: Throwable) {}
                 composeRule.onAllNodes(option)[nodeCount - 1].performClick()
                 // Throwable, not Exception: Compose's waitUntil raises ComposeTimeoutException, which extends
                 // Throwable directly, so catching Exception here let a timeout escape instead of retrying.

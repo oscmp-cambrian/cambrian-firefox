@@ -1,6 +1,7 @@
 plugins {
     id 'com.android.application'
     id 'org.mozilla.conventions.zip-test-reports'
+    id 'org.mozilla.android-test-keep-rules'
     id 'org.mozilla.nimbus-gradle-plugin'
     id 'jacoco'
     alias(libs.plugins.dependency.analysis)
@@ -76,6 +77,7 @@ android {
             shrinkResources = !project.hasProperty("disableOptimization")
             minifyEnabled = !project.hasProperty("disableOptimization")
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            testProguardFiles 'proguard-rules-android-test.pro'
             matchingFallbacks = ['release']
 
             // If building locally, just use debug signing. In official automation builds, the
@@ -97,12 +99,18 @@ android {
         }
         beta {
             initWith release
+            if (project.findProperty("testBuildType") == it.name) {
+                shrinkResources = false
+            }
             applicationIdSuffix ".beta"
             // This is used when the user selects text in other third-party apps. See https://github.com/mozilla-mobile/focus-android/issues/6478
             manifestPlaceholders = [textSelectionSearchAction: "@string/text_selection_search_action_focus_beta"]
         }
         nightly {
             initWith release
+            if (project.findProperty("testBuildType") == it.name) {
+                shrinkResources = false
+            }
             applicationIdSuffix ".nightly"
             // This is used when the user selects text in other third-party apps. See https://github.com/mozilla-mobile/focus-android/issues/6478
             manifestPlaceholders = [textSelectionSearchAction: "@string/text_selection_search_action_focus_nightly"]
@@ -234,12 +242,12 @@ dependencies {
     implementation project(':components:browser-engine-gecko')
     implementation project(':components:browser-errorpages')
     implementation project(':components:browser-icons')
-    implementation project(':components:browser-menu')
     implementation project(':components:browser-state')
     implementation project(':components:browser-toolbar')
     implementation project(':components:compose-awesomebar')
     implementation project(':components:compose-base')
     implementation project(':components:compose-cfr')
+    implementation project(':components:compose-menu')
     implementation project(':components:concept-awesomebar')
     implementation project(':components:concept-engine')
     implementation project(':components:concept-fetch')
@@ -300,6 +308,7 @@ dependencies {
     implementation libs.androidx.core.splashscreen
     implementation libs.androidx.emoji2
     implementation libs.androidx.fragment
+    implementation libs.androidx.fragment.compose
     implementation libs.androidx.lifecycle.process
     implementation libs.androidx.lifecycle.viewmodel
     implementation libs.androidx.palette

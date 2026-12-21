@@ -59,39 +59,12 @@ MoveOperand CodeGeneratorRiscv64::toMoveOperand(LAllocation a) const {
   return MoveOperand(address, kind);
 }
 
-void CodeGeneratorRiscv64::bailoutFrom(Label* label, LSnapshot* snapshot) {
-  MOZ_ASSERT_IF(!masm.oom(), label->used());
-  MOZ_ASSERT_IF(!masm.oom(), !label->bound());
-
-  encode(snapshot);
-
-  InlineScriptTree* tree = snapshot->mir()->block()->trackedTree();
-  auto* ool = new (alloc()) LambdaOutOfLineCode([=, this](OutOfLineCode& ool) {
-    // Push snapshotOffset and make sure stack is aligned.
-    masm.subPtr(Imm32(sizeof(Value)), StackPointer);
-    masm.storePtr(ImmWord(snapshot->snapshotOffset()),
-                  Address(StackPointer, 0));
-
-    masm.jump(&deoptLabel_);
-  });
-  addOutOfLineCode(ool,
-                   new (alloc()) BytecodeSite(tree, tree->script()->code()));
-
-  masm.retarget(label, ool->entry());
-}
-
-void CodeGeneratorRiscv64::bailout(LSnapshot* snapshot) {
-  Label label;
-  masm.jump(&label);
-  bailoutFrom(&label, snapshot);
-}
-
 bool CodeGeneratorRiscv64::generateOutOfLineCode() {
   if (!CodeGeneratorShared::generateOutOfLineCode()) {
     return false;
   }
 
-  if (deoptLabel_.used()) {
+  if (needsDeoptLabel()) {
     // All non-table-based bailouts will go here.
     masm.bind(&deoptLabel_);
 
@@ -497,7 +470,7 @@ void CodeGenerator::visitDivPowTwoI64(LDivPowTwoI64* ins) {
       masm.bind(&ok);
       masm.neg(dest, lhs);
     } else {
-      masm.mv(dest, lhs);
+      masm.ma_mv(dest, lhs);
     }
   }
 }
@@ -551,7 +524,7 @@ void CodeGenerator::visitModPowTwoI64(LModPowTwoI64* ins) {
       !ins->mir()->isUnsigned() && ins->mir()->canBeNegativeDividend();
 
   if (shift == 0) {
-    masm.mv(out, zero);
+    masm.ma_mv(out, zero);
     return;
   }
 
@@ -1041,56 +1014,27 @@ void CodeGenerator::visitMulI(LMulI* ins) {
       bailoutCmp32(cond, lhs, Imm32(0), ins->snapshot());
     }
 
-    // If it cannot overflow, we can do lots of optimizations.
-    if (!mul->canOverflow()) {
-      masm.ma_mul32(dest, lhs, Imm32(constant));
-      return;
-    }
-
     switch (constant) {
       case -1:
-        bailoutCmp32(Assembler::Equal, lhs, Imm32(INT32_MIN), ins->snapshot());
-
-        masm.negw(dest, lhs);
-        return;
+        if (mul->canOverflow()) {
+          bailoutCmp32(Assembler::Equal, lhs, Imm32(INT32_MIN),
+                       ins->snapshot());
+        }
+        [[fallthrough]];
       case 0:
-        masm.mov(zero, dest);
-        return;
       case 1:
-        masm.move32(lhs, dest);
-        return;
-      case 2:
-        Label mulTwoOverflow;
-        masm.ma_add32TestOverflow(dest, lhs, lhs, &mulTwoOverflow);
-
-        bailoutFrom(&mulTwoOverflow, ins->snapshot());
+        masm.ma_mul32(dest, lhs, Imm32(constant));
         return;
     }
 
-    if (constant > 0) {
-      uint32_t shift = mozilla::FloorLog2(uint32_t(constant));
+    if (mul->canOverflow()) {
+      Label mulConstOverflow;
+      masm.ma_mul32TestOverflow(dest, lhs, Imm32(constant), &mulConstOverflow);
 
-      // To stay on the safe side, only optimize things that are a power of 2.
-      if ((1 << shift) == constant) {
-        UseScratchRegisterScope temps(&masm);
-        Register scratch = temps.Acquire();
-
-        // dest = lhs * pow(2, shift)
-        masm.slli(dest, lhs, shift);
-
-        // At runtime, check (dest >> shift == intptr_t(dest) >> shift), if
-        // this does not hold, some bits were lost due to overflow, and the
-        // computation should be resumed as a double.
-        masm.sext_w(scratch, dest);
-        bailoutCmp32(Assembler::NotEqual, dest, scratch, ins->snapshot());
-        return;
-      }
+      bailoutFrom(&mulConstOverflow, ins->snapshot());
+    } else {
+      masm.ma_mul32(dest, lhs, Imm32(constant));
     }
-
-    Label mulConstOverflow;
-    masm.ma_mul32TestOverflow(dest, lhs, Imm32(constant), &mulConstOverflow);
-
-    bailoutFrom(&mulConstOverflow, ins->snapshot());
   } else {
     if (mul->canOverflow()) {
       Label multRegOverflow;
@@ -1371,7 +1315,7 @@ void CodeGenerator::visitDivConstantI(LDivConstantI* ins) {
     if (mir->trapOnError()) {
       masm.wasmTrap(wasm::Trap::IntegerDivideByZero, mir->trapSiteDesc());
     } else if (mir->canTruncateInfinities()) {
-      masm.mv(output, zero);
+      masm.ma_mv(output, zero);
     } else {
       MOZ_ASSERT(mir->fallible());
       bailout(ins->snapshot());
@@ -1461,7 +1405,7 @@ void CodeGenerator::visitModConstantI(LModConstantI* ins) {
     if (mir->trapOnError()) {
       masm.wasmTrap(wasm::Trap::IntegerDivideByZero, mir->trapSiteDesc());
     } else if (mir->isTruncated()) {
-      masm.mv(output, zero);
+      masm.ma_mv(output, zero);
     } else {
       MOZ_ASSERT(mir->fallible());
       bailout(ins->snapshot());
@@ -1499,7 +1443,7 @@ void CodeGenerator::visitModPowTwoI(LModPowTwoI* ins) {
     if (canBeNegative && !mir->isTruncated()) {
       bailoutTest32(Assembler::Signed, in, in, ins->snapshot());
     }
-    masm.mv(out, zero);
+    masm.ma_mv(out, zero);
     return;
   }
 
@@ -2394,7 +2338,7 @@ void CodeGenerator::visitUDivConstant(LUDivConstant* ins) {
     if (ins->mir()->trapOnError()) {
       masm.wasmTrap(wasm::Trap::IntegerDivideByZero, mir->trapSiteDesc());
     } else if (mir->canTruncateInfinities()) {
-      masm.mv(output, zero);
+      masm.ma_mv(output, zero);
     } else {
       MOZ_ASSERT(mir->fallible());
       bailout(ins->snapshot());
@@ -2465,7 +2409,7 @@ void CodeGenerator::visitUModConstant(LUModConstant* ins) {
     if (ins->mir()->trapOnError()) {
       masm.wasmTrap(wasm::Trap::IntegerDivideByZero, mir->trapSiteDesc());
     } else if (mir->isTruncated()) {
-      masm.mv(output, zero);
+      masm.ma_mv(output, zero);
     } else {
       MOZ_ASSERT(mir->fallible());
       bailout(ins->snapshot());
@@ -2813,6 +2757,10 @@ void CodeGenerator::visitWasmPermuteSimd128(LWasmPermuteSimd128* ins) {
 }
 
 void CodeGenerator::visitWasmReplaceLaneSimd128(LWasmReplaceLaneSimd128* ins) {
+  MOZ_CRASH("No SIMD");
+}
+
+void CodeGenerator::visitWasmMoveLaneSimd128(LWasmMoveLaneSimd128* ins) {
   MOZ_CRASH("No SIMD");
 }
 

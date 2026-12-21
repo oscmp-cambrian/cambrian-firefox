@@ -17,10 +17,10 @@ use std::{
     fmt::Display,
     fs,
     future::poll_fn,
-    io::{self},
+    io,
     net::{SocketAddr, ToSocketAddrs as _},
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     process::exit,
     rc::Rc,
@@ -33,9 +33,11 @@ use futures::{
     FutureExt as _,
     future::{Either, select, select_all},
 };
-use neqo_common::{Datagram, hex::Hex, qdebug, qerror, qinfo, qwarn};
+use neqo_common::{Datagram, hex::Hex};
 use neqo_http3::Http3Server;
-use neqo_transport::{OutputBatch, RandomConnectionIdGenerator, Version, server::ValidateAddress};
+use neqo_transport::{
+    Connection, OutputBatch, RandomConnectionIdGenerator, Version, server::ValidateAddress,
+};
 use neqo_udp::{DatagramIter, RecvBuf};
 use nss::{
     AntiReplay, Cipher, PrivateKey, PublicKey,
@@ -44,8 +46,9 @@ use nss::{
 };
 use thiserror::Error;
 use tokio::time::Sleep;
+use tracing::{debug, error, info, warn};
 
-use crate::{SharedArgs, now, send_data::SendData};
+use crate::{SharedArgs, contained_path, now, report_stats, send_data::SendData};
 
 const ANTI_REPLAY_WINDOW: Duration = Duration::from_secs(10);
 
@@ -180,7 +183,7 @@ impl Args {
                     self.shared.quic_parameters.quic_version = vec![Version::Version1];
                 }
             } else {
-                qwarn!("Both -V and --qns-test were set. Ignoring testcase specific versions");
+                warn!("Both -V and --qns-test were set. Ignoring testcase specific versions");
             }
 
             // These are the default for all tests except http3.
@@ -194,7 +197,7 @@ impl Args {
                 "handshake" | "transfer" | "resumption" | "multiconnect" | "v2" | "ecn" => {}
                 "connectionmigration" => {
                     if self.shared.quic_parameters.preferred_address().is_none() {
-                        qerror!("No preferred addresses set for connectionmigration test");
+                        error!("No preferred addresses set for connectionmigration test");
                         exit(127);
                     }
                 }
@@ -207,6 +210,26 @@ impl Args {
                 "retry" => self.retry = true,
                 _ => exit(127),
             }
+        }
+    }
+}
+
+/// Reports the stats of closed connections.
+pub(super) struct StatsReporter {
+    enabled: bool,
+    /// Where to append to, or `None` to log.
+    path: Option<PathBuf>,
+}
+
+impl StatsReporter {
+    pub(super) const fn new(enabled: bool, path: Option<PathBuf>) -> Self {
+        Self { enabled, path }
+    }
+
+    /// Reports `conn`'s stats. Callers report each connection once.
+    pub(super) fn report(&self, conn: &RefCell<Connection>) {
+        if self.enabled {
+            report_stats(&conn.borrow().stats(), self.path.as_deref());
         }
     }
 }
@@ -269,7 +292,7 @@ pub(super) fn configure_server(server: &mut impl ServerConfig, args: &Args) {
     if args.ech {
         let (sk, pk) = generate_ech_keys().expect("should create ECH keys");
         server.enable_ech(random::<1>()[0], "public.example", &sk, &pk);
-        qinfo!("ECHConfigList: {}", Hex::new(server.ech_config()));
+        info!("ECHConfigList: {}", Hex::new(server.ech_config()));
     }
 }
 
@@ -283,13 +306,13 @@ pub(super) fn configure_server(server: &mut impl ServerConfig, args: &Args) {
 /// path bytes instead.
 pub(super) fn response_for_path(path: &str, is_qns_test: bool) -> Result<SendData, ()> {
     if is_qns_test {
-        if path.split('/').any(|segment| segment == "..") {
-            qerror!("Rejecting path with '..' component: {path}");
+        let Some(file_path) = contained_path(Path::new("/www"), path.trim_matches('/')) else {
+            error!("Rejecting path outside /www: {path}");
             return Err(());
-        }
-        let file_path: PathBuf = ["/www", path.trim_matches('/')].iter().collect();
+        };
+        // Reading the whole file is fine for QNS test mode.
         fs::read(file_path).map(SendData::from).map_err(|e| {
-            qerror!("Failed to read {path}: {e}");
+            error!("Failed to read {path}: {e}");
         })
     } else {
         Ok(path
@@ -324,17 +347,13 @@ pub struct Runner<S> {
     now: Box<dyn Fn() -> Instant>,
     server: S,
     timeout: Option<Pin<Box<Sleep>>>,
-    sockets: Vec<(SocketAddr, crate::udp::Socket)>,
+    sockets: Vec<crate::udp::Socket>,
     recv_buf: RecvBuf,
 }
 
 impl<S: HttpServer + Unpin> Runner<S> {
     #[must_use]
-    pub fn new(
-        server: S,
-        now: Box<dyn Fn() -> Instant>,
-        sockets: Vec<(SocketAddr, crate::udp::Socket)>,
-    ) -> Self {
+    pub fn new(server: S, now: Box<dyn Fn() -> Instant>, sockets: Vec<crate::udp::Socket>) -> Self {
         Self {
             now,
             server,
@@ -348,20 +367,20 @@ impl<S: HttpServer + Unpin> Runner<S> {
     pub fn local_addresses(&self) -> Vec<SocketAddr> {
         self.sockets
             .iter()
-            .map(|(_, s)| s.local_addr().unwrap())
+            .map(crate::udp::Socket::local_addr)
             .collect()
     }
 
     /// Tries to find a socket, but then just falls back to sending from the first.
     fn find_socket(
-        sockets: &mut [(SocketAddr, crate::udp::Socket)],
+        sockets: &mut [crate::udp::Socket],
         addr: SocketAddr,
     ) -> &mut crate::udp::Socket {
-        let ((_host, first_socket), rest) = sockets.split_first_mut().unwrap();
-        rest.iter_mut()
-            .map(|(_host, socket)| socket)
-            .find(|socket| socket.local_addr().is_ok_and(|a| a == addr))
-            .unwrap_or(first_socket)
+        let index = sockets
+            .iter()
+            .position(|socket| socket.local_addr() == addr)
+            .unwrap_or_default();
+        &mut sockets[index]
     }
 
     // Free function (i.e. not taking `&mut self: ServerRunner`) to be callable by
@@ -370,7 +389,7 @@ impl<S: HttpServer + Unpin> Runner<S> {
     async fn process_inner(
         server: &mut S,
         timeout: &mut Option<Pin<Box<Sleep>>>,
-        sockets: &mut [(SocketAddr, crate::udp::Socket)],
+        sockets: &mut [crate::udp::Socket],
         now: &dyn Fn() -> Instant,
         mut input_dgrams: Option<DatagramIter<'_>>,
     ) -> Result<(), io::Error> {
@@ -384,11 +403,11 @@ impl<S: HttpServer + Unpin> Runner<S> {
         // used with a single socket only.
         let smallest_max_gso_segments = sockets
             .iter()
-            .map(|(_, socket)| socket.max_gso_segments())
+            .map(crate::udp::Socket::max_gso_segments)
             .min()
             .expect("At least one socket must be present")
             .try_into()
-            .inspect_err(|_| qerror!("Socket return GSO size of 0"))
+            .inspect_err(|_| error!("Socket return GSO size of 0"))
             .map_err(|_| io::Error::from(io::ErrorKind::Unsupported))?;
 
         loop {
@@ -414,7 +433,7 @@ impl<S: HttpServer + Unpin> Runner<S> {
                                 if e.raw_os_error() == Some(libc::EIO)
                                     && dgram.num_datagrams() > 1 =>
                             {
-                                qinfo!(
+                                info!(
                                     "`libc::sendmsg` failed with {e}; quinn-udp will halt segmentation offload"
                                 );
                                 // Drop the packets and let QUIC handle retransmission.
@@ -423,7 +442,7 @@ impl<S: HttpServer + Unpin> Runner<S> {
                             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
                                 // See `read_and_process`. This call consumes the pending error,
                                 // so retry once, then let QUIC handle retransmission.
-                                qdebug!("Ignoring {e} on send, a peer probably closed its socket");
+                                debug!("Ignoring {e} on send, a peer probably closed its socket");
                                 if !retry_on_reset {
                                     break;
                                 }
@@ -434,7 +453,7 @@ impl<S: HttpServer + Unpin> Runner<S> {
                     }
                 }
                 OutputBatch::Callback(new_timeout) => {
-                    qdebug!("Setting timeout of {new_timeout:?}");
+                    debug!("Setting timeout of {new_timeout:?}");
                     *timeout = Some(Box::pin(tokio::time::sleep(new_timeout)));
                     break;
                 }
@@ -446,8 +465,8 @@ impl<S: HttpServer + Unpin> Runner<S> {
 
     async fn read_and_process(&mut self, sockets_index: usize) -> Result<(), io::Error> {
         loop {
-            let (host, socket) = &mut self.sockets[sockets_index];
-            let input_dgrams = match socket.recv(*host, &mut self.recv_buf) {
+            let socket = &mut self.sockets[sockets_index];
+            let input_dgrams = match socket.recv(&mut self.recv_buf) {
                 Ok(Some(input_dgrams)) => input_dgrams,
                 Ok(None) => break,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
@@ -456,7 +475,7 @@ impl<S: HttpServer + Unpin> Runner<S> {
                     // like quinn does.
                     //
                     // <https://github.com/quinn-rs/quinn/blob/35fe3379205ed2ace0e6a858f60f3a8a2ff6510e/quinn/src/endpoint.rs#L925-L929>
-                    qdebug!("Ignoring {e} on receive, a peer probably closed its socket");
+                    debug!("Ignoring {e} on receive, a peer probably closed its socket");
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -491,7 +510,7 @@ impl<S: HttpServer + Unpin> Runner<S> {
         let sockets_ready = select_all(
             self.sockets
                 .iter()
-                .map(|(_host, socket)| Box::pin(socket.readable())),
+                .map(|socket| Box::pin(socket.readable())),
         )
         .map(|(res, inx, _)| match res {
             Ok(()) => Ok(Ready::Socket(inx)),
@@ -553,12 +572,7 @@ pub fn run(
     Pin<Box<dyn Future<Output = Res<()>> + 'static>>,
     Vec<SocketAddr>,
 )> {
-    neqo_common::log::init(
-        args.shared
-            .verbose
-            .as_ref()
-            .map(clap_verbosity_flag::Verbosity::log_level_filter),
-    );
+    neqo_common::log::init(args.shared.level_filter());
     args.update_for_tests();
     assert!(!args.key.is_empty(), "Need at least one key");
 
@@ -566,19 +580,16 @@ pub fn run(
 
     let hosts = args.listen_addresses();
     if hosts.is_empty() {
-        qerror!("No valid hosts defined");
+        error!("No valid hosts defined");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "No hosts").into());
     }
-    let sockets: Vec<(SocketAddr, crate::udp::Socket)> = hosts
+    let sockets: Vec<crate::udp::Socket> = hosts
         .into_iter()
         .map(|host| {
             let socket = crate::udp::Socket::bind(host)?;
-            qinfo!(
-                "Server waiting for connection on: {:?}",
-                socket.local_addr()
-            );
+            info!("Server waiting for connection on: {}", socket.local_addr());
 
-            Ok((host, socket))
+            Ok(socket)
         })
         .collect::<Result<_, io::Error>>()?;
 
@@ -605,11 +616,76 @@ pub fn run(
     }
 }
 
+/// Test helpers shared by `http09::tests` and `http3::tests`.
+#[cfg(test)]
+pub(super) mod test_support {
+    use std::fs;
+
+    use neqo_transport::{Connection, INITIAL_LOCAL_MAX_STREAM_DATA};
+    use test_fixture::{DEFAULT_ALPN, ProcessServer, default_client, handshake_with_server, now};
+
+    use super::Args;
+    use crate::temp_dir::TempDir;
+
+    /// The inner server [`reported_on_close`] drives.
+    pub(super) trait StatsServer: super::HttpServer {
+        fn transport(&mut self) -> &mut dyn ProcessServer;
+    }
+
+    /// [`Args`] for the ALPN that [`default_client`] offers.
+    pub(super) fn alpn_args() -> Args {
+        let mut args = Args::default();
+        args.shared.alpn = DEFAULT_ALPN[0].to_string();
+        args
+    }
+
+    /// Connect a [`default_client`] to `server`.
+    pub(super) fn connect<S: StatsServer>(server: &mut S) -> Connection {
+        let mut client = default_client();
+        handshake_with_server(&mut client, server.transport());
+        server.process_events(now());
+        let out = server.transport().process(None, now()); // NewSessionTicket
+        client.process_input(out.dgram().unwrap(), now());
+        client
+    }
+
+    /// Send `client`'s next datagram to `server` and handle the events.
+    pub(super) fn deliver<S: StatsServer>(server: &mut S, client: &mut Connection) {
+        let out = client.process_output(now());
+        _ = server.transport().process(out.dgram(), now());
+        server.process_events(now());
+    }
+
+    /// A path whose response exceeds the client's stream flow-control window.
+    pub(super) fn blocked_path() -> String {
+        format!("/{}", INITIAL_LOCAL_MAX_STREAM_DATA + 1)
+    }
+
+    /// Connect to `make`'s server and close, returning the records it wrote.
+    pub(super) fn reported_on_close<S: StatsServer>(make: impl FnOnce(&Args) -> S) -> usize {
+        let dir = TempDir::new();
+        let file = dir.path().join("stats.json");
+
+        let mut args = alpn_args();
+        args.shared.stats_file = Some(file.clone());
+        let mut server = make(&args);
+
+        let mut client = connect(&mut server);
+        assert!(!file.exists(), "must only report on close");
+
+        client.close(now(), 0, "bye");
+        deliver(&mut server, &mut client);
+        server.process_events(now()); // Again: a repeat would append a line.
+        fs::read_to_string(&file).map_or(0, |s| s.lines().count())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt;
 
     use neqo_common::{Tos, datagram};
+    use test_fixture::{default_client, fixture_init};
     use tokio::time::timeout;
 
     use super::*;
@@ -617,7 +693,7 @@ mod tests {
     #[derive(Default)]
     struct MockServer {
         batches: Vec<datagram::Batch>,
-        received: usize,
+        destinations: Vec<SocketAddr>,
     }
 
     impl Display for MockServer {
@@ -633,7 +709,9 @@ mod tests {
             _now: Instant,
             _max_datagrams: NonZeroUsize,
         ) -> OutputBatch {
-            self.received += dgrams.into_iter().count();
+            for d in dgrams {
+                self.destinations.push(d.destination());
+            }
             self.batches
                 .pop()
                 .map_or(OutputBatch::None, OutputBatch::DatagramBatch)
@@ -653,17 +731,13 @@ mod tests {
     #[tokio::test]
     async fn ignore_connection_reset() -> Result<(), io::Error> {
         let socket = crate::udp::Socket::bind("127.0.0.1:0")?;
-        let local_addr = socket.local_addr()?;
+        let local_addr = socket.local_addr();
 
         let closed = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let closed_addr = closed.local_addr()?;
         drop(closed);
 
-        let mut runner = Runner::new(
-            MockServer::default(),
-            Box::new(now),
-            vec![(local_addr, socket)],
-        );
+        let mut runner = Runner::new(MockServer::default(), Box::new(now), vec![socket]);
 
         // Draw an ICMP "port unreachable" from the closed port.
         for _ in 0..10 {
@@ -676,7 +750,7 @@ mod tests {
         // Whatever that did to the socket, this datagram from a live peer has to arrive.
         std::net::UdpSocket::bind("127.0.0.1:0")?.send_to(b"ping", local_addr)?;
         timeout(Duration::from_secs(10), async {
-            while runner.server.received == 0 {
+            while runner.server.destinations.is_empty() {
                 if let Ready::Socket(i) = runner.ready().await? {
                     runner.read_and_process(i).await?;
                 }
@@ -686,7 +760,18 @@ mod tests {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "server stopped serving"))??;
 
+        assert!(runner.server.destinations.iter().all(|d| *d == local_addr));
+
         Ok(())
+    }
+
+    #[test]
+    fn reports_nothing_without_the_stats_flag() {
+        fixture_init();
+        let dir = crate::temp_dir::TempDir::new();
+        let file = dir.path().join("stats.json");
+        StatsReporter::new(false, Some(file.clone())).report(&RefCell::new(default_client()));
+        assert!(!file.exists());
     }
 
     #[test]

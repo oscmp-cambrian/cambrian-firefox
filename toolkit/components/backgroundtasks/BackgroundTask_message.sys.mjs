@@ -42,7 +42,8 @@
 // The following flags are intended for automated testing.
 //
 // --sentinel: bracket important output with given sentinel for easy parsing.
-// --randomizationId: set Nimbus/Normandy randomization ID for deterministic bucketing.
+// --randomizationId: set the Nimbus profile group ID (the `group_id`
+// randomization unit) for deterministic bucketing.
 // --disable-alerts-service: do not show system/OS-level alerts.
 // --no-experiments: don't talk to Remote Settings server at all.
 // --no-datareporting: set `datareporting.healthreport.uploadEnabled=false` in
@@ -58,8 +59,7 @@ import { BackgroundTasksUtils } from "resource://gre/modules/BackgroundTasksUtil
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  ClientEnvironmentBase:
-    "resource://gre/modules/components-utils/ClientEnvironment.sys.mjs",
+  ClientID: "resource://gre/modules/ClientID.sys.mjs",
   ExperimentAPI: "resource://nimbus/ExperimentAPI.sys.mjs",
   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   IndexedDB: "resource://gre/modules/IndexedDB.sys.mjs",
@@ -106,7 +106,7 @@ function monkeyPatchRemoteSettingsClients({ experiments = [] }) {
   // Settings server, which will cause test failures. Additionally, return
   // `experiments` from both Nimbus collections. These collections each only
   // support a subset of features -- the secureExperiments collection, e.g.,
-  // only supports recipes that have at least one of `newtabTrainhopAddon`,
+  // only supports recipes that have at least one of
   // `newtabTrainhopAddonDeployment` and `prefFlips`, but the
   // `RemoteSettingsExperimentLoader` will filter out the recipes from each
   // collection based on their supported features.
@@ -227,16 +227,22 @@ async function handleCommandLine(commandLine) {
     }
   }
 
-  // Allow to override Nimbus randomization ID with `--randomizationId ...`.
+  // Allow to override the Nimbus profile group ID with `--randomizationId ...`.
   let randomizationId = commandLine.handleFlagWithParam(
     "randomizationId",
     CASE_INSENSITIVE
   );
   if (randomizationId) {
     console.log(`Saw --randomizationId: ${randomizationId}`);
-    Services.prefs.setCharPref("app.normandy.user_id", randomizationId);
+    try {
+      await lazy.ClientID.setProfileGroupID(randomizationId);
+    } catch (e) {
+      console.error(e);
+    }
   }
-  outputInfo({ randomizationId: lazy.ClientEnvironmentBase.randomizationId });
+  outputInfo({
+    randomizationId: await lazy.ClientID.getProfileGroupID(),
+  });
 
   // Allow to override Nimbus experiments with `--experiments /path/to/data.json`.
   let experiments = commandLine.handleFlagWithParam(

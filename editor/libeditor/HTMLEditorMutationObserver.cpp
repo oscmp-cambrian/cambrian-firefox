@@ -18,13 +18,13 @@
 #include "mozilla/RefPtr.h"
 #include "mozilla/dom/AncestorIterator.h"
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/Range.h"
 #include "mozInlineSpellChecker.h"
 #include "nsContentUtils.h"
 #include "nsIContent.h"
 #include "nsIContentInlines.h"
 #include "nsIMutationObserver.h"
 #include "nsINode.h"
-#include "nsRange.h"
 #include "nsThreadUtils.h"
 
 namespace mozilla {
@@ -411,13 +411,13 @@ void HTMLEditor::DoContentInserted(nsIContent* aChild,
         return;
       }
 
-      RefPtr<nsRange> range = nsRange::Create(aChild);
-      range->SelectNodesInContainer(container, aChild, endContent);
       DebugOnly<nsresult> rvIgnored =
-          mInlineSpellChecker->SpellCheckRangeIgnoringWordAtCaret(range);
+          mInlineSpellChecker->SpellCheckNodesIgnoringWordAtCaret(
+              *container, *aChild, *endContent);
       NS_WARNING_ASSERTION(
           rvIgnored == NS_ERROR_NOT_INITIALIZED || NS_SUCCEEDED(rvIgnored),
-          "mozInlineSpellChecker::SpellCheckRange() failed, but ignored");
+          "mozInlineSpellChecker::SpellCheckNodesIgnoringWordAtCaret() "
+          "failed, but ignored");
     }
   }
 }
@@ -491,25 +491,26 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY void HTMLEditor::CharacterDataChanged(
   // We don't need to handle our own modifications
   // (If firing textupdate, then we do want to run spell check,
   //  since the textupdate handler may update the DOM arbitrarily.)
-  if (!mInlineSpellChecker || !aContent->IsEditable() ||
+  if (!mInlineSpellChecker || !aContent->IsText() || !aContent->IsEditable() ||
       (GetTopLevelEditSubAction() != EditSubAction::eNone &&
        !IsFiringTextUpdate())) {
     return;
   }
 
   nsIContent* parent = aContent->GetParent();
-  if (!parent || !parent->InclusiveDescendantMayNeedSpellchecking(this)) {
+  // Only the modified node is checked; an element sibling does not make it
+  // eligible for spellchecking.
+  if (!parent || !mozInlineSpellChecker::ShouldSpellCheckNode(this, aContent)) {
     return;
   }
 
-  RefPtr<nsRange> range = nsRange::Create(aContent);
-  range->SelectNodesInContainer(parent, aContent, aContent);
   DebugOnly<nsresult> rvIgnored =
-      mInlineSpellChecker->SpellCheckRangeIgnoringWordAtCaret(range);
+      mInlineSpellChecker->SpellCheckNodesIgnoringWordAtCaret(
+          *parent, *aContent, *aContent);
 }
 
 nsresult HTMLEditor::RunOrScheduleOnModifyDocument(
-    const nsIContent* aContentWillBeRemoved /* = nullptr */) {
+    const nsIContent* /*aContentWillBeRemoved = nullptr */) {
   if (mPendingDocumentModifiedRunner) {
     return NS_OK;  // We've already posted same runnable into the queue.
   }

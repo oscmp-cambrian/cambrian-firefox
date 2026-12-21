@@ -18,5 +18,5 @@ if [[ -z "$archive" ]]; then
   printf 'mach package produced no native release archive in %s/dist\n' "$MOZ_OBJDIR" >&2
   exit 1
 fi
-output=${CAMBRIAN_PACKAGE_OUTPUT:-$source_root/CambrianFirefox-157.0-ubuntu.tar.xz}
+output=${CAMBRIAN_PACKAGE_OUTPUT:-$source_root/CambrianFirefox-162.0.1-ubuntu.tar.xz}
 python3 "$source_root/cambrian/stage_package.py" "$archive" "$output" --source-root "$source_root" --objdir "$MOZ_OBJDIR" --mozconfig "$MOZCONFIG"

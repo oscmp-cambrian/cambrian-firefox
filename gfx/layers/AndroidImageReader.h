@@ -12,9 +12,11 @@
 #include "GLImages.h"
 #include "ImageContainer.h"
 #include "mozilla/Atomics.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/Monitor.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/StaticPtr.h"
+#include "mozilla/ThreadSafeWeakPtr.h"
 #include "mozilla/UniquePtrExtensions.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Types.h"
@@ -94,6 +96,7 @@ class AndroidImageWrapper {
                                mozilla::UniqueFileHandle&& aWriteFenceFd);
 
   mozilla::UniqueFileHandle CloneWriteFenceFd();
+  bool WaitForWriteFence(gl::GLContext* aGL);
 
   void SetReadFenceFd(UniqueFileHandle&& aFenceFd);
 
@@ -118,13 +121,21 @@ class AndroidImageWrapper {
  * ANativeWindow. And it allows to get AHardwareBuffer from AImage.
  * AHardwareBuffer wraps android GraphicBuffer.
  */
-class AndroidImageReader final {
+class AndroidImageReader final
+    : public SupportsThreadSafeWeakPtr<AndroidImageReader> {
  public:
-  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(AndroidImageReader)
+  MOZ_DECLARE_REFCOUNTED_TYPENAME(AndroidImageReader)
+
+  virtual ~AndroidImageReader();
 
   static already_AddRefed<AndroidImageReader> Create();
 
   explicit AndroidImageReader();
+
+  // Stop acquiring images and drop the cached image when the decoder shuts
+  // down. Images retained by consumers keep this reader alive until they are
+  // released.
+  void Shutdown();
 
   bool UpdateTexImage(AndroidMediaCodecFrameId aFrameId, gl::GLContext* aGL,
                       GLuint aTexture, AndroidImageWrapper** aImage);
@@ -164,7 +175,8 @@ class AndroidImageReader final {
  protected:
   friend class AndroidImageWrapper;
 
-  virtual ~AndroidImageReader();
+  bool AcquirePendingImage() MOZ_REQUIRES(mMonitor);
+
   bool Init();
   void ReleaseResources();
 
@@ -172,13 +184,18 @@ class AndroidImageReader final {
 
   Monitor mMonitor;
 
+  bool mRegistered = false;
   bool mInited MOZ_GUARDED_BY(mMonitor) = false;
-  AImageReader* mAImageReader MOZ_GUARDED_BY(mMonitor);
-  ANativeWindow* mNativeWindow MOZ_GUARDED_BY(mMonitor);
+  AImageReader* mAImageReader MOZ_GUARDED_BY(mMonitor) = nullptr;
+  ANativeWindow* mNativeWindow MOZ_GUARDED_BY(mMonitor) = nullptr;
   AndroidMediaCodecFrameId mCurrentFrameId MOZ_GUARDED_BY(mMonitor);
   RefPtr<AndroidImageWrapper> mCurrentImage MOZ_GUARDED_BY(mMonitor);
+  // A rendered codec buffer remains outstanding across notification timeouts.
+  // Keep its identity until its AImage has been acquired.
+  Maybe<AndroidMediaCodecFrameId> mPendingFrameId MOZ_GUARDED_BY(mMonitor);
   bool mWaitingFrameAvailable MOZ_GUARDED_BY(mMonitor) = false;
   bool mIsPendingNextImage MOZ_GUARDED_BY(mMonitor) = false;
+  bool mShuttingDown MOZ_GUARDED_BY(mMonitor) = false;
 
   mozilla::Atomic<int32_t> mAcquiredImageCount{0};
 
@@ -222,7 +239,7 @@ class GpuProcessAndroidImageReaderMap {
     explicit ImageReaderHolder(AndroidImageReader* aImageReader);
     ~ImageReaderHolder();
 
-    AndroidImageReader* mImageReader = nullptr;
+    ThreadSafeWeakPtr<AndroidImageReader> mImageReader;
     AndroidImageConsumer* mImageConsumer = nullptr;
   };
 

@@ -10,7 +10,6 @@
 use crate::Zero;
 use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
-use crate::values::CSSFloat;
 use crate::values::computed::basic_shape::InsetRect as ComputedInsetRect;
 use crate::values::computed::{
     Context, LengthPercentage as ComputedLengthPercentage, ToComputedValue,
@@ -41,8 +40,15 @@ pub type ClipPath = generic::GenericClipPath<BasicShape, SpecifiedUrl>;
 /// A specified `shape-outside` value.
 pub type ShapeOutside = generic::GenericShapeOutside<BasicShape, Image>;
 
+/// A specified `border-shape` value.
+pub type BorderShape = generic::GenericBorderShape<BasicShape>;
+
+/// A specified `border-shape` component.
+pub type BorderShapeComponent = generic::GenericBorderShapeComponent<BasicShape>;
+
 /// A specified basic shape.
-pub type BasicShape = generic::GenericBasicShape<Angle, Position, LengthPercentage, BasicShapeRect>;
+pub type BasicShape =
+    generic::GenericBasicShape<Angle, AxisPosition, Position, LengthPercentage, BasicShapeRect>;
 
 /// The specified value of `inset()`.
 pub type InsetRect = generic::GenericInsetRect<LengthPercentage>;
@@ -61,10 +67,14 @@ pub type Polygon = generic::GenericPolygon<LengthPercentage>;
 
 /// The specified value of `PathOrShapeFunction`.
 pub type PathOrShapeFunction =
-    generic::GenericPathOrShapeFunction<Angle, Position, LengthPercentage>;
+    generic::GenericPathOrShapeFunction<Angle, AxisPosition, Position, LengthPercentage>;
 
 /// The specified value of `ShapeCommand`.
-pub type ShapeCommand = generic::GenericShapeCommand<Angle, Position, LengthPercentage>;
+pub type ShapeCommand =
+    generic::GenericShapeCommand<Angle, AxisPosition, Position, LengthPercentage>;
+
+/// The specified value for position type of `AxisEndPoint`.
+pub type AxisPosition = generic::AxisPosition<LengthPercentage>;
 
 /// The specified value of `xywh()`.
 /// Defines a rectangle via offsets from the top and left edge of the reference box, and a
@@ -279,6 +289,42 @@ impl Parse for ShapeOutside {
             ShapeOutside::Box,
             AllowedBasicShapes::SHAPE_OUTSIDE,
         )
+    }
+}
+
+impl Parse for BorderShape {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        use thin_vec::ThinVec;
+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+            return Ok(Self(ThinVec::new()));
+        }
+        fn parse_component(
+            context: &ParserContext,
+            input: &mut Parser,
+        ) -> Result<(BasicShape, Option<generic::BorderShapeGeometryBox>), ParseError> {
+            let shape =
+                BasicShape::parse(context, input, AllowedBasicShapes::ALL, ShapeType::Filled)?;
+            let geometry_box = input.try_parse(generic::BorderShapeGeometryBox::parse).ok();
+            Ok((shape, geometry_box))
+        }
+        let first = parse_component(context, input)?;
+        let second = input.try_parse(|i| parse_component(context, i)).ok();
+        let len = 1 + second.is_some() as usize;
+        let mut components = ThinVec::with_capacity(len);
+        for (i, (shape, geometry_box)) in [Some(first), second].into_iter().flatten().enumerate() {
+            components.push(BorderShapeComponent {
+                shape,
+                geometry_box: geometry_box
+                    .unwrap_or_else(|| generic::border_shape_default_geometry_box(i, len)),
+            });
+        }
+        // A pair with the same shape and box collapses to one component.
+        if let [first, second] = components.as_slice() {
+            if first == second {
+                components.truncate(1);
+            }
+        }
+        Ok(Self(components))
     }
 }
 
@@ -672,7 +718,7 @@ impl ToComputedValue for BasicShapeRect {
     }
 }
 
-impl generic::Shape<Angle, Position, LengthPercentage> {
+impl generic::Shape<Angle, AxisPosition, Position, LengthPercentage> {
     /// Parse the inner arguments of a `shape` function.
     /// shape() = shape(<fill-rule>? from <coordinate-pair>, <shape-command>#)
     fn parse_function_arguments(
@@ -878,7 +924,7 @@ impl generic::CommandEndPoint<Position, LengthPercentage> {
     }
 }
 
-impl generic::AxisEndPoint<LengthPercentage> {
+impl generic::AxisEndPoint<AxisPosition, LengthPercentage> {
     /// Parse <horizontal-line-command>
     pub fn parse_hline(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         use cssparser::Token;
@@ -930,40 +976,20 @@ impl generic::AxisEndPoint<LengthPercentage> {
 }
 
 impl ToComputedValue for generic::AxisPosition<LengthPercentage> {
-    type ComputedValue = generic::AxisPosition<ComputedLengthPercentage>;
+    type ComputedValue = ComputedLengthPercentage;
 
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
         match self {
-            Self::LengthPercent(lp) => {
-                Self::ComputedValue::LengthPercent(lp.to_computed_value(context))
-            },
+            Self::LengthPercent(lp) => lp.to_computed_value(context),
             Self::Keyword(word) => {
-                let lp =
-                    LengthPercentage::Percentage(NoCalcPercentage::new(word.as_percentage().0));
-                Self::ComputedValue::LengthPercent(lp.to_computed_value(context))
+                LengthPercentage::Percentage(NoCalcPercentage::new(word.as_percentage().0))
+                    .to_computed_value(context)
             },
         }
     }
 
     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
-        match computed {
-            Self::ComputedValue::LengthPercent(lp) => {
-                Self::LengthPercent(LengthPercentage::from_computed_value(lp))
-            },
-            _ => unreachable!("Invalid state: computed value cannot be a keyword."),
-        }
-    }
-}
-
-impl ToComputedValue for generic::AxisPosition<CSSFloat> {
-    type ComputedValue = Self;
-
-    fn to_computed_value(&self, _context: &Context) -> Self {
-        *self
-    }
-
-    fn from_computed_value(computed: &Self) -> Self {
-        *computed
+        Self::LengthPercent(LengthPercentage::from_computed_value(computed))
     }
 }
 

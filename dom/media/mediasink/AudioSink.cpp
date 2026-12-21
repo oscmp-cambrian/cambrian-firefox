@@ -38,7 +38,7 @@ AudioSink::AudioSink(AbstractThread* aThread,
     : mOwnerThread(aThread),
       mOutputRate(
           DecideAudioPlaybackSampleRate(aInfo, aShouldResistFingerprinting)),
-      mOutputChannels(DecideAudioPlaybackChannels(aInfo)),
+      mOutputChannels(AudioPlaybackChannels(aInfo)),
       mAudibilityMonitor(
           mOutputRate,
           StaticPrefs::dom_media_silence_duration_for_audibility()),
@@ -48,7 +48,7 @@ AudioSink::AudioSink(AbstractThread* aThread,
   InitPlaybackState();
   // Not much to initialize here if there's no audio.
   if (!aInfo.IsValid()) {
-    mProcessedSPSCQueue = MakeUnique<SPSCQueue<AudioDataValue>>(0);
+    mProcessedSPSCQueue = std::make_unique<SPSCQueue<AudioDataValue>>(0);
     return;
   }
   // Twice the limit that trigger a refill.
@@ -58,7 +58,8 @@ AudioSink::AudioSink(AbstractThread* aThread,
       std::clamp(capacitySeconds * mOutputChannels * mOutputRate, 0.,
                  std::numeric_limits<int>::max() - 1.));
   elementCount -= elementCount % mOutputChannels;
-  mProcessedSPSCQueue = MakeUnique<SPSCQueue<AudioDataValue>>(elementCount);
+  mProcessedSPSCQueue =
+      std::make_unique<SPSCQueue<AudioDataValue>>(elementCount);
   SINK_LOG("Ringbuffer has space for {} elements ({} seconds)",
            mProcessedSPSCQueue->Capacity(),
            static_cast<float>(elementCount) / mOutputChannels / mOutputRate);
@@ -164,6 +165,7 @@ void AudioSink::ApplyPlaybackParams(const PlaybackParams& aParams) {
   mAudioStream->SetVolume(aParams.mVolume);
   mAudioStream->SetPlaybackRate(aParams.mPlaybackRate);
   mAudioStream->SetPreservesPitch(aParams.mPreservesPitch);
+  mAudioStream->SetStreamName(aParams.mStreamName);
 }
 
 void AudioSink::ConnectAudioQueues() {
@@ -336,6 +338,11 @@ RefPtr<MediaSink::EndedPromise> AudioSink::ResetForReuse(
              "Nothing may be pushed while the sink is stopped for a seek");
   SINK_LOG("ResetForReuse to start time {}", aStartTime.ToMicroseconds());
 
+  // This is safe because the sink is shut down, and all event listeners that
+  // push to this queue are disconnected at this time and nobody can be writing
+  // to it.
+  mProcessedSPSCQueue->ResetProducerThreadId();
+
   ApplyPlaybackParams(aParams);
 
   // Re-establish the same initial playback accounting as a freshly constructed
@@ -351,8 +358,6 @@ RefPtr<MediaSink::EndedPromise> AudioSink::ResetForReuse(
   mLastProcessedPacket = Nothing();
   mConverter = nullptr;
 
-  // Resuming into a playing state. A pause taken before the seek leaves the
-  // backend stopped, in which case this restarts it for real.
   mAudioStream->Resume();
 
   // Must precede ConnectAudioQueues() and NotifyAudioNeeded(); see
@@ -589,7 +594,7 @@ void AudioSink::NotifyAudioNeeded() {
         mErrored = true;
         return;
       }
-      mConverter = MakeUnique<AudioConverter>(inConfig, outConfig);
+      mConverter = std::make_unique<AudioConverter>(inConfig, outConfig);
     }
 
     // See if there's a gap in the audio. If there is, push silence into the

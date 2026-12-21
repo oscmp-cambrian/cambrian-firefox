@@ -11,7 +11,6 @@ import errno
 import importlib.metadata
 import shlex
 import sys
-import types
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
@@ -105,8 +104,10 @@ MACH_COMMANDS = {
     ),
     "devtools-compat-test": MachCommandReference("devtools/mach_commands.py"),
     "devtools-node-test": MachCommandReference("devtools/mach_commands.py"),
+    "devtools-update-compat-data": MachCommandReference("devtools/mach_commands.py"),
     "doc": MachCommandReference("tools/moztreedocs/mach_commands.py"),
     "doctor": MachCommandReference("python/mozbuild/mozbuild/mach_commands.py"),
+    "dte-ui-test": MachCommandReference("testing/dte-ui-test/mach_commands.py"),
     "environment": MachCommandReference("python/mozbuild/mozbuild/mach_commands.py"),
     "eslint": MachCommandReference("tools/lint/mach_commands.py"),
     "event-into-legacy": MachCommandReference(
@@ -164,6 +165,9 @@ MACH_COMMANDS = {
     "jsshell-bench": MachCommandReference("testing/mach_commands.py"),
     "jstestbrowser": MachCommandReference("layout/tools/reftest/mach_commands.py"),
     "jstests": MachCommandReference("testing/mach_commands.py"),
+    "licenses": MachCommandReference(
+        "python/mozbuild/mozbuild/licensing_commands.py",
+    ),
     "lint": MachCommandReference("tools/lint/mach_commands.py"),
     "logspam": MachCommandReference("tools/mach_commands.py"),
     "mach-commands": MachCommandReference("python/mach/mach/commands/commandinfo.py"),
@@ -224,6 +228,9 @@ MACH_COMMANDS = {
     "run": MachCommandReference("python/mozbuild/mozbuild/mach_commands.py"),
     "run-condprofile": MachCommandReference("testing/condprofile/mach_commands.py"),
     "rusttests": MachCommandReference("testing/mach_commands.py"),
+    "sbom": MachCommandReference(
+        "python/mozbuild/mozbuild/licensing_commands.py",
+    ),
     "settings": MachCommandReference("python/mach/mach/commands/settings.py"),
     "shell-test": MachCommandReference("browser/installer/linux/mach_commands.py"),
     "show-log": MachCommandReference("python/mozbuild/mozbuild/mach_commands.py"),
@@ -244,6 +251,7 @@ MACH_COMMANDS = {
     "test-interventions": MachCommandReference(
         "testing/webcompat/mach_commands.py",
     ),
+    "theme": MachCommandReference("toolkit/themes/tools/mach_commands.py"),
     "tps-build": MachCommandReference("testing/tps/mach_commands.py"),
     "tps-test": MachCommandReference("testing/tps/mach_commands.py"),
     "try": MachCommandReference("tools/tryselect/mach_commands.py"),
@@ -492,9 +500,7 @@ def load_commands_from_file(path: Union[str, Path], module_name=None):
     if module_name is None:
         # Ensure parent module is present otherwise we'll (likely) get
         # an error due to unknown parent.
-        if "mach.commands" not in sys.modules:
-            mod = types.ModuleType("mach.commands")
-            sys.modules["mach.commands"] = mod
+        importlib.import_module("mach.commands")
 
         module_name = f"mach.commands.{uuid.uuid4().hex}"
 

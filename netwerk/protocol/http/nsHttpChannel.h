@@ -50,8 +50,6 @@ namespace net {
 class nsChannelClassifier;
 class HttpChannelSecurityWarningReporter;
 
-using DNSPromise = MozPromise<nsCOMPtr<nsIDNSRecord>, nsresult, false>;
-
 //-----------------------------------------------------------------------------
 // nsHttpChannel
 //-----------------------------------------------------------------------------
@@ -96,7 +94,6 @@ class nsHttpChannel final : public HttpBaseChannel,
   // nsIHttpAuthenticableChannel. We can't use
   // NS_DECL_NSIHTTPAUTHENTICABLECHANNEL because it duplicates cancel() and
   // others.
-  NS_IMETHOD GetIsSSL(bool* aIsSSL) override;
   NS_IMETHOD GetProxyMethodIsConnect(bool* aProxyMethodIsConnect) override;
   NS_IMETHOD GetServerResponseHeader(
       nsACString& aServerResponseHeader) override;
@@ -217,7 +214,11 @@ class nsHttpChannel final : public HttpBaseChannel,
   void SetWarningReporter(HttpChannelSecurityWarningReporter* aReporter);
   HttpChannelSecurityWarningReporter* GetWarningReporter();
 
-  bool DataSentToChildProcess() { return LoadDataSentToChildProcess(); }
+  // Overrides when the cached response became available, for callers that
+  // waited on it before AsyncOpen (e.g. DocumentLoadListener waiting for an
+  // in-flight speculation-rules prefetch). Cleared if the load goes to the
+  // network.
+  void SetCacheReadStart(TimeStamp aTime) { mCacheReadStart = aTime; }
 
   enum class SnifferType { Media, Image };
   void DisableIsOpaqueResponseAllowedAfterSniffCheck(SnifferType aType);
@@ -229,6 +230,13 @@ class nsHttpChannel final : public HttpBaseChannel,
   const nsACString& GetLNAPromptAction() const { return mLNAPromptAction; }
 
   void AsyncOpenFinal(TimeStamp aTimeStamp);
+
+  // For a navigation activated from a speculation-rules prefetch record:
+  // read the response from the cache entry stored under aURI (the one the
+  // record holds) instead of looking up the request URI, which could pick a
+  // different No-Vary-Search-equivalent entry. Must be called before
+  // AsyncOpen().
+  nsresult SetNavigationalPrefetchCacheURI(nsIURI* aURI);
 
   [[nodiscard]] nsresult OpenCacheEntry(bool isHttps);
   [[nodiscard]] nsresult OpenCacheEntryInternal(bool isHttps);
@@ -317,6 +325,10 @@ class nsHttpChannel final : public HttpBaseChannel,
   void MaybeResolveProxyAndBeginConnect();
   void MaybeStartDNSPrefetch();
 
+  // Whether the browsing context this load is performed by, or associated
+  // with, is forced offline (BrowsingContext.forceOffline).
+  bool IsForcedOffline() const;
+
   // Based on the proxy configuration determine the strategy for resolving the
   // end server host name.
   nsIHttpChannelInternal::ProxyDNSStrategy ComputeProxyDNSStrategy();
@@ -403,6 +415,8 @@ class nsHttpChannel final : public HttpBaseChannel,
   void ProcessSSLInformation();
   bool IsHTTPS();
 
+  [[nodiscard]] nsresult ContinueOnStartRequestAfterFallback(nsresult);
+  [[nodiscard]] nsresult ContinueOnStartRequestWithoutFallback();
   [[nodiscard]] nsresult ContinueOnStartRequest1(nsresult);
   [[nodiscard]] nsresult ContinueOnStartRequest2(nsresult);
   [[nodiscard]] nsresult ContinueOnStartRequest3(nsresult);
@@ -442,6 +456,10 @@ class nsHttpChannel final : public HttpBaseChannel,
   void UpdateInhibitPersistentCachingFlag();
   bool ParseDictionary(nsICacheEntry* aEntry, nsHttpResponseHead* aResponseHead,
                        bool aModified);
+  // RFC 9842 section 9.3: dictionaries may only be registered from, and used
+  // for, responses that are readable by the requesting context.
+  // aCheckResponse also runs the CORS check on the received response.
+  bool IsReadableForDictionaries(bool aCheckResponse);
   [[nodiscard]] nsresult AddCacheEntryHeaders(nsICacheEntry* entry,
                                               bool aModified);
   [[nodiscard]] nsresult UpdateCacheEntryHeaders(nsICacheEntry* entry,
@@ -471,8 +489,6 @@ class nsHttpChannel final : public HttpBaseChannel,
           aContinueOnStopRequestFunc);
   [[nodiscard]] MOZ_NEVER_INLINE nsresult
   DoConnect(HttpTransactionShell* aTransWithStickyConn = nullptr);
-  [[nodiscard]] nsresult DoConnectActual(
-      HttpTransactionShell* aTransWithStickyConn);
   [[nodiscard]] nsresult ContinueOnStopRequestAfterAuthRetry(
       nsresult aStatus, bool aAuthRetry, bool aIsFromNet, bool aContentComplete,
       HttpTransactionShell* aTransWithStickyConn);
@@ -553,6 +569,10 @@ class nsHttpChannel final : public HttpBaseChannel,
   [[nodiscard]] nsresult SetupByteRangeRequest(int64_t partialLen);
   void UntieByteRangeRequest();
   void UntieValidationRequest();
+  // Drop everything OnCacheEntryCheck armed on this channel (conditional or
+  // byte-range headers, the cached response head, the cache input stream and
+  // the alt-data type) once the entry it examined is not going to be used.
+  void DiscardCacheEntryCheckState();
   [[nodiscard]] nsresult OpenCacheInputStream(nsICacheEntry* cacheEntry,
                                               bool startBuffering);
 
@@ -627,7 +647,7 @@ class nsHttpChannel final : public HttpBaseChannel,
   RefPtr<HttpTransactionShell> mTransaction;
   RefPtr<HttpTransactionShell> mTransactionSticky;
 
-  uint64_t mLogicalOffset{0};
+  Atomic<uint64_t, Relaxed> mLogicalOffset{0};
 
   // cache specific data
   nsCOMPtr<nsICacheEntry> mCacheEntry;
@@ -644,10 +664,17 @@ class nsHttpChannel final : public HttpBaseChannel,
   nsCOMPtr<nsICacheEntry> mORBValidationCacheEntry;
 
   nsCOMPtr<nsIURI> mCacheEntryURI;
+  nsCOMPtr<nsIURI> mNavigationalPrefetchCacheURI;
   nsCString mCacheIdExtension;
 
   // We must close mCacheInputStream explicitly to avoid leaks.
   AutoClose<nsIInputStream> mCacheInputStream;
+  // Alt-data stream opened, and validated, by OpenCacheInputStream() for
+  // SERIALIZE delivery.  Holding it open prevents the alt-data from being
+  // replaced before it is handed to the consumer.  Ownership moves to the
+  // first caller of GetAlternativeDataInputStream(), so the channel does not
+  // block later alt-data writes by keeping it open.
+  nsCOMPtr<nsIInputStream> mAltDataInputStream;
   RefPtr<nsInputStreamPump> mCachePump;
   UniquePtr<nsHttpResponseHead> mCachedResponseHead;
   nsCOMPtr<nsITransportSecurityInfo> mCachedSecurityInfo;
@@ -747,10 +774,6 @@ class nsHttpChannel final : public HttpBaseChannel,
     // True only when we are between Resume and async fire of mCallOnResume.
     // Used to suspend any newly created pumps in mCallOnResume handler.
     (uint32_t, AsyncResumePending, 1),
-
-    // True if the data will be sent from the socket process to the
-    // content process directly.
-    (uint32_t, DataSentToChildProcess, 1),
 
     (uint32_t, UseHTTPSSVC, 1),
     (uint32_t, WaitHTTPSSVCRecord, 1)
@@ -879,8 +902,18 @@ class nsHttpChannel final : public HttpBaseChannel,
   // Backstop timer armed while parked in AwaitingCacheCallbacks(); if the
   // cache entry callback never arrives we give up and race to the network.
   nsCOMPtr<nsITimer> mCacheWaitTimer;
+  // Serializes OnCacheEntryCheck, which the cache may run on its I/O thread,
+  // with the main-thread backstop timeout and cancel.  OnCacheEntryCheck holds
+  // it for its whole run, so the timeout either fires before the check (which
+  // then sees mCacheWaitTimedOut and declines) or after it has completely armed
+  // the cached state (which the timeout then discards); never in between.
+  // Likewise a cancel sets mCanceled under it, so no check writes the cached
+  // state while the abort path reads it.
+  Mutex mCacheWaitLock{"nsHttpChannel::mCacheWaitLock"};
   // Set once the cache-wait backstop has fired and we've forced the network,
-  // so a late OnCacheEntryAvailable callback is ignored.
+  // so a late OnCacheEntryCheck or OnCacheEntryAvailable callback is declined.
+  // Written on the main thread under mCacheWaitLock; OnCacheEntryCheck reads
+  // it under the lock, main-thread readers need no lock.
   bool mCacheWaitTimedOut{false};
   // Tri-state to track whether anti-tracking classification happened
   // and has completed or not.
@@ -907,14 +940,6 @@ class nsHttpChannel final : public HttpBaseChannel,
   bool mBypassCacheWriterSet{false};
 
   TimeStamp mNavigationStartTimeStamp;
-
-  // Promise that blocks connection creation when we want to resolve the
-  // origin host name to be able to give the configured proxy only the
-  // resolved IP to not leak names.
-  MozPromiseHolder<DNSPromise> mDNSBlockingPromise;
-  // When we hit DoConnect before the resolution is done, Then() will be set
-  // here to resume DoConnect.
-  RefPtr<DNSPromise> mDNSBlockingThenable;
 
   // We update the value of mProxyConnectResponseHead when OnStartRequest is
   // called and reset the value when we switch to another failover proxy. It is

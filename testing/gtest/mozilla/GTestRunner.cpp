@@ -17,6 +17,9 @@
 #endif
 #ifdef XP_WIN
 #  include "mozilla/ipc/WindowsMessageLoop.h"
+#  if defined(MOZ_SANDBOX)
+#    include "sandboxBroker.h"
+#  endif
 #endif
 
 using ::testing::EmptyTestEventListener;
@@ -26,6 +29,10 @@ using ::testing::TestInfo;
 using ::testing::TestPartResult;
 using ::testing::TestSuite;
 using ::testing::UnitTest;
+
+#ifdef MOZ_CODE_COVERAGE
+extern "C" void __gcov_dump();
+#endif
 
 namespace mozilla {
 
@@ -60,8 +67,13 @@ class MozillaPrinter : public EmptyTestEventListener {
                    ",\"source\":\"gtest\",\"name\":\"gtest\",\"tests\":{}");
   }
 
-  virtual void OnTestProgramEnd(const UnitTest& aUnitTest) override {
+  virtual void OnTestProgramEnd(const UnitTest& /*aUnitTest*/) override {
     MOZ_LOG_ACTION("suite_end", ",\"source\":\"gtest\"");
+
+#ifdef MOZ_CODE_COVERAGE
+    __gcov_dump();
+#endif
+
     if (mLogFile) {
       fclose(mLogFile);
       mLogFile = nullptr;
@@ -202,6 +214,10 @@ int RunGTestFunc(int* argc, char** argv) {
 
   ScopedXPCOM xpcom("GTest");
 
+#if defined(MOZ_SANDBOX) && defined(XP_WIN)
+  SandboxBroker::CacheGeckoDirs();
+#endif
+
 #ifdef XP_WIN
   mozilla::ipc::windows::InitUIThread();
 #endif
@@ -255,6 +271,8 @@ int RunGTestFunc(int* argc, char** argv) {
   // storage, making it hard to test instrumentation).
   Preferences::SetInt("telemetry.fog.test.activity_limit", -1);
   Preferences::SetInt("telemetry.fog.test.inactivity_limit", -1);
+  // Slow down early "events" pings to make testing easier.
+  Preferences::SetBool("telemetry.fog.test.decelerate_early_events", true);
   // Prevent idle-daily from firing during tests.
   Preferences::SetInt("idle.lastDailyNotification",
                       int32_t(PR_Now() / PR_USEC_PER_SEC));

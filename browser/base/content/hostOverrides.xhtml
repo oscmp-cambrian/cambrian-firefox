@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<!-- This Source Code Form is subject to the terms of the Mozilla Public
+   - License, v. 2.0. If a copy of the MPL was not distributed with this
+   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+  <head>
+    <title>Host Overrides</title>
+    <link rel="stylesheet" href="chrome://browser/content/hostOverrides.css"/>
+  </head>
+  <body>
+    <header>
+      <h1>Host Overrides</h1>
+      <p>Route an exact hostname to an IPv4 address on every port in this profile.
+        Use a direct connection. Proxies and HTTP/3 are unsupported.</p>
+      <p id="risk"><strong>Insecure TLS</strong> allows some invalid certificates.
+        Only enable it for a trusted test server. HSTS and pinning still apply.</p>
+    </header>
+    <main>
+      <p id="empty">No mappings in this list. Apply to use ordinary DNS.</p>
+      <div id="rows"></div>
+      <button id="add">Add mapping</button>
+      <button id="reset">Reset all…</button>
+    </main>
+    <footer>
+      <p id="status" role="alert"></p>
+      <p>Apply closes pooled connections and can interrupt requests. Cached pages may
+        still show old content. Reload with <kbd>Ctrl+Shift+R</kbd> to test the change.</p>
+      <div class="actions">
+        <button id="cancel">Cancel</button>
+        <button id="apply">Apply</button>
+      </div>
+    </footer>
+    <dialog id="clear" aria-labelledby="question">
+      <h2 id="question">Remove all mappings?</h2>
+      <p>Apply saves this change. Cancel discards it.</p>
+      <div class="actions">
+        <button id="keep" autofocus="autofocus">Keep mappings</button>
+        <button id="removeAll">Remove all</button>
+      </div>
+    </dialog>
+    <template id="entry">
+      <fieldset>
+        <legend></legend>
+        <div class="fields">
+          <label>Hostname<input class="host" placeholder="shop.example" spellcheck="false"/></label>
+          <label>IPv4 address<input class="address" placeholder="192.0.2.10" spellcheck="false"/></label>
+          <button class="remove">Remove</button>
+        </div>
+        <label class="tls">
+          <input type="checkbox" aria-describedby="risk"/> Allow insecure TLS
+        </label>
+        <strong class="warning" hidden="hidden">Certificate checks relaxed</strong>
+        <div class="error"></div>
+      </fieldset>
+    </template>
+    <script src="chrome://browser/content/hostOverrides.js"></script>
+  </body>
+</html>

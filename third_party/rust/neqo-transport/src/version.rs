@@ -5,13 +5,14 @@
 // except according to those terms.
 
 use enum_map::Enum;
-use neqo_common::qdebug;
+use serde::Serialize;
+use tracing::debug;
 
 use crate::{Error, Res};
 
 pub type Wire = u32;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Enum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Enum, Serialize)]
 #[repr(u32)]
 pub enum Version {
     Version2 = 0x6b33_43cf,
@@ -194,7 +195,7 @@ impl Config {
     /// Overwrite the initial value; used by the `Server` when handling new connections
     /// and by the client on resumption.
     pub(crate) fn set_initial(&mut self, initial: Version) {
-        qdebug!(
+        debug!(
             "Overwrite initial version {:?} ==> {initial:?}",
             self.initial
         );
