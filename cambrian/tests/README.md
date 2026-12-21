@@ -43,6 +43,11 @@ by rejection after switching to normal mode. Each negative TLS check requires a
 new server-side handshake error. Mapping changes/removal, a live proxy control,
 and the normal/insecure/ordinary toolbar indicators are also checked.
 
+On Firefox 162 the harness also reads a cacheable response, changes the
+destination through the manager, and checks the selected tab’s configured
+address and cache guidance. A cache-only fetch must still return the old
+server’s address. A reload must return the new server’s address.
+
 ## Manual fixture
 
 To keep a server running for interactive use, import this module and generate

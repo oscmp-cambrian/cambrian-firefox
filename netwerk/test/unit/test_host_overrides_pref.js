@@ -140,7 +140,7 @@ add_task(async function test_validate_draft_without_writing() {
   ]) {
     Assert.throws(
       () => Services.dns.normalizeHostOverrides(draft),
-      /NS_ERROR_INVALID_ARG/
+      error => error.result === Cr.NS_ERROR_INVALID_ARG
     );
     Assert.equal(Services.prefs.getCharPref("network.host_overrides"), saved);
     Assert.deepEqual((await resolve("localhost")).addresses, ["192.0.2.10"]);

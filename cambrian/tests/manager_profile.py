@@ -15,7 +15,7 @@ def visit(binary, profile, change=False):
     (profile / "user.js").write_text(f'user_pref("marionette.port", {port});\n')
     with subprocess.Popen([
         binary, "--headless", "--no-remote", "--profile", str(profile),
-        "--marionette", "--remote-allow-system-access", "about:blank",
+        "--marionette", "about:blank",
     ], env={**os.environ, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1"}) as browser:
         try:
             wait_port(port, browser)

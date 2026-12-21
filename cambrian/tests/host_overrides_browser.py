@@ -134,6 +134,13 @@ def content(m, script, args=None):
 
 def check_result(check, records, baseline):
     result_obj = check.get("result") if isinstance(check.get("result"), dict) else {}
+    if check["name"] == "manager-cache":
+        return (
+            result_obj.get("original") == result_obj.get("cached") == "127.0.0.2"
+            and result_obj.get("reloaded") == "127.0.0.1"
+            and "127.0.0.1" in result_obj.get("configured", "")
+            and "Cached" in result_obj.get("tooltip", "")
+        )
     if check["name"] == "process-path":
         if check["expected"] == "parent":
             return result_obj.get("socketProcessAPI") is False and result_obj.get("parent") is True
@@ -236,6 +243,44 @@ def probe(marionette, url):
     return result
 
 
+def change_peer_with_cache(client):
+    read_peer = """
+        return fetch("/cached", {mode: "same-origin", cache: arguments[0]})
+          .then(response => response.json()).then(item => item.localAddress);
+    """
+    original = content(client, read_peer, ["reload"])
+    client.command("Marionette:SetContext", {"value": "chrome"})
+    try:
+        result = content(client, """
+            const manager = window.openDialog(
+              "chrome://browser/content/hostOverrides.xhtml", "_blank",
+              "chrome,resizable,width=740,height=540"
+            );
+            return new Promise((resolve, reject) => {
+              manager.addEventListener("load", () => {
+                try {
+                  const doc = manager.document;
+                  const host = Array.from(doc.querySelectorAll(".host"))
+                    .find(field => field.value === "dev-test.invalid");
+                  const address = host.closest("fieldset").querySelector(".address");
+                  address.value = "127.0.0.1";
+                  address.dispatchEvent(new manager.Event("input", { bubbles: true }));
+                  doc.getElementById("apply").click();
+                  const label = document.getElementById("host-override-indicator");
+                  resolve({configured: label.value, tooltip: label.tooltipText});
+                } catch (error) {
+                  reject(error);
+                }
+              }, { once: true });
+            });
+        """)
+    finally:
+        client.command("Marionette:SetContext", {"value": "content"})
+    result.update(original=original, cached=content(client, read_peer, ["only-if-cached"]),
+                  reloaded=content(client, read_peer, ["reload"]))
+    return result
+
+
 def indicator(marionette):
     marionette.command("Marionette:SetContext", {"value": "chrome"})
     value = content(marionette, "const el = document.getElementById('host-override-indicator'); if (!el) return null; const rect = el.getBoundingClientRect(); const style = getComputedStyle(el); return {hidden:el.hidden,value:el.value,insecure:el.hasAttribute('insecure'),visible:rect.width>0 && rect.height>0 && style.display!='none' && style.visibility=='visible'};")
@@ -280,7 +325,12 @@ def main():
             env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"
             env["MOZ_LOG"] = "nsHostResolver:5,nsHttp:3"
             env["MOZ_LOG_FILE"] = str(log)
-            browser = subprocess.Popen([args.firefox, "--headless", "--marionette", "--marionette-port", str(marionette_port), "--remote-allow-system-access", "--profile", str(profile), "about:blank"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            flags = ["--remote-allow-system-access"] if args.socket_process != "parent" else []
+            browser = subprocess.Popen(
+                [args.firefox, "--no-remote", "--headless", "--marionette", *flags,
+                 "--profile", str(profile), "about:blank"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
             try:
                 wait_port(marionette_port, browser)
                 marionette = Marionette("127.0.0.1", marionette_port)
@@ -353,7 +403,10 @@ def main():
                     if not args.baseline:
                         marionette.command("WebDriver:Navigate", {"url": f"http://dev-test.invalid:{ports['http']}/page"})
                     try:
-                        chrome_pref(marionette, "network.host_overrides", "dev-test.invalid=127.0.0.1,dns-proof.invalid=127.0.0.2")
+                        if not args.baseline and args.socket_process == "parent":
+                            results["checks"].append({"name": "manager-cache", "result": change_peer_with_cache(marionette)})
+                        else:
+                            chrome_pref(marionette, "network.host_overrides", "dev-test.invalid=127.0.0.1,dns-proof.invalid=127.0.0.2")
                         results["checks"].append({"name": "mapping-change-local", "url": mapped_http, "result": probe(marionette, mapped_http)})
                         chrome_pref(marionette, "network.host_overrides", "dns-proof.invalid=127.0.0.2")
                         results["checks"].append({"name": "mapping-removed", "url": mapped_http, "result": probe(marionette, mapped_http)})

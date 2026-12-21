@@ -26,7 +26,9 @@ async function openManager() {
 
 function editField(input, value) {
   input.value = value;
-  input.dispatchEvent(new input.ownerGlobal.Event("input", { bubbles: true }));
+  input.dispatchEvent(
+    new input.documentGlobal.Event("input", { bubbles: true })
+  );
 }
 
 add_task(async function test_manager() {
@@ -76,7 +78,10 @@ add_task(async function test_manager() {
   get("#add").click();
   editField(get(".host"), "shop.example");
   editField(get(".address"), "192.0.2.12");
-  get("[type=checkbox]").click();
+  const checkbox = get("[type=checkbox]");
+  checkbox.focus();
+  Assert.equal(checkbox.ownerDocument.activeElement, checkbox);
+  EventUtils.synthesizeKey(" ", {}, checkbox.documentGlobal);
   ok(!get(".warning").hidden, "New exception is visible");
   get("#apply").click();
   Assert.equal(
@@ -90,6 +95,37 @@ add_task(async function test_manager() {
   ok(get("#status").textContent.includes("elsewhere"), "Reject stale draft");
   Assert.equal(Services.prefs.getStringPref(PREF), initial);
   get("#cancel").click();
+  await SpecialPowers.popPrefEnv();
+});
+
+add_task(async function test_repair_and_locks() {
+  const malformed = "shop.example=192.0.2.10|insecure,other.example=invalid";
+  await SpecialPowers.pushPrefEnv({ set: [[PREF, malformed]] });
+  let get = await openManager();
+  ok(get("#apply").disabled, "Malformed stored input requires repair");
+  Assert.equal(Services.prefs.getStringPref(PREF), malformed);
+  editField(get("fieldset:last-child .address"), "192.0.2.20");
+  get("#apply").click();
+  Assert.equal(
+    Services.dns.getHostOverride("shop.example"),
+    "192.0.2.10|insecure",
+    "Repair preserves another host’s existing permission"
+  );
+  Assert.equal(Services.dns.getHostOverride("other.example"), "192.0.2.20");
+
+  const repaired = Services.prefs.getStringPref(PREF);
+  get = await openManager();
+  editField(get(".address"), "192.0.2.11");
+  Services.prefs.lockPref(PREF);
+  try {
+    get("#apply").click();
+    ok(get("#apply").disabled, "Recheck lock before writing");
+    ok(get("#status").textContent.includes("locked"), "Explain policy lock");
+  } finally {
+    Services.prefs.unlockPref(PREF);
+    get("#cancel").click();
+  }
+  Assert.equal(Services.prefs.getStringPref(PREF), repaired);
   await SpecialPowers.popPrefEnv();
 });
 
