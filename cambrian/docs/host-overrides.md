@@ -31,6 +31,16 @@ all ports for that hostname. IPv6 targets, wildcards, IP-literal hostnames,
 non-ASCII host text, duplicate entries, malformed entries, and malformed
 lists are rejected as a whole. Hosts absent from the list use ordinary DNS.
 
+### SOCKS routing
+
+With a SOCKS4 or SOCKS5 proxy selected, Firefox sends the mapped IPv4
+address and original port to the proxy even when proxy DNS is enabled.
+The browser retains the hostname for HTTP, SNI, verification and origin
+isolation. A failed proxy does not authorize a direct retry. If using PAC,
+configure only the intended proxy for mapped sites, with no DIRECT fallback.
+The Directory launcher supplies its own PAC and temporary profile.
+SOCKS4 reserves 0.0.0.x for SOCKS4a domain requests. Use routable addresses.
+
 HTTPS RR/SVCB and Alt-Svc are suppressed for an overridden host, including
 speculative connections. HTTP proxy, WebTransport, routed, and H3 connection
 paths are rejected for overridden hosts. Existing HSTS processing remains in

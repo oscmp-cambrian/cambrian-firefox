@@ -109,12 +109,16 @@ def main() -> int:
     docs = source_root / "cambrian" / "docs"
     if docs.is_dir():
         shutil.copytree(docs, bundle / "docs")
+    picker = source_root / "cambrian" / "directory"
+    (bundle / "directory").mkdir()
+    for name in ("picker.py", "picker.html", "picker.js", "picker.css"):
+        shutil.copy2(picker / name, bundle / "directory" / name)
     tests = source_root / "cambrian" / "tests"
-    fixture_files = ("host_overrides_browser.py", "manager_profile.py", "local_server.js", "README.md")
-    if all((tests / name).is_file() for name in fixture_files):
-        (bundle / "tests").mkdir()
-        for name in fixture_files:
-            shutil.copy2(tests / name, bundle / "tests" / name)
+    fixture_files = ("host_overrides_browser.py", "manager_profile.py", "local_server.js",
+                     "socks_proxy.py", "directory_browser.py", "README.md")
+    (bundle / "tests").mkdir()
+    for name in fixture_files:
+        shutil.copy2(tests / name, bundle / "tests" / name)
     launcher = source_root / "cambrian" / "firefox"
     for name in ("firefox", "cambrian-firefox"):
         target = bundle / name

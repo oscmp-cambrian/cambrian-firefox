@@ -44,21 +44,34 @@ dev-test.invalid=127.0.0.2|insecure
 The URL, Host header, TLS SNI, cookies, and origin retain the hostname. Entries
 are comma-separated, IPv4-only, exact hosts, and apply to every port. A blank
 preference removes overrides. Edits abort pooled connections and clear network
-and TLS caches. HSTS and pinning restrictions remain enforced. Proxy,
+and TLS caches. HSTS and pinning restrictions remain enforced. HTTP forward proxies,
 WebTransport, HTTP/3 and alternate routing are unsupported for mapped hosts.
 Read [configuration and limitations](docs/host-overrides.md), the
 [source investigation](docs/host-overrides-investigation.md), and
 [validation/change summary](docs/host-overrides-validation.md). The bundled
 `tests/` directory contains reproducible loopback browser tests.
 
+SOCKS4 and SOCKS5 work with local or proxy DNS. The proxy receives the
+mapped numeric IPv4 destination. HTTP headers and TLS retain the hostname.
+
+## Lab Directory
+
+Run `./cambrian-firefox/firefox --lab-directory` with a Directory reader token
+and a running SOCKS5 endpoint. Choose a lab and an application. The launcher
+keeps these sessions separate from your normal portable profile. See the
+[Directory guide](docs/lab-directory.md) for proxy and CA settings.
+
 ## Build from source
+
+For a reusable Ubuntu toolchain and verified archive, follow the
+[Jenkins build guide](docs/jenkins-builds.md). Jenkins recreates the checkout-specific Python environments for each build.
 
 Use a full Firefox checkout at this repository revision. The workspace's
 sparse packaging worktree contains only `cambrian/`; it is not a build source
 checkout. A reproducible command sequence is:
 
 ```sh
-git clone --branch firefox-162-rain https://github.com/oscmp-cambrian/cambrian-firefox.git
+git clone --branch master https://github.com/oscmp-cambrian/cambrian-firefox.git
 cd cambrian-firefox
 git rev-parse HEAD
 export MOZ_OBJDIR="$HOME/builds/cambrian-firefox-162.0.1/objdir"

@@ -93,7 +93,9 @@ function validate() {
     }
     invalid ||= !!error.textContent;
   }
-  if (Services.prefs.prefIsLocked(pref)) {
+  if (Services.prefs.getBoolPref("cambrian.directory.managed", false)) {
+    statusMessage.textContent = "The Lab Directory manages these mappings.";
+  } else if (Services.prefs.prefIsLocked(pref)) {
     statusMessage.textContent = "This profile’s host overrides are locked.";
   } else if (read() !== saved) {
     statusMessage.textContent =
