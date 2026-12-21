@@ -115,3 +115,26 @@ checks discovery and exclusion after a dependency update. Pass a tooling
 directory as an argument to check its independent install, for example
 `node cambrian/tests/test_node_tooling.cjs browser/components/aboutwelcome` after
 running `npm ci` there.
+
+## Firefox 162 integration
+
+Run `python3 cambrian/tests/test_ci.py` and
+`python3 cambrian/tests/test_directory_picker.py` before building. The
+[CI guide](../docs/jenkins-builds.md) covers the producer and consumer.
+From the exact source revision used to create a package, extract it and run
+
+```sh
+export CAMBRIAN_EVIDENCE="$(mktemp -d)"
+python3 cambrian/ci/verify-package.py /path/to/cambrian-firefox
+```
+
+Use an isolated Linux container where the test user can bind 127.0.0.1:443
+and 127.0.0.2:443. Install NSS certutil, Python 3.9+, Node and OpenSSL.
+The Directory fixture checks two synthetic labs with the same hostname,
+TLS, app removal, cookie isolation, ordinary browsing and proxy refusal.
+It uses a synthetic HTTPS reader endpoint and does not contact a real Directory.
+The restart fixture checks separate profiles. The network fixture also accepts
+`--socks-version 4` or `--socks-version 5`, optionally with
+`--socks-remote-dns`, `--socks-proxy-host ::1` or `--socks-pac`. Inspect
+the JSON reports for numeric destinations, proxied source addresses, HSTS
+rejection, TLS session separation and failure when the proxy disappears.

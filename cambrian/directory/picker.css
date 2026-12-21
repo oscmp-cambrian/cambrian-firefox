@@ -1,0 +1,6 @@
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+main { max-width: 48rem; margin: 8vh auto; padding: 0 1.25rem; }
+input, button, select { font: inherit; padding: .4rem .65rem; max-width: 100%; }
+label { display: block; margin-bottom: .4rem; font-weight: 600; }
+li { margin: .5rem 0; }
+ul { list-style: none; padding: 0; }

@@ -129,6 +129,22 @@ add_task(async function test_repair_and_locks() {
   await SpecialPowers.popPrefEnv();
 });
 
+add_task(async function test_directory_managed_profile() {
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      [PREF, initial],
+      ["cambrian.directory.managed", true],
+    ],
+  });
+  const get = await openManager();
+  editField(get(".address"), "192.0.2.11");
+  ok(get("#apply").disabled, "Directory routes are read-only");
+  ok(get("#status").textContent.includes("Directory"), "Explain ownership");
+  get("#cancel").click();
+  Assert.equal(Services.prefs.getStringPref(PREF), initial);
+  await SpecialPowers.popPrefEnv();
+});
+
 add_task(async function test_selected_tab_mapping() {
   await SpecialPowers.pushPrefEnv({ set: [[PREF, ""]] });
   const label = document.getElementById("host-override-indicator");

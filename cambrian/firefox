@@ -6,6 +6,10 @@ if [[ ! -x "$app" ]]; then
   printf 'CambrianFirefox: missing executable: %s\n' "$app" >&2
   exit 127
 fi
+if [[ ${1:-} == --lab-directory ]]; then
+  shift
+  exec python3 "$root/directory/picker.py" "$@"
+fi
 for arg in "$@"; do
   lower_arg=${arg,,}
   if [[ "$lower_arg" == -private-window* || "$lower_arg" == --private-window* ]]; then

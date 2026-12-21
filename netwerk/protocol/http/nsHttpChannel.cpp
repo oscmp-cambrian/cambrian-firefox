@@ -8187,7 +8187,8 @@ nsresult nsHttpChannel::BeginConnect() {
   if (mProxyInfo) proxyInfo = do_QueryInterface(mProxyInfo);
 
   const bool hostOverride = LookupHostOverride(host).isSome();
-  if (hostOverride && proxyInfo && !proxyInfo->IsDirect()) {
+  const bool mappedSOCKS = hostOverride && proxyInfo && proxyInfo->IsSOCKS();
+  if (hostOverride && proxyInfo && !proxyInfo->IsDirect() && !mappedSOCKS) {
     LOG(("nsHttpChannel::BeginConnect refusing overridden proxied host %s\n",
          host.get()));
     return NS_ERROR_FAILURE;
@@ -8221,8 +8222,9 @@ nsresult nsHttpChannel::BeginConnect() {
   SetGlobalPrivacyControl();
 
   OriginAttributes originAttributes;
+  // Keep mapped SOCKS sessions in the same network partition as HSTS.
   StoragePrincipalHelper::GetOriginAttributesForHttpConnection(
-      this, !!proxyInfo, originAttributes);
+      this, proxyInfo && !mappedSOCKS, originAttributes);
 
   // Adjust mCaps according to our request headers:
   //  - If "Connection: close" is set as a request header, then do not bother

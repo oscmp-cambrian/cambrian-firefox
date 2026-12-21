@@ -19,6 +19,16 @@ Try the new binary with a fresh XDG_STATE_HOME first. To roll back, use the
 old archive with its untouched profile backup. Never open a newer profile
 with an older binary or bypass Firefox's downgrade protection.
 
+## Firefox 162 integrations
+
+- `nsSOCKSIOLayer` captures the mapped IPv4 address for SOCKS4/5.
+  `nsHttpChannel` preserves the network-state partition used by HSTS.
+  See [routing details](host-overrides.md).
+- The [Directory picker](lab-directory.md) uses a separate profile per launch.
+  The manager treats its temporary mapping list as read-only.
+- [Jenkins builds](jenkins-builds.md) reuse a pinned toolchain image.
+  The package includes the fixtures used in its verification.
+
 ## What the user gets
 
 The portable archive contains a launcher, the native browser, build provenance,
@@ -77,7 +87,7 @@ The related changes under `netwerk/protocol/http/` make address substitution
 effective even when Firefox could otherwise reuse or reroute a connection:
 
 - `nsHttpChannel` and `AlternateServices` suppress alternate routing and reject
-  unsupported mapped-host paths, including actual proxy connections.
+  unsupported mapped-host paths, including HTTP and HTTPS forward proxies.
 - `nsHttpConnectionInfo` includes the override address and TLS mode in connection
   identity so different configurations cannot share the same pool key.
 - `nsHttpConnectionMgr` and `ConnectionEntry` prevent cross-origin coalescing
