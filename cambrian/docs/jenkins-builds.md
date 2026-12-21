@@ -17,7 +17,11 @@ Linux amd64 containers and have verified HTTPS access to Harbor. No daemon socke
 is mounted into the compiler container. A shallow, credential-free Git copy and artifacts travel through `docker cp`,
 including when Docker is remote. The compiler container checks out that exact
 commit to populate both source files and the Git index; it does not depend on
-worktree links or an archive paired with an empty index. The compiler runs as the
+worktree links or an archive paired with an empty index. Each compiler container mounts a fresh private tmpfs over
+`/opt/firefox-toolchains/srcdirs` for checkout-specific Python environments.
+This lets Mach replace virtualenv directories without renaming directories
+inherited from a lower image layer. The toolchains stay in the pinned image.
+The compiler runs as the
 image's unprivileged `builder` user; a short root `chown` prepares copied source.
 
 Use trusted owner-controlled source jobs. Do not expose Harbor credentials or

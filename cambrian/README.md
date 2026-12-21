@@ -64,8 +64,7 @@ keeps these sessions separate from your normal portable profile. See the
 ## Build from source
 
 For a reusable Ubuntu toolchain and verified archive, follow the
-[Jenkins build guide](docs/jenkins-builds.md). For a local build, follow
-the steps below.
+[Jenkins build guide](docs/jenkins-builds.md). Jenkins recreates the checkout-specific Python environments for each build.
 
 Use a full Firefox checkout at this repository revision. The workspace's
 sparse packaging worktree contains only `cambrian/`; it is not a build source

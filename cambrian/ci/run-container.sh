@@ -22,7 +22,9 @@ trap 'exit 143' TERM
 git clone --no-local --depth 1 --no-checkout "file://$PWD" "$scratch/git"
 test "$(git -C "$scratch/git" rev-parse HEAD)" = "$(git rev-parse HEAD)"
 git -C "$scratch/git" remote remove origin
+# Mach renames virtualenv directories, which fails across overlay layers.
 container=$(docker create --init --sysctl net.ipv4.ip_unprivileged_port_start=0 --shm-size=1g \
+  --tmpfs /opt/firefox-toolchains/srcdirs:rw,exec,nosuid,nodev,uid=10001,gid=10001,mode=0700 \
   -e BUILDER_IMAGE -e BUILD_URL -e BUILD_JOBS "$BUILDER_IMAGE")
 docker cp "$scratch/git/.git" "$container:/build/source/.git"
 docker start "$container" >/dev/null
