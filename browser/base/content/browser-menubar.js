@@ -9,6 +9,13 @@ document.addEventListener(
 
     mainMenuBar.addEventListener("command", event => {
       switch (event.target.id) {
+        case "menu_hostOverrides":
+          window.openDialog(
+            "chrome://browser/content/hostOverrides.xhtml",
+            "cambrianHostOverrides",
+            "chrome,centerscreen,resizable,width=740,height=540"
+          ).focus();
+          break;
         // == edit-menu ==
         case "menu_preferences":
         case "menu_settings":

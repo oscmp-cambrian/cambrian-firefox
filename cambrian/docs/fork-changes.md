@@ -121,8 +121,9 @@ mapping through `nsIDNSService.getHostOverride`, implemented in both
 `nsDNSService` and `ChildDNSService`. URL-bar markup, shared CSS, and browser
 script registration provide a selected-tab indicator that responds to navigation
 and preference edits. It describes the current configuration; it does not prove
-where a previously cached response originated. A management page is not yet
-implemented.
+where a previously cached response originated. The Tools menu opens
+`hostOverrides.xhtml`. Its draft uses `nsIDNSService.normalizeHostOverrides`
+to validate rows and the final list through the same native parser as DNS.
 
 ## Commits that introduced the changes
 

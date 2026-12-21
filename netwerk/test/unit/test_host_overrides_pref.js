@@ -89,7 +89,7 @@ add_task(async function test_change_and_remove() {
   Services.dns.clearCache(false);
 });
 
-add_task(async function test_invalid_pref_fails_closed() {
+add_task(async function test_invalid_pref_rejected() {
   for (let value of [
     `${HOST}=192.0.2.5,${HOST}=192.0.2.6`,
     `${HOST}=999.1.1.1`,
@@ -117,4 +117,47 @@ add_task(async function test_invalid_pref_fails_closed() {
   let https = await resolve(HOST, Ci.nsIDNSService.RESOLVE_TYPE_HTTPSSVC);
   Assert.equal(https.status, Cr.NS_ERROR_UNKNOWN_HOST);
   Assert.deepEqual(https.addresses, []);
+});
+
+add_task(async function test_validate_draft_without_writing() {
+  const saved = "localhost=192.0.2.10";
+  Services.prefs.setCharPref("network.host_overrides", saved);
+  Assert.equal(Services.dns.normalizeHostOverrides(""), "");
+  Assert.equal(
+    Services.dns.normalizeHostOverrides(
+      " Shop.Example. = 192.0.2.11 |insecure, test.example=192.0.2.12 "
+    ),
+    "shop.example=192.0.2.11|insecure,test.example=192.0.2.12"
+  );
+  for (const draft of [
+    saved + ",LOCALHOST.=192.0.2.12",
+    saved + ",typo.invalid=999.1.1.1",
+    saved + ",",
+    "127.0.0.1=192.0.2.10",
+    "shop.example=192.0.2.01",
+    "shop.example..=192.0.2.10",
+    "shop.example=192.0.2.11|unknown",
+  ]) {
+    Assert.throws(
+      () => Services.dns.normalizeHostOverrides(draft),
+      /NS_ERROR_INVALID_ARG/
+    );
+    Assert.equal(Services.prefs.getCharPref("network.host_overrides"), saved);
+    Assert.deepEqual((await resolve("localhost")).addresses, ["192.0.2.10"]);
+  }
+});
+
+add_task(async function test_explicit_mapping_precedes_dns_rewrites() {
+  Services.prefs.setCharPref("network.host_overrides", HOST + "=192.0.2.10");
+  for (const [pref, value] of [
+    ["network.dns.localDomains", HOST],
+    ["network.dns.forceResolve", "127.0.0.1"],
+  ]) {
+    try {
+      Services.prefs.setCharPref(pref, value);
+      Assert.deepEqual((await resolve()).addresses, ["192.0.2.10"]);
+    } finally {
+      Services.prefs.clearUserPref(pref);
+    }
+  }
 });

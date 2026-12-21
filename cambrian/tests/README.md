@@ -78,9 +78,18 @@ export CARGO_HOME="$HOME/.mozbuild/cargo"
 ./cambrian/build.sh -j4
 ./mach xpcshell-test netwerk/test/unit/test_host_overrides_pref.js
 ./mach gtest 'HostOverride.*'
+./mach mochitest --headless browser/base/content/test/browser-menubar/browser_hostOverrides.js
+python3 cambrian/tests/manager_profile.py --firefox "$MOZ_OBJDIR/dist/bin/firefox"
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_session_resumption.js
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_ssl_session_cache_pbm_exit.js
 ```
+
+The manager browser test covers edits, cancellation, duplicates, reset,
+stale drafts and selected-tab warnings. The profile test applies an edit
+through the manager and restarts Firefox with that profile and a separate
+profile. Expect `192.0.2.10` twice and an empty unrelated mapping. Both
+Marionette scripts set `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` only on the
+disposable browser process. Never run them with a personal profile.
 
 Required checks are performed by the agent/CI: the DNS test covers matching,
 updates/removal, malformed config, address-family rejection, and suppression of

@@ -938,6 +938,11 @@ nsresult nsDNSService::PreprocessHostname(bool aLocalDomain,
     }
   }
 
+  if (LookupHostOverride(aInput)) {
+    aACE.Assign(aInput);
+    return NS_OK;
+  }
+
   if (aLocalDomain) {
     aACE.AssignLiteral("localhost");
     return NS_OK;
@@ -1094,6 +1099,12 @@ nsresult nsDNSService::CancelAsyncResolveInternal(
   res->CancelAsyncRequest(hostname, DNSAdditionalInfo::URL(aInfo), aType,
                           aOriginAttributes, aFlags, af, aListener, aReason);
   return NS_OK;
+}
+
+NS_IMETHODIMP
+nsDNSService::NormalizeHostOverrides(const nsACString& aInput,
+                                     nsACString& aResult) {
+  return mozilla::net::NormalizeHostOverrides(aInput, aResult);
 }
 
 NS_IMETHODIMP

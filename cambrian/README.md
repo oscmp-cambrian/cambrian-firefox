@@ -20,12 +20,16 @@ Ubuntu runtime libraries are expected to be available on the host (including
 GTK and related desktop libraries). Other Linux distributions may need their
 equivalent packages.
 
-## Host override prototype
+## Host overrides
 
 For the reasons behind this fork, a map of the implementation, and the commits
 that introduced each part, start with [fork changes](docs/fork-changes.md).
 
-In `about:config`, set the string preference `network.host_overrides`:
+Press Alt to reveal the menu bar on Linux and choose **Tools → Host Overrides**.
+Add a hostname and IPv4 address, then choose **Apply**. Reload with Ctrl+Shift+R
+to request fresh content. The URL bar reports the configured mapping.
+
+The underlying `about:config` string preference is `network.host_overrides`. Example
 
 ```text
 dev-test.invalid=127.0.0.2

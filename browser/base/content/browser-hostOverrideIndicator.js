@@ -67,11 +67,12 @@ var HostOverrideIndicator = {
     let insecure = override.endsWith("|insecure");
     let address = insecure ? override.slice(0, -"|insecure".length) : override;
     label.value = insecure
-      ? `⚠ TLS bypass: ${uri.host} → ${address}`
-      : `${uri.host} → ${address}`;
-    label.tooltipText = insecure
-      ? `Host override active: ${uri.host} → ${address}; TLS verification bypass configured (HSTS may still reject)`
-      : `Host override active: ${uri.host} → ${address}`;
+      ? `TLS bypass configured: ${host} → ${address}`
+      : `Configured: ${host} → ${address}`;
+    label.tooltipText =
+      label.value +
+      (insecure ? ". HSTS and pinning still apply" : "") +
+      ". Cached content may come from elsewhere. Reload with Ctrl+Shift+R after edits. Manage in Tools → Host Overrides.";
     if (insecure) {
       label.setAttribute("insecure", "true");
     }

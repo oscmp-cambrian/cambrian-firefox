@@ -151,6 +151,12 @@ nsresult ChildDNSService::CancelAsyncResolveInternal(
 //-----------------------------------------------------------------------------
 
 NS_IMETHODIMP
+ChildDNSService::NormalizeHostOverrides(const nsACString& aInput,
+                                        nsACString& aResult) {
+  return mozilla::net::NormalizeHostOverrides(aInput, aResult);
+}
+
+NS_IMETHODIMP
 ChildDNSService::GetHostOverride(const nsACString& aHostName,
                                  nsACString& aResult) {
   aResult.Truncate();

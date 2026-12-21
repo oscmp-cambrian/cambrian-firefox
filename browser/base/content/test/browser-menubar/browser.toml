@@ -36,6 +36,8 @@ run-if = [
   "os == 'win'",
 ] # No menubar on macOS.
 
+["browser_hostOverrides.js"]
+
 ["browser_macos_application_set_as_default.js"]
 run-if = [
   "os == 'mac'", # Mac only feature
