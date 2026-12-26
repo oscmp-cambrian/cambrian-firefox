@@ -26,6 +26,12 @@ The [upgrade checklist](upgrading.md) maps every customization to the
 behavior and evidence to preserve on the next port. The [162 validation record](firefox-162-validation.md) separates the port from the integrated
 package. Use the [test guide](../tests/README.md) to reproduce the checks.
 
+Preserve the [agent instructions](../../AGENTS.md#cambrian-fork-maintenance)
+for [private GitHub releases](jenkins-builds.md#private-github-releases)
+when importing upstream changes. Jenkins archives the build results. The
+agent publishes the verified package, checks both assets and reminds the owner
+where to download that build.
+
 | Change | Source and verification |
 | --- | --- |
 | [PR #14](https://github.com/oscmp-cambrian/cambrian-firefox/pull/14) | Port to 162, shared parser, manager and cache/reload regression. Tested at `2d955ebc4aed`. |

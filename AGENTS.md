@@ -40,6 +40,17 @@ and directory instructions below as well.
    build identifiers in the PR or a follow-up documentation commit so the
    tested revision stays unambiguous. Leave the change unready if a required
    check, documentation update or upgrade decision remains unresolved.
+6. **Publish each new verified portable build and remind the owner.** Follow
+   [the release procedure](cambrian/docs/jenkins-builds.md#private-github-releases).
+   Before uploading, confirm that `oscmp-cambrian/cambrian-firefox-builds`
+   is private. Publish the `.tar.xz` and matching `.tar.xz.sha256` there as
+   GitHub Release assets only. Never commit either file to Git or upload
+   them to the public source fork. Download both assets and verify them
+   against the original build. In your final reply, explicitly tell the owner
+   you posted the build to the private GitHub Releases page. Link the exact
+   release by tag and include the archive filename and SHA-256. If publication
+   or verification is blocked, report what was posted, what failed and where
+   the local files are. Never claim an unverified release is ready.
 
 # Global instructions
 Limit the amount of comments you put in the code to a strict minimum. You should almost never add comments, except sometimes on non-trivial code, function definitions if the arguments aren't self-explanatory, and class definitions and their members.
