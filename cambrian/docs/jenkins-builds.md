@@ -11,7 +11,7 @@ the browser. Configure Git shallow clone depth 1 and a 60-minute clone timeout:
 Firefox is a large repository. Use the existing GitHub read credential, not a
 new credential invented by this project. Pipeline scripts remain sandboxed.
 
-The existing `docker-build-agent` needs Bash, Git, Docker CLI and its configured
+The existing `docker-build-agent` needs Bash 4.4+, Git 2.30+, Docker CLI and its configured
 Docker daemon. The controller performs no native builds. Docker must support
 Linux amd64 containers and have verified HTTPS access to Harbor. No daemon socket
 is mounted into the compiler container. A shallow, credential-free Git copy and artifacts travel through `docker cp`,
@@ -54,10 +54,12 @@ IDs are required.** Parameters use the Cambrian registry defaults:
 | `CONTAINER_REGISTRY` | `harbor-proxy.oscmp.com` |
 | `CONTAINER_REPOSITORY` | `cambrian/cambrian-firefox-builder` (the build environment, not a runnable browser image) |
 | `REGISTRY_PUSH_CREDENTIALS_ID` | Producer: `oscmp-harbor-publisher` |
-| `REGISTRY_PULL_CREDENTIALS_ID` | Browser: `oscmp-harbor-deployer` |
+| `CHECK_DOCUMENTATION_ONLY` | Both jobs, false. Select to check the reviewed change and stop before registry access, compilation or publication. |
+| `REGISTRY_PULL_CREDENTIALS_ID` | Both jobs: `oscmp-harbor-deployer` |
+| `TOOLCHAIN_BASE_DIGEST` | Producer only, blank for a fresh base or an existing compatible digest. |
 | `BUILD_IMAGE_ENABLED` | Producer: true; false skips both building and publishing |
 | `PUBLISH_IMAGE_ENABLED` | Producer: true; false only tests Docker image construction |
-| `BUILDER_IMAGE_DIGEST` | Browser: **required**, blank initially; paste `sha256:...` from the producer's `builder-image.txt` |
+| `BUILDER_IMAGE_DIGEST` | Browser compilation: **required**, blank initially, paste `sha256:...` from the producer's `builder-image.txt` |
 | `BUILD_JOBS` | Browser: 4, accepted range 1..64 |
 
 Registry/repository, credential selectors and the digest can also have explicit
@@ -77,6 +79,36 @@ For lab validation, preconfigure/pass `CONTAINER_REGISTRY=registry.cambrian.test
 before any publish. Never alias the production hostname to the lab. Registry
 trust belongs to the Docker daemon; bootstrap downloads use normal verified TLS.
 No production credentials or private lab CA are baked into the builder image.
+
+## Documentation before registry access
+
+After the parameter and trigger guards, both manual pipelines run
+`bash cambrian/ci/check-docs.sh --jenkins`. The initial registration run
+performs no check. After upgrading an existing job, use a registration-only
+run before relying on the new checkbox. For a quick review, choose **Build with Parameters**,
+confirm the lab settings, select **CHECK_DOCUMENTATION_ONLY** and start
+the job. No builder digest is needed in that mode. Confirm the console
+names both revisions, reports a successful documentation check and stops
+without a registry login, image operation or compilation. A failed check
+must stop both modes. The checkbox resets to false. A green documentation
+run supplies no native or artifact evidence. Always identify the actual
+build number when retrieving packages.
+
+The worker must have Git read access to the configured fork `origin`
+outside Jenkins' checkout step. The public fork uses HTTPS. The gate
+fetches up to 32 generations of candidate and master history, with a
+blob filter in a temporary bare repository. It reads changed documentation
+as needed and removes the temporary repository on exit. The regular depth-one
+checkout, sparse paths (`/Jenkinsfile*`, `/cambrian/`) and compiler copy can
+stay unchanged. No Harbor credential participates in this comparison.
+
+For a feature branch the base is its common ancestor with master. For the
+current master tip it is the first parent, covering the full merged change.
+A missing base, stale ancestor, inaccessible remote or incomplete docs fails
+the job. Check the selected branch and refresh it against master if needed.
+Run the [local comparison](../tests/README.md#documentation-checks) before
+pushing. A master build alone cannot review a sequence of separate direct
+commits. Run the branch check before integration.
 
 ## Publish once, build repeatedly
 
@@ -143,6 +175,9 @@ publication is an owner action after review, not a prerequisite for lab acceptan
 
 ## Validation records
 
+The [Firefox 162 history](firefox-162-validation.md) records the integrated
+builder and browser jobs before the documentation gate was introduced.
+
 [PR #7](https://github.com/oscmp-cambrian/cambrian-firefox/pull/7) describes
 the historical Firefox 157 pipeline. Record the new source, Jenkins builds,
 image digest, manifest, test reports and archive checksum for each revision.
@@ -151,3 +186,29 @@ The builder's source revision can differ from the browser's source revision:
 compatibility is determined by the recorded toolchain inputs, while each artifact
 records both revisions/digests. This allows browser and documentation changes to
 reuse a validated image without hiding which source produced either artifact.
+
+## SSH runtime and test server
+
+The image job adds Ubuntu OpenSSH in a final packaging layer. Leave
+`TOOLCHAIN_BASE_DIGEST` blank for a full image build. To reuse a previously
+verified browser toolchain, select its immutable digest within the configured
+repository and set `REGISTRY_PULL_CREDENTIALS_ID` to the read-only credential
+(`lab-harbor-puller` in the lab). The producer checks the original toolchain
+fingerprint before layering SSH. The original builder.json records the
+compiler source. Record the new producer revision and final image digest
+separately. Use the final digest for browser builds. Test host keys are
+generated per fixture. No server, host keys or test identities ship in the
+desktop package. Rebuild without Docker cache when refreshing OS packages.
+
+The native job also runs the tab media and multi-selection suites. Package
+verification requires the SSH-enabled builder, a clean disposable builder
+account and loopback access for three ephemeral sshd processes. Servers
+are test fixtures only. The archive contains the client and library notices.
+Rebuild the SSH layer on Ubuntu security updates. Check the extracted
+site mute and SSH reports in the build log as well as the existing cases.
+
+The final builder layer includes PulseAudio. Every native job starts its own
+per-user daemon with only a native Unix socket and a null sink named firefox.
+The sink accepts decoded audio with real playback timing inside the container.
+A missing sink fails before the expensive compile. Without it, headless Linux
+can report OpenCubeb initialization failure and time out waiting for audio.

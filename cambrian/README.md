@@ -1,9 +1,10 @@
 # CambrianFirefox 162.0.1
 
-This fork packages the `FIREFOX_162_0_1_RELEASE` source revision
-`ce6adfe35a9021167733ceda961c17a59df8928b` from
-`https://github.com/oscmp-cambrian/cambrian-firefox`. It is a working fork
-label, not an official Mozilla binary. The browser inside the archive keeps
+[CambrianFirefox](https://github.com/oscmp-cambrian/cambrian-firefox) adds
+profile-local network overrides, a lab picker and portable Linux packaging to
+Mozilla's `FIREFOX_162_0_1_RELEASE` at
+`ce6adfe35a9021167733ceda961c17a59df8928b`. This is a custom build. The browser
+inside the archive keeps
 Firefox's upstream application name and resources, including its Mozilla
 license files.
 
@@ -43,23 +44,46 @@ dev-test.invalid=127.0.0.2|insecure
 
 The URL, Host header, TLS SNI, cookies, and origin retain the hostname. Entries
 are comma-separated, IPv4-only, exact hosts, and apply to every port. A blank
-preference removes overrides. Edits abort pooled connections and clear network
-and TLS caches. HSTS and pinning restrictions remain enforced. HTTP forward proxies,
+preference removes overrides. Edits abort pooled connections and clear DNS,
+Alt-Svc and TLS state. Cached HTTP responses can still show the old
+destination. HSTS and pinning restrictions remain enforced. HTTP forward proxies,
 WebTransport, HTTP/3 and alternate routing are unsupported for mapped hosts.
 Read [configuration and limitations](docs/host-overrides.md), the
 [source investigation](docs/host-overrides-investigation.md), and
-[validation/change summary](docs/host-overrides-validation.md). The bundled
+[Firefox 162 validation record](docs/firefox-162-validation.md). The bundled
 `tests/` directory contains reproducible loopback browser tests.
 
 SOCKS4 and SOCKS5 work with local or proxy DNS. The proxy receives the
 mapped numeric IPv4 destination. HTTP headers and TLS retain the hostname.
 
+## Site audio and SSH
+
+Right-click a tab and choose [Mute Site](docs/site-mute.md) to silence the
+hostname and descendants, or release the source from a child's menu.
+Use **☰ → More tools → SOCKS Proxy → Edit…** to save [SSH endpoints](docs/ssh-proxy.md).
+Pick a name to start the bundled client. Off restores Firefox settings.
+After restart, retry the selected route or turn it off before browsing.
+
 ## Lab Directory
 
 Run `./cambrian-firefox/firefox --lab-directory` with a Directory reader token
-and a running SOCKS5 endpoint. Choose a lab and an application. The launcher
-keeps these sessions separate from your normal portable profile. See the
+and choose a saved name or a running external SOCKS5 endpoint. An optional `--lab-ca` applies to both
+the Directory request and the temporary app profile. Choose a lab and
+an application. The launcher keeps these sessions separate from your normal portable profile. See the
 [Directory guide](docs/lab-directory.md) for proxy and CA settings.
+
+## Maintaining the fork
+
+Before editing, review the [implementation map](docs/fork-changes.md).
+For a Mozilla update, follow the [upgrade checklist](docs/upgrading.md) and
+record how every customization was preserved. See the
+[test guide](tests/README.md#documentation-checks) for the staged comparison.
+Both Jenkins jobs check documentation before registry access. Select
+`CHECK_DOCUMENTATION_ONLY` on a configured job to run just this check.
+Local build and package wrappers verify the required documents are present.
+Set `CAMBRIAN_DOCS_BASE` to the exact fork branch point to check the staged
+change as well. The [162 evidence](docs/firefox-162-validation.md) identifies
+the previous tested builds and their limits.
 
 ## Build from source
 
@@ -71,7 +95,7 @@ sparse packaging worktree contains only `cambrian/`; it is not a build source
 checkout. A reproducible command sequence is:
 
 ```sh
-git clone --branch master https://github.com/oscmp-cambrian/cambrian-firefox.git
+git clone --depth 1 --single-branch --branch master https://github.com/oscmp-cambrian/cambrian-firefox.git
 cd cambrian-firefox
 git rev-parse HEAD
 export MOZ_OBJDIR="$HOME/builds/cambrian-firefox-162.0.1/objdir"
@@ -91,9 +115,10 @@ The scripts keep Rust and Cargo under the user-owned `${MOZBUILD_ROOT:-$HOME/.mo
 tree (`cargo/bin`, `cargo`, and `rustup-home`) and prepend the bootstrapped
 Cargo binaries to `PATH`; no host toolchain administration or sudo is used.
 
-The pinned `cambrian/mozconfig` builds a native browser with bootstrap enabled,
-debug symbols, tests, and the updater disabled. It does not select a prebuilt
-artifact. Packaging records the exact source revision, native package hash,
+The default `cambrian/mozconfig` enables bootstrap and disables debug
+symbols, tests and the updater. Use the [verification config](tests/README.md#native-regression-tests)
+for native tests. Both configurations compile the browser from source.
+Packaging records the exact source revision, native package hash,
 object directory, actual compiler configuration, platform, and the used
 mozconfig in `manifest.json`.
 
@@ -115,3 +140,12 @@ The fork tracks the dependency locks used by the Firefox build, lint and test to
 When updating Mozilla sources, retain the glob compatibility check and regenerate
 the offline Node package snapshot from its matching pnpm lock. See the
 [dependency update notes](docs/fork-changes.md#node-tooling-dependency-updates).
+
+## SSH packaging prerequisites
+
+The [image job](docs/jenkins-builds.md#ssh-runtime-and-test-server) supplies
+OpenSSH for packaging and isolated testing. Local package builders need the
+Ubuntu openssh-client package and its runtime libraries and license files.
+
+Headless Jenkins media checks use a private PulseAudio output in the disposable
+builder. The desktop package uses the normal audio device on your system.

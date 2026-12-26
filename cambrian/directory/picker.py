@@ -21,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import tunnel
+
 ASSETS = Path(__file__).resolve().parent
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 MAX_FEED = 4 * 1024 * 1024
@@ -94,7 +96,7 @@ def write_prefs(profile, prefs):
                                              for k, v in prefs.items()), encoding="utf-8")
 
 
-def routes(profile, lab, proxy, refused_port):
+def routes(profile, lab, proxy, refused_port, endpoint=None):
     hosts = sorted(lab["apps"])
     pac = profile / "lab.pac"
     pac.write_text("function FindProxyForURL(url, host) {\n"
@@ -103,6 +105,8 @@ def routes(profile, lab, proxy, refused_port):
                    f"  return 'PROXY 127.0.0.1:{refused_port}';\n}}\n", encoding="utf-8")
     write_prefs(profile, {
         "cambrian.directory.managed": True,
+        "cambrian.socks.enabled": bool(endpoint),
+        "cambrian.socks.socket": endpoint or "",
         "network.host_overrides": ",".join(f"{host}={lab['address']}" for host in hosts),
         "network.proxy.type": 2, "network.proxy.autoconfig_url": pac.as_uri(),
         "network.proxy.failover_direct": False, "network.proxy.allow_bypass": False,
@@ -119,6 +123,8 @@ class Session:
     def __init__(self, binary, origin, proxy, refused_port, ca_file=None):
         self.binary, self.origin, self.proxy, self.refused_port = binary, origin, proxy, refused_port
         self.ca_file = ca_file
+        self.selected = None
+        self.tunnel = None
         self.context = ssl.create_default_context()
         if ca_file:
             self.context.load_verify_locations(cafile=ca_file)
@@ -141,6 +147,9 @@ class Session:
                 os.killpg(self.child.pid, signal.SIGKILL)
                 self.child.wait()
         self.child = self.active = None
+        if self.tunnel:
+            self.tunnel.close()
+            self.tunnel = None
         if self.profile:
             self.profile.cleanup()
             self.profile = None
@@ -168,6 +177,24 @@ class Session:
     def action(self, data):
         with self.lock:
             action = data.get("action")
+            try:
+                rows = tunnel.connections()
+            except (OSError, tunnel.TunnelError):
+                rows = []
+                self.message = "Cannot read saved connections. Check ssh.json."
+            if action == "proxy":
+                key = data.get("id")
+                row = next((item for item in rows if item["id"] == key), None)
+                if key != "" and not row:
+                    raise PickerError("Connection unavailable. Choose another proxy.")
+                self.stop()
+                self.selected = row
+                self.message = ""
+            elif self.selected and self.selected not in rows:
+                self.stop()
+                self.message = "Connection changed. Select a proxy again."
+                if action == "open":
+                    raise PickerError(self.message)
             if action == "connect":
                 token = data.get("token", "")
                 if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
@@ -179,7 +206,7 @@ class Session:
                 self.token, self.labs, self.message = "", {}, ""
             elif action == "select":
                 self.stop()
-            elif action not in ("refresh", "open", "status"):
+            elif action not in ("refresh", "open", "status", "proxy"):
                 raise PickerError("Unknown action")
             if action in ("connect", "refresh", "open"):
                 self.refresh()
@@ -192,7 +219,15 @@ class Session:
                 self.profile = tempfile.TemporaryDirectory(prefix="cambrian-lab-")
                 path = Path(self.profile.name)
                 try:
-                    routes(path, lab, self.proxy, self.refused_port)
+                    if self.selected:
+                        self.tunnel = tunnel.ManagedTunnel(self.selected)
+                        self.refresh()
+                        current = self.labs.get(lab["id"])
+                        if (not current or current["status"] != "current" or current["address"] != lab["address"]
+                                or current["apps"] != lab["apps"] or self.selected not in tunnel.connections()):
+                            raise PickerError("Inventory changed. Refresh before opening.")
+                    routes(path, lab, self.proxy, self.refused_port,
+                           self.tunnel.uri if self.tunnel else None)
                     if self.ca_file:
                         db = "sql:" + str(path)
                         subprocess.run(["certutil", "-N", "--empty-password", "-d", db], check=True)
@@ -201,16 +236,24 @@ class Session:
                     self.child = subprocess.Popen([self.binary, "--no-remote", "--profile", str(path),
                                                    "https://" + host + "/"], start_new_session=True)
                     self.active = (lab["id"], lab["address"], set(lab["apps"]))
+                except (tunnel.TunnelError, PickerError) as error:
+                    self.stop()
+                    raise PickerError(str(error))
                 except (OSError, subprocess.CalledProcessError):
                     self.stop()
                     raise PickerError("Firefox could not open the application.")
             return dict(connected=bool(self.token), message=self.message, labs=list(self.labs.values()),
-                        origin=self.origin.geturl(), proxy=self.proxy)
+                        origin=self.origin.geturl(), proxy=self.selected["name"] if self.selected else self.proxy,
+                        external=self.proxy, selected=self.selected["id"] if self.selected else "",
+                        choices=[dict(name=row["name"], id=row["id"]) for row in rows])
 
     def monitor(self, done):
         next_update = time.monotonic() + 30
         while not done.wait(1):
             with self.lock:
+                if self.tunnel and not self.tunnel.alive():
+                    self.message = self.tunnel.error
+                    self.stop()
                 if self.active and (self.child.poll() is not None or self.labs[self.active[0]]["expires"] <= time.time()):
                     self.stop()
                 if time.monotonic() >= next_update:
@@ -288,7 +331,7 @@ def main():
         worker = threading.Thread(target=server.session.monitor, args=(done,), daemon=True)
         worker.start()
         profile = Path(tmp)
-        write_prefs(profile, {"network.proxy.type": 0, "browser.shell.checkDefaultBrowser": False,
+        write_prefs(profile, {"cambrian.directory.picker": True, "network.proxy.type": 0, "browser.shell.checkDefaultBrowser": False,
                               "browser.aboutwelcome.enabled": False, "signon.rememberSignons": False})
         start = profile / "picker.html"
         start.write_text(f'<meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=http://{server.authority}/#{server.capability}">', encoding="utf-8")

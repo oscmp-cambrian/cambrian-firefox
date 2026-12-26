@@ -24,6 +24,7 @@ MOZ_SRC_FILES += [
     "GroupsList.sys.mjs",
     "NewTabPagePreloading.sys.mjs",
     "OpenInTabsUtils.sys.mjs",
+    "SiteMute.sys.mjs",
     "SmartTabGrouping.sys.mjs",
     "Tabbrowser.sys.mjs",
     "TabGroupsToolbarButton.sys.mjs",

@@ -70,3 +70,10 @@ cached response can still be displayed after an edit; reload to exercise the
 new destination. Closing existing connections is asynchronous across processes,
 so in-flight requests may be interrupted rather than instantly migrated.
 Pinned-certificate mode remains unsupported.
+
+With a [named SSH connection](ssh-proxy.md), the manual proxy temporarily
+uses SOCKS5 with remote DNS. The same SOCKS destination rewrite sends mapped
+IPv4 addresses. The original URL still controls TLS, HTTP identity and site
+mute matching. The managed Directory route additionally requires an advertised
+HTTPS hostname. Verify ordinary names and mapped names at both final hosts
+using the extracted SSH test.

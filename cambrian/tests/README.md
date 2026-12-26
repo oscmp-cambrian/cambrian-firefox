@@ -138,3 +138,83 @@ The restart fixture checks separate profiles. The network fixture also accepts
 `--socks-remote-dns`, `--socks-proxy-host ::1` or `--socks-pac`. Inspect
 the JSON reports for numeric destinations, proxied source addresses, HSTS
 rejection, TLS session separation and failure when the proxy disappears.
+
+## Documentation checks
+
+**Required for agents and CI.** Start at the fork root. Stage all intended
+paths, including new files. Set `FORK_BASE` to the exact branch point recorded
+when you started from the fetched Cambrian master. For a branch with sufficient
+history you can derive it with `git merge-base HEAD cambrian/master` when
+`cambrian` is the fork remote. Confirm the remote and SHA before running.
+
+```sh
+git diff --cached --stat "$FORK_BASE"
+bash cambrian/ci/check-docs.sh --base "$FORK_BASE"
+python3 cambrian/tests/test_docs.py
+```
+
+The first two commands compare the base with the Git index. This includes
+earlier commits and staged changes. Unstaged and untracked files are excluded.
+Expect a zero exit and a passing comparison. Each missing update names a path.
+Review actual behavior and evidence in the diff, stage corrections and rerun.
+A missing base is an error. Fetch the recorded ref if necessary.
+
+- Implementation, policy, build and test changes need additions to both
+  `cambrian/README.md` and `cambrian/docs/fork-changes.md`. Whitespace, file
+  mode changes and deletions alone do not count. Pure edits to the root or
+  fork readmes and fork documentation pages can stand alone.
+- Networking, TLS, host UI and related fixtures require the host guide.
+  Picker code and fixtures require the Directory guide. Jenkinsfiles and
+  `cambrian/ci/` require the Jenkins guide. Browser version changes require
+  the upgrade checklist. Test trees and the package verifier require this
+  test guide. Reviewers must also identify related paths outside these rules.
+- `--snapshot` checks document presence and the maintenance section in a full
+  working tree. The local wrappers run it even in a history-free source copy.
+  Set `CAMBRIAN_DOCS_BASE` to additionally check the index before Mach.
+  See [Jenkins](../docs/jenkins-builds.md#documentation-before-registry-access)
+  for the committed branch check and its documentation-only option.
+
+The Python suite checks relative links and sections, then uses disposable
+file-only Git repositories for positive and negative comparisons, including
+shallow sparse workers. It needs Bash, Python 3 and Git. It never contacts
+GitHub or launches a browser. Preserve the base and candidate IDs, comparison
+output and test summary. These checks cannot assess prose accuracy, missing
+feature requirements or runtime behavior.
+
+## Site audio and bundled SSH
+
+Run both native audio checks on a test-enabled build. The site test asserts
+HTML media output with playback continuing and Web Audio indicator recovery.
+
+```sh
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabMediaIndicator/
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabs/browser_multiselect_tabs_mute_unmute.js
+```
+
+Use a fresh SSH-enabled Jenkins builder container as builder, with loopback
+available. Never use a personal SSH account. From the extracted package run
+
+```sh
+python3 tests/site_mute_browser.py --firefox "$PWD/app/firefox"
+python3 tests/ssh_browser.py --firefox "$PWD/app/firefox"
+python3 tests/directory_browser.py --firefox "$PWD/app/firefox"
+```
+
+The first check drives two noopener generations, a redirect, a pinned tab,
+independent mutes, source release, moves, private isolation and restart. The
+SSH test requires a clean /home/builder/.ssh/config slot. It uses synthetic
+client and server keys, three unprivileged loopback sshd instances and the
+real editor, then checks final-host logs for a remote hostname and a numeric
+mapping, rejects changed keys and invalid identities, verifies blocked restart,
+restores settings and checks socket cleanup. The final test covers the
+external Directory route. For the named route, run the picker against an
+isolated Directory with synthetic current inventories sharing an app name.
+Select each exit and lab, verify distinct numeric targets at the final sshd,
+Host/SNI and cookie isolation, then revoke the reader and check window closure.
+Keep credentials out of reports. See the [site](../docs/site-mute.md) and
+[SSH](../docs/ssh-proxy.md) guides for expected behavior and recovery.
+
+On a headless worker use the private PulseAudio setup from the start of
+`cambrian/ci/build-firefox.sh` in the same shell as the media tests.
+`pactl get-default-sink` must report firefox. Keep the daemon running until
+the tests finish. No audio hardware or host sound socket is required.

@@ -4,8 +4,18 @@ set -euo pipefail
 [[ ${BUILDER_IMAGE:-} =~ @sha256:[0-9a-f]{64}$ ]] || { echo 'BUILDER_IMAGE must use a digest.' >&2; exit 2; }
 cd /build/source
 python3 cambrian/ci/toolchain-manifest.py check
+# A private sink lets headless tests exercise real decoding and audio output.
+XDG_RUNTIME_DIR=$(mktemp -d)
+export XDG_RUNTIME_DIR
+export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+pulseaudio --daemonize --exit-idle-time=-1 --log-target=stderr -n \
+  --load="module-native-protocol-unix" --load="module-null-sink sink_name=firefox"
+trap 'pactl exit || true' EXIT
+[[ $(pactl get-default-sink) == firefox ]]
+pactl list short sinks
 python3 cambrian/tests/test_launcher.py
 python3 cambrian/tests/test_ci.py
+python3 cambrian/tests/test_docs.py
 python3 cambrian/tests/test_directory_picker.py
 ./cambrian/build.sh -j"${BUILD_JOBS:-4}"
 ./mach xpcshell-test netwerk/test/unit/test_host_overrides_pref.js
@@ -13,6 +23,8 @@ python3 cambrian/tests/test_directory_picker.py
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_session_resumption.js
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_ssl_session_cache_pbm_exit.js
 ./mach mochitest --headless browser/base/content/test/browser-menubar/browser_hostOverrides.js
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabMediaIndicator/
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabs/browser_multiselect_tabs_mute_unmute.js
 revision=$(git rev-parse HEAD)
 export CAMBRIAN_PACKAGE_OUTPUT="/build/artifacts/CambrianFirefox-162.0.1-${revision:0:12}-linux-x86_64.tar.xz"
 ./cambrian/package.sh

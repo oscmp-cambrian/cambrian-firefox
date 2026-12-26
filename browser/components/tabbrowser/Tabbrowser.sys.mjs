@@ -35,6 +35,7 @@ const lazy = XPCOMUtils.declareLazy({
   PictureInPicture:
     "moz-src:///toolkit/components/pictureinpicture/PictureInPicture.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+  SiteMute: "moz-src:///browser/components/tabbrowser/SiteMute.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   ReducedProtectionNotification:
     "resource:///modules/ReducedProtectionNotification.sys.mjs",
@@ -205,6 +206,10 @@ async function handleDroppedLink(
  * modules that implement the tab strip. Nothing else may use those.
  */
 export class Tabbrowser {
+  get siteMute() {
+    return lazy.SiteMute;
+  }
+
   /**
    * The preferences the tab strip's other modules read.
    */
@@ -857,6 +862,7 @@ export class Tabbrowser {
     this.#updateUserContextUIIndicator();
 
     this.#tabForBrowser.set(browser, tab);
+    lazy.SiteMute.created(tab, browser.currentURI, openWindowInfo);
 
     this.appendStatusPanel();
 
@@ -4030,6 +4036,12 @@ export class Tabbrowser {
       return null;
     }
 
+    lazy.SiteMute.created(
+      t,
+      lazyBrowserURI || uri,
+      openWindowInfo,
+      fromExternal ? null : openerBrowser || openerTab?.linkedBrowser
+    );
     if (insertTab) {
       // Fire a TabOpen event
       const tabOpenDetail = {
@@ -7431,6 +7443,9 @@ export class Tabbrowser {
     }
 
     let modifiedAttrs = [];
+    aOurTab.siteMuteParents = aOtherTab.siteMuteParents;
+    aOurTab.siteMuteReasons = aOtherTab.siteMuteReasons;
+    aOurTab.manualMuteChoice = aOtherTab.manualMuted;
     if (aOtherTab.hasAttribute("muted")) {
       aOurTab.toggleAttribute("muted", true);
       aOurTab.muteReason = aOtherTab.muteReason;
@@ -9189,9 +9204,9 @@ export class Tabbrowser {
   }
 
   toggleMuteAudioOnMultiSelectedTabs(aTab) {
-    let tabMuted = aTab.linkedBrowser.audioMuted;
+    let tabMuted = aTab.manualMuted;
     let tabsToToggle = this.selectedTabs.filter(
-      tab => tab.linkedBrowser.audioMuted == tabMuted
+      tab => tab.manualMuted == tabMuted
     );
     for (let tab of tabsToToggle) {
       tab.toggleMuteAudio();
@@ -9734,6 +9749,9 @@ export class Tabbrowser {
       );
       labelArray.push(audioPlayingString);
     }
+    if (tab.siteMuteReasons?.length) {
+      labelArray.push(lazy.SiteMute.describe(tab));
+    }
     return labelArray.join("\n");
   }
 
@@ -9757,6 +9775,12 @@ export class Tabbrowser {
       ? this.selectedTabs.length
       : 1;
     if (tab._overPlayingIcon || tab._overAudioButton) {
+      if (tab.siteMuteReasons?.length) {
+        tooltip.label =
+          (tab.manualMuted ? "Unmute Tab" : "Mute Tab") +
+          "\n" + lazy.SiteMute.describe(tab);
+        return;
+      }
       let l10nId;
       const l10nArgs = { tabCount };
       if (tab.selected) {
@@ -10617,6 +10641,7 @@ class TabProgressListener {
       this._requestCount++;
 
       if (aWebProgress.isTopLevel) {
+        lazy.SiteMute.sync(this._tab, originalLocation, true);
         // Need to use originalLocation rather than location because things
         // like about:home and about:privatebrowsing arrive with nsIRequest
         // pointing to their resolved jar: or file: URIs.
@@ -10839,6 +10864,7 @@ class TabProgressListener {
       aFlags & Ci.nsIWebProgressListener.LOCATION_CHANGE_SAME_DOCUMENT
     );
     if (topLevel) {
+      lazy.SiteMute.sync(this._tab, aLocation);
       let isReload = !!(
         aFlags & Ci.nsIWebProgressListener.LOCATION_CHANGE_RELOAD
       );

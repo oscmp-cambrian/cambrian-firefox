@@ -265,6 +265,19 @@ const PanelUI = {
       this.panel.addEventListener(event, this);
     }
 
+    let tools = PanelMultiView.getViewNode(document, "appmenu-moreTools");
+    let button = tools.querySelector("#appmenu-socks-button");
+    button.hidden = Services.prefs.getBoolPref("cambrian.directory.managed", false) ||
+      Services.prefs.getBoolPref("cambrian.directory.picker", false);
+    button.addEventListener("command", () => {
+      let { SocksProxy } = ChromeUtils.importESModule(
+        "moz-src:///browser/components/customizableui/SocksProxy.sys.mjs"
+      );
+      let view = PanelMultiView.getViewNode(document, "appmenu-socks");
+      SocksProxy.show(view, window);
+      this.showSubView("appmenu-socks", button);
+    });
+
     let helpView = PanelMultiView.getViewNode(document, "PanelUI-helpView");
     helpView.addEventListener("ViewShowing", this._onHelpViewShow);
     helpView.addEventListener("command", this._onHelpCommand);

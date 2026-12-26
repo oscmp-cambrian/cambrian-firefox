@@ -9,6 +9,8 @@
 #include "mozilla/CondVar.h"
 #include "mozilla/Logging.h"
 #include "mozilla/Mutex.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/net/HostOverride.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/Tokenizer.h"
@@ -1147,6 +1149,9 @@ void nsProtocolProxyService::PrefsChanged(nsIPrefBranch* prefBranch,
 }
 
 bool nsProtocolProxyService::CanUseProxy(nsIURI* aURI, int32_t defaultPort) {
+  if (Preferences::GetBool("cambrian.socks.enabled", false)) {
+    return true;
+  }
   int32_t port;
   nsAutoCString host;
 
@@ -2152,6 +2157,27 @@ nsresult nsProtocolProxyService::Resolve_Internal(nsIChannel* channel,
   nsresult rv = GetProxyURI(channel, getter_AddRefs(uri));
   if (NS_FAILED(rv)) return rv;
 
+  // A selected session stays blocked across startup and transport loss.
+  // Only the live parent process supplies the private socket path.
+  if (Preferences::GetBool("cambrian.socks.enabled", false)) {
+    nsAutoCString target;
+    Preferences::GetCString("cambrian.socks.socket", target);
+    if (Preferences::GetBool("cambrian.directory.managed", false)) {
+      nsAutoCString host;
+      if (!uri->SchemeIs("https") || NS_FAILED(uri->GetAsciiHost(host)) ||
+          !LookupHostOverride(host)) {
+        target.Truncate();
+      }
+    }
+    if (!StringBeginsWith(target, "file:///tmp/cambrian-ssh-"_ns)) {
+      target.AssignLiteral("file:///dev/null");
+    }
+    return NewProxyInfo_Internal(
+        kProxyType_SOCKS, target, 0, ""_ns, ""_ns, ""_ns, ""_ns, ""_ns,
+        nsIProxyInfo::TRANSPARENT_PROXY_RESOLVES_HOST, UINT32_MAX, nullptr,
+        flags, result);
+  }
+
   // See bug #586908.
   // Avoid endless loop if |uri| is the current PAC-URI. Returning OK
   // here means that we will not use a proxy for this connection.
@@ -2349,7 +2375,9 @@ void nsProtocolProxyService::MaybeDisableDNSPrefetch(nsIProxyInfo* aProxy) {
 
 void nsProtocolProxyService::CopyFilters(nsTArray<RefPtr<FilterLink>>& aCopy) {
   MOZ_ASSERT(aCopy.Length() == 0);
-  aCopy.AppendElements(mFilters);
+  if (!Preferences::GetBool("cambrian.socks.enabled", false)) {
+    aCopy.AppendElements(mFilters);
+  }
 }
 
 bool nsProtocolProxyService::ApplyFilter(
@@ -2528,7 +2556,8 @@ nsProtocolProxyService::NotifyProxyConfigChangedInternal() {
 bool nsProtocolProxyService::IsEffectivelyDirect() {
   MOZ_ASSERT(NS_IsMainThread());
 
-  if (!StaticPrefs::network_proxy_fast_path_system_direct()) {
+  if (Preferences::GetBool("cambrian.socks.enabled", false) ||
+      !StaticPrefs::network_proxy_fast_path_system_direct()) {
     return false;
   }
 

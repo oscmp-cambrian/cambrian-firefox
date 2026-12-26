@@ -40,7 +40,7 @@ for name, args in cases.items():
         failed.append(name)
     print(name, "failed" if name in failed else "passed", flush=True)
 
-for name in ("manager_profile.py", "directory_browser.py"):
+for name in ("manager_profile.py", "directory_browser.py", "site_mute_browser.py", "ssh_browser.py"):
     if subprocess.run(fixture(name), timeout=180).returncode:
         failed.append(name)
 page = artifacts / "package-check.html"

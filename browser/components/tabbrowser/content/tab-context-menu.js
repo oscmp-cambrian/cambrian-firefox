@@ -60,6 +60,8 @@ var TabContextMenu = {
             ["#context_reloadTab", "#context_reloadSelectedTabs"],
             ["#context_playTab", "#context_playSelectedTabs"],
             ["#context_toggleMuteTab", "#context_toggleMuteSelectedTabs"],
+            "#context_toggleMuteSite",
+            "#context_unmuteInherited",
             [
               "#context_pinTab",
               "#context_unpinTab",
@@ -206,6 +208,8 @@ var TabContextMenu = {
               "#context_unpinSelectedTabs",
             ],
             ["#context_toggleMuteTab", "#context_toggleMuteSelectedTabs"],
+            "#context_toggleMuteSite",
+            "#context_unmuteInherited",
             ["#context_playTab", "#context_playSelectedTabs"],
             ["#context_reloadTab", "#context_reloadSelectedTabs"],
             "#context_unloadTab",
@@ -1120,7 +1124,8 @@ var TabContextMenu = {
     toggleMute.hidden = this.multiselected;
     toggleMultiSelectMute.hidden = !this.multiselected;
 
-    const isMuted = this.contextTab.hasAttribute("muted");
+    gBrowser.siteMute.updateMenu(this.contextTab);
+    const isMuted = this.contextTab.manualMuted;
     if (this._altTabContextMenu) {
       document.l10n.setAttributes(
         toggleMute,
@@ -1353,7 +1358,7 @@ var TabContextMenu = {
       if (gBrowser.selectedTab == tab) {
         gBrowser.selectedTab = newTab;
       }
-      if (tab.muted && !newTab.muted) {
+      if (tab.manualMuted && !newTab.manualMuted) {
         newTab.toggleMuteAudio(tab.muteReason);
       }
     }

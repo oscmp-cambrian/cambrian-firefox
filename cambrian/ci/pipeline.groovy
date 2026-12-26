@@ -5,6 +5,10 @@ def value(String key, String fallback) {
 def run(String kind) {
   def imageJob = kind == 'image'
   def definitions = imageJob ? [
+    string(name: 'TOOLCHAIN_BASE_DIGEST', defaultValue: '',
+      description: 'Optional matching builder digest to reuse when refreshing the SSH packaging layer. Blank rebuilds the toolchains.'),
+    string(name: 'REGISTRY_PULL_CREDENTIALS_ID', defaultValue: env.REGISTRY_PULL_CREDENTIALS_ID ?: 'oscmp-harbor-deployer',
+      description: 'Read-only credential for an optional existing toolchain base.'),
     booleanParam(name: 'BUILD_IMAGE_ENABLED', defaultValue: true,
       description: 'Build the reusable toolchain image on an owner-started build.'),
     booleanParam(name: 'PUBLISH_IMAGE_ENABLED', defaultValue: true,
@@ -16,6 +20,8 @@ def run(String kind) {
       description: 'Parallel compiler jobs (1..64). Reduce for smaller workers.')
   ]
   definitions += [
+    booleanParam(name: 'CHECK_DOCUMENTATION_ONLY', defaultValue: false,
+      description: 'Check fork documentation, then stop before registry access, build or publication.'),
     string(name: 'CONTAINER_REGISTRY', defaultValue: env.CONTAINER_REGISTRY ?: 'harbor-proxy.oscmp.com',
       description: 'Harbor hostname, optionally with port; no URL scheme.'),
     string(name: 'CONTAINER_REPOSITORY', defaultValue: env.CONTAINER_REPOSITORY ?: 'cambrian/cambrian-firefox-builder',
@@ -25,6 +31,8 @@ def run(String kind) {
         (env.REGISTRY_PULL_CREDENTIALS_ID ?: 'oscmp-harbor-deployer'),
       description: 'Existing Harbor username/password credential; lab jobs must override this.')
   ]
+  def registered = params.containsKey('CHECK_DOCUMENTATION_ONLY') &&
+    params.containsKey(imageJob ? 'BUILD_IMAGE_ENABLED' : 'BUILDER_IMAGE_DIGEST')
   properties([
     parameters(definitions), disableConcurrentBuilds(),
     buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '3'))
@@ -37,8 +45,17 @@ def run(String kind) {
     echo 'Parameters registered. Start this expensive native build manually with the reviewed settings.'
     return
   }
-  if (env.BUILD_NUMBER == '1' || !params.containsKey(imageJob ? 'BUILD_IMAGE_ENABLED' : 'BUILDER_IMAGE_DIGEST')) {
+  if (env.BUILD_NUMBER == '1' || !registered) {
     echo 'Parameters registered. Use Build with Parameters to select the reviewed settings.'
+    return
+  }
+  stage('Check fork documentation') {
+    timeout(time: 10, unit: 'MINUTES') {
+      sh 'bash cambrian/ci/check-docs.sh --jenkins'
+    }
+  }
+  if (params.CHECK_DOCUMENTATION_ONLY == true) {
+    echo 'Documentation-only check complete. No registry access, build or publication.'
     return
   }
   def registry = value('CONTAINER_REGISTRY', 'harbor-proxy.oscmp.com')
@@ -50,13 +67,17 @@ def run(String kind) {
   def revision = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
   def image = "${registry}/${repository}"
   def digest = imageJob ? '' : value('BUILDER_IMAGE_DIGEST', '')
+  def base = imageJob ? value('TOOLCHAIN_BASE_DIGEST', '') : ''
+  if (base && !(base ==~ /sha256:[0-9a-f]{64}/)) {
+    error('Use a sha256 digest from the selected builder repository.')
+  }
   def jobs = imageJob ? '4' : value('BUILD_JOBS', '4')
   if (!imageJob && (!(digest ==~ /sha256:[0-9a-f]{64}/) || !(jobs ==~ /([1-9]|[1-5][0-9]|6[0-4])/))) {
     error('Set BUILDER_IMAGE_DIGEST to sha256:<64 lowercase hex digits> and BUILD_JOBS to 1..64.')
   }
-  echo "Effective target: ${image}; source=${revision}; mode=${kind}; builder=${digest}; compiler jobs=${jobs}. No application deployment."
+  echo "Effective target: ${image}; source=${revision}; mode=${kind}; builder=${digest}; toolchain base=${base}; compiler jobs=${jobs}. No application deployment."
   withEnv(["CONTAINER_REGISTRY=${registry}", "IMAGE_REPOSITORY=${image}",
-           "SOURCE_REVISION=${revision}", "BUILD_JOBS=${jobs}",
+           "BASE_DIGEST=${base}", "SOURCE_REVISION=${revision}", "BUILD_JOBS=${jobs}",
            "BUILDER_IMAGE=${image}@${digest}",
            "IMAGE_TAG=linux-x86_64-${revision}-${env.BUILD_NUMBER}"]) {
     try {
@@ -69,12 +90,23 @@ mkdir -p artifacts'''
             return
           }
           stage('Build reusable toolchain image') {
-            sh(script: '''#!/usr/bin/env bash
+            if (base) {
+              withCredentials([usernamePassword(
+                credentialsId: value('REGISTRY_PULL_CREDENTIALS_ID', 'oscmp-harbor-deployer'),
+                usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD'
+              )]) {
+                sh(script: '''#!/usr/bin/env bash
 set -euo pipefail
-git archive HEAD | docker build --platform linux/amd64 --progress plain \
-  --build-arg SOURCE_REVISION="$SOURCE_REVISION" \
-  -f cambrian/ci/Dockerfile -t "$IMAGE_REPOSITORY:$IMAGE_TAG" -
+set +x
+export DOCKER_CONFIG=$(mktemp -d)
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+printf '%s' "$REGISTRY_PASSWORD" | docker login "$CONTAINER_REGISTRY" --username "$REGISTRY_USER" --password-stdin
+bash cambrian/ci/prepare-builder.sh
 ''')
+              }
+            } else {
+              sh 'bash cambrian/ci/prepare-builder.sh'
+            }
           }
           if (value('PUBLISH_IMAGE_ENABLED', 'true') == 'true') {
             stage('Publish builder to Harbor') {

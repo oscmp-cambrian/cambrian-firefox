@@ -1,3 +1,10 @@
+## CambrianFirefox
+
+Start with the [portable browser guide](cambrian/README.md) for installation,
+host overrides and Lab Directory access. Contributors should read the
+[fork maintenance rules](AGENTS.md#cambrian-fork-maintenance) and
+[implementation map](cambrian/docs/fork-changes.md) before editing the fork.
+
 ![Firefox Browser](./docs/readme/readme-banner.svg)
 
 [Firefox](https://firefox.com/) is a fast, reliable and private web browser from the non-profit [Mozilla organization](https://mozilla.org/).

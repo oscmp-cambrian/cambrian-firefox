@@ -1,0 +1,9 @@
+#!/bin/bash
+# OpenSSH invokes argv[0] through PATH for ProxyJump. Apply the same policy on each hop.
+set -eu
+bin=$(cd "$(dirname "$0")" && pwd)
+export LD_LIBRARY_PATH="$bin/lib"
+exec -a ssh "$bin/ssh.bin" -S none -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UpdateHostKeys=no -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no \
+  -o ExitOnForwardFailure=yes -o ConnectTimeout=12 -o ServerAliveInterval=10 \
+  -o ServerAliveCountMax=2 -o ForkAfterAuthentication=no "$@"

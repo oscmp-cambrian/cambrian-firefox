@@ -1,0 +1,21 @@
+:root {
+  color-scheme: light dark;
+  font: menu;
+  background: Canvas;
+  color: CanvasText;
+}
+body { margin: 24px; }
+h1 { margin: 0; font-size: 1.6em; }
+p, small { line-height: 1.5; }
+main, #account { display: flex; gap: 20px; }
+section { flex: 1; min-width: 135px; }
+fieldset { flex: 2; padding: 0; margin: 0; border: 0; min-width: 240px; }
+label { display: block; font-weight: 600; flex: 1; }
+input, select, button { box-sizing: border-box; padding: 7px 10px; font: menu; }
+input, select { width: 100%; display: block; margin: 4px 0 12px; }
+button { min-width: 65px; }
+select { height: 205px; }
+option { padding: 5px; }
+footer { text-align: end; }
+#save { background: AccentColor; color: AccentColorText; border: 1px solid transparent; }
+#message { color: light-dark(#a4000f, #ff9696); min-height: 1.5em; }

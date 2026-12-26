@@ -46,6 +46,32 @@ def merge_policy(app: Path) -> None:
     policy["policies"].setdefault("Preferences", {})["browser.shell.checkDefaultBrowser"] = {"Value": False, "Status": "locked"}
     policy_path.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+def stage_ssh(bundle: Path, source: Path) -> dict:
+    dest = bundle / "directory"
+    for name in ("tunnel.py", "ssh"):
+        shutil.copy2(source / name, dest / name)
+    libs = dest / "lib"
+    libs.mkdir()
+    notices = bundle / "licenses"
+    notices.mkdir()
+    ssh = Path("/usr/bin/ssh")
+    dependencies = subprocess.check_output(["ldd", ssh], text=True)
+    if "not found" in dependencies:
+        raise RuntimeError("Incomplete OpenSSH runtime")
+    files = {ssh: dest / "ssh.bin"}
+    for name, path in re.findall(r"(\S+) => (/\S+)", dependencies):
+        if name not in ("libc.so.6", "libresolv.so.2"):
+            files[Path(path)] = libs / name
+    inventory = {}
+    for origin, target in files.items():
+        shutil.copy2(origin, target)
+        package = subprocess.check_output(
+            ["dpkg-query", "-S", origin.resolve()], text=True).split(":")[0]
+        version = subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", package], text=True)
+        shutil.copy2(Path("/usr/share/doc") / package / "copyright", notices / (package + ".txt"))
+        inventory[str(target.relative_to(bundle))] = dict(package=package, version=version, sha256=sha256(target))
+    return inventory
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
@@ -104,7 +130,6 @@ def main() -> int:
         "build_status": "produced by cambrian/package.sh",
     }
     bundle = staging / "cambrian-firefox"
-    (bundle / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     shutil.copy2(source_root / "cambrian" / "README.md", bundle / "README.md")
     docs = source_root / "cambrian" / "docs"
     if docs.is_dir():
@@ -113,9 +138,12 @@ def main() -> int:
     (bundle / "directory").mkdir()
     for name in ("picker.py", "picker.html", "picker.js", "picker.css"):
         shutil.copy2(picker / name, bundle / "directory" / name)
+    manifest["ssh_runtime"] = stage_ssh(bundle, picker)
+    (bundle / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tests = source_root / "cambrian" / "tests"
     fixture_files = ("host_overrides_browser.py", "manager_profile.py", "local_server.js",
-                     "socks_proxy.py", "directory_browser.py", "README.md")
+                     "socks_proxy.py", "directory_browser.py", "site_mute_browser.py",
+                     "ssh_browser.py", "README.md")
     (bundle / "tests").mkdir()
     for name in fixture_files:
         shutil.copy2(tests / name, bundle / "tests" / name)
