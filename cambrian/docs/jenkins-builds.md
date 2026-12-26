@@ -54,7 +54,7 @@ IDs are required.** Parameters use the Cambrian registry defaults:
 | `CONTAINER_REGISTRY` | `harbor-proxy.oscmp.com` |
 | `CONTAINER_REPOSITORY` | `cambrian/cambrian-firefox-builder` (the build environment, not a runnable browser image) |
 | `REGISTRY_PUSH_CREDENTIALS_ID` | Producer: `oscmp-harbor-publisher` |
-| `REGISTRY_PULL_CREDENTIALS_ID` | Browser: `oscmp-harbor-deployer` |
+| `REGISTRY_PULL_CREDENTIALS_ID` | Both jobs: `oscmp-harbor-deployer` |
 | `BUILD_IMAGE_ENABLED` | Producer: true; false skips both building and publishing |
 | `PUBLISH_IMAGE_ENABLED` | Producer: true; false only tests Docker image construction |
 | `BUILDER_IMAGE_DIGEST` | Browser: **required**, blank initially; paste `sha256:...` from the producer's `builder-image.txt` |
@@ -151,3 +151,16 @@ The builder's source revision can differ from the browser's source revision:
 compatibility is determined by the recorded toolchain inputs, while each artifact
 records both revisions/digests. This allows browser and documentation changes to
 reuse a validated image without hiding which source produced either artifact.
+
+## SSH runtime and test server
+
+The image job adds Ubuntu OpenSSH in a final packaging layer. Leave
+`TOOLCHAIN_BASE_DIGEST` blank for a full image build. To reuse a previously
+verified browser toolchain, select its immutable digest within the configured
+repository and set `REGISTRY_PULL_CREDENTIALS_ID` to the read-only credential
+(`lab-harbor-puller` in the lab). The producer checks the original toolchain
+fingerprint before layering SSH. The original builder.json records the
+compiler source. Record the new producer revision and final image digest
+separately. Use the final digest for browser builds. Test host keys are
+generated per fixture. No server, host keys or test identities ship in the
+desktop package. Rebuild without Docker cache when refreshing OS packages.
