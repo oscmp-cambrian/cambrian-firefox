@@ -25,11 +25,20 @@
           <label>Port<input id="port" inputmode="numeric" placeholder="Default"/></label>
         </div>
         <label>Identity file (optional)<input id="identity" placeholder="~/.ssh/id_ed25519"/></label>
-        <small>Use an SSH agent or a key file path. Never enter a password or private key here.</small>
+        <label>Endpoint password (optional)
+          <input id="password" type="password" autocomplete="off" maxlength="1024"
+                 placeholder="Leave blank to keep the saved password or prompt"/>
+        </label>
+        <label class="check"><input id="remember" type="checkbox"/> Save in Firefox Passwords on this computer</label>
+        <label class="check"><input id="forget" type="checkbox"/> Forget saved passwords for this connection</label>
+        <small>Unsaved passwords apply once. A relay can ask separately. Test never saves changes.</small>
+        <label id="probe">Test destination (optional)
+          <input id="target" placeholder="Lab IP or hostname with port, e.g. 192.0.2.1:443"/>
+        </label>
       </fieldset>
     </main>
     <p id="message" role="alert"></p>
-    <footer><button id="cancel">Cancel</button> <button id="save" disabled="disabled">Save</button></footer>
+    <footer><button id="test" disabled="disabled">Test</button> <button id="cancel">Cancel</button> <button id="save" disabled="disabled">Save</button></footer>
     <script src="chrome://browser/content/socksProxy.js"></script>
   </body>
 </html>

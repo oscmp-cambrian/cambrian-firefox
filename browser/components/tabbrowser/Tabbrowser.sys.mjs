@@ -862,7 +862,12 @@ export class Tabbrowser {
     this.#updateUserContextUIIndicator();
 
     this.#tabForBrowser.set(browser, tab);
-    lazy.SiteMute.created(tab, browser.currentURI, openWindowInfo);
+    lazy.SiteMute.created(
+      tab, browser.currentURI, openWindowInfo, null,
+      extraOptions?.hasKey("tabAudioSource")
+        ? JSON.parse(extraOptions.getPropertyAsAString("tabAudioSource"))
+        : null
+    );
 
     this.appendStatusPanel();
 
@@ -2773,6 +2778,7 @@ export class Tabbrowser {
       replace,
       tabGroup,
       targetTab,
+      tabAudioSource,
       triggeringPrincipal,
       policyContainer,
       userContextId,
@@ -2872,6 +2878,7 @@ export class Tabbrowser {
         bulkOrderedOpen: multiple,
         policyContainer,
         fromExternal,
+        tabAudioSource,
         tabGroup,
       };
       if (newIndex > -1) {
@@ -2896,6 +2903,7 @@ export class Tabbrowser {
         bulkOrderedOpen: true,
         policyContainer,
         fromExternal,
+        tabAudioSource,
         tabGroup,
       };
       if (targetTabIndex > -1) {
@@ -3838,6 +3846,7 @@ export class Tabbrowser {
       charset,
       createLazyBrowser,
       eventDetail,
+      tabAudioSource,
       focusUrlBar,
       forceNotRemote,
       forceAllowDataURI,
@@ -4040,7 +4049,8 @@ export class Tabbrowser {
       t,
       lazyBrowserURI || uri,
       openWindowInfo,
-      fromExternal ? null : openerBrowser || openerTab?.linkedBrowser
+      fromExternal ? null : openerBrowser || openerTab?.linkedBrowser,
+      fromExternal ? null : tabAudioSource
     );
     if (insertTab) {
       // Fire a TabOpen event
@@ -7443,6 +7453,7 @@ export class Tabbrowser {
     }
 
     let modifiedAttrs = [];
+    aOurTab.siteMuteExcept = aOtherTab.siteMuteExcept;
     aOurTab.siteMuteParents = aOtherTab.siteMuteParents;
     aOurTab.siteMuteReasons = aOtherTab.siteMuteReasons;
     aOurTab.manualMuteChoice = aOtherTab.manualMuted;
@@ -9204,9 +9215,9 @@ export class Tabbrowser {
   }
 
   toggleMuteAudioOnMultiSelectedTabs(aTab) {
-    let tabMuted = aTab.manualMuted;
+    let tabMuted = aTab.muted;
     let tabsToToggle = this.selectedTabs.filter(
-      tab => tab.manualMuted == tabMuted
+      tab => tab.muted == tabMuted
     );
     for (let tab of tabsToToggle) {
       tab.toggleMuteAudio();
@@ -9777,7 +9788,7 @@ export class Tabbrowser {
     if (tab._overPlayingIcon || tab._overAudioButton) {
       if (tab.siteMuteReasons?.length) {
         tooltip.label =
-          (tab.manualMuted ? "Unmute Tab" : "Mute Tab") +
+          (tab.muted ? "Unmute Tab" : "Mute Tab") +
           "\n" + lazy.SiteMute.describe(tab);
         return;
       }

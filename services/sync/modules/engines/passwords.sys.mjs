@@ -44,6 +44,10 @@ const VALID_LOGIN_FIELDS = [
 
 import { LoginManagerStorage } from "resource://passwordmgr/passwordstorage.sys.mjs";
 
+function localSSH(origin) {
+  return origin?.startsWith("cambrian-ssh://");
+}
+
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   setupLoggerForTarget: "resource://gre/modules/AppServicesTracing.sys.mjs",
@@ -148,7 +152,7 @@ PasswordEngine.prototype = {
     let logins = await this._store.storage.getAllLogins(true);
     for (let login of logins) {
       if (getAll || login.syncCounter > 0) {
-        if (Utils.getSyncCredentialsHosts().has(login.origin)) {
+        if (localSSH(login.origin) || Utils.getSyncCredentialsHosts().has(login.origin)) {
           continue;
         }
 
@@ -362,6 +366,9 @@ PasswordStore.prototype = {
   },
 
   async applyIncoming(record) {
+    if (localSSH(record.hostname)) {
+      return;
+    }
     if (record.deleted) {
       // Need to supply the sourceSync flag.
       await this.remove(record, { sourceSync: true });
@@ -378,7 +385,7 @@ PasswordStore.prototype = {
     for (let i = 0; i < logins.length; i++) {
       // Skip over Weave password/passphrase entries.
       let metaInfo = logins[i].QueryInterface(Ci.nsILoginMetaInfo);
-      if (Utils.getSyncCredentialsHosts().has(metaInfo.origin)) {
+      if (localSSH(metaInfo.origin) || Utils.getSyncCredentialsHosts().has(metaInfo.origin)) {
         continue;
       }
 
@@ -417,7 +424,7 @@ PasswordStore.prototype = {
     let record = new LoginRec(collection, id);
     let login = await this._getLoginFromGUID(id);
 
-    if (!login || (await this.storage.loginIsDeletedAsync(id))) {
+    if (!login || localSSH(login.origin) || (await this.storage.loginIsDeletedAsync(id))) {
       record.deleted = true;
       return record;
     }
@@ -603,7 +610,7 @@ export class PasswordValidator extends CollectionValidator {
     let syncHosts = Utils.getSyncCredentialsHosts();
     let result = logins
       .map(l => l.QueryInterface(Ci.nsILoginMetaInfo))
-      .filter(l => !syncHosts.has(l.origin));
+      .filter(l => !localSSH(l.origin) && !syncHosts.has(l.origin));
     return Promise.resolve(result);
   }
 

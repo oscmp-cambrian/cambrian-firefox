@@ -117,6 +117,11 @@ function openInWindow(url, params, sourceWindow) {
   let extraOptions = Cc["@mozilla.org/hash-property-bag;1"].createInstance(
     Ci.nsIWritablePropertyBag2
   );
+  let audioBrowser = params.tabAudioBrowser || params.openerBrowser;
+  let audioSource = audioBrowser?.documentGlobal?.gBrowser?.siteMute.capture(audioBrowser);
+  if (audioSource && !params.fromExternal) {
+    extraOptions.setPropertyAsAString("tabAudioSource", JSON.stringify(audioSource));
+  }
   if (triggeringRemoteType) {
     extraOptions.setPropertyAsACString(
       "triggeringRemoteType",
@@ -650,6 +655,8 @@ export const URILoadingHelper = {
           policyContainer,
           forceAllowDataURI,
           focusUrlBar,
+          tabAudioSource: params.tabAudioBrowser &&
+            w.gBrowser.siteMute.capture(params.tabAudioBrowser),
           openerBrowser: params.openerBrowser,
           fromExternal: params.fromExternal,
           eventDetail: params.eventDetail,

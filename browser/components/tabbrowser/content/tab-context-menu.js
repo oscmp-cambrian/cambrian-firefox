@@ -1125,7 +1125,7 @@ var TabContextMenu = {
     toggleMultiSelectMute.hidden = !this.multiselected;
 
     gBrowser.siteMute.updateMenu(this.contextTab);
-    const isMuted = this.contextTab.manualMuted;
+    const isMuted = this.contextTab.muted;
     if (this._altTabContextMenu) {
       document.l10n.setAttributes(
         toggleMute,
@@ -1347,6 +1347,7 @@ var TabContextMenu = {
         pinned: tab.pinned,
         tabIndex: tab.index + 1,
         triggeringPrincipal,
+        tabAudioSource: gBrowser.siteMute.capture(tab.linkedBrowser),
         eventDetail: { containerSource: "tab_context_menu" },
       });
 

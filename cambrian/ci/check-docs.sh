@@ -75,16 +75,16 @@ while IFS= read -r -d '' path; do
     "$guide"|"$tests"|cambrian/docs/*.md|README.md) continue ;;
   esac
   case "$path" in
-    browser/components/tabbrowser/*|browser/components/sessionstore/*|browser/base/content/main-popupset*|cambrian/tests/site_mute*)
+    browser/components/tabbrowser/*|browser/components/sessionstore/*|browser/base/content/nsContextMenu.sys.mjs|browser/modules/URILoadingHelper.sys.mjs|browser/base/content/main-popupset*|cambrian/tests/site_mute*)
       required[$mute]=1 ;;
-    browser/components/customizableui/*|browser/base/content/appmenu-viewcache.inc.xhtml|browser/base/content/socksProxy*|netwerk/base/nsProtocolProxyService.cpp|cambrian/directory/ssh|cambrian/directory/tunnel.py|cambrian/tests/ssh_*|cambrian/ci/Dockerfile.ssh)
+    browser/components/customizableui/*|browser/base/content/appmenu-viewcache.inc.xhtml|browser/base/content/socksProxy*|netwerk/base/nsProtocolProxyService.cpp|cambrian/directory/ssh|cambrian/directory/askpass|cambrian/directory/tunnel.py|services/sync/modules/engines/passwords.sys.mjs|third_party/application-services/components/logins/src/sync/engine.rs|cambrian/tests/ssh_*|cambrian/ci/Dockerfile.ssh)
       required[$ssh]=1 ;;
   esac
   required[$guide]=1
   required[$map]=1
   case "$path" in
     Jenkinsfile*|cambrian/ci/*) required[$jenkins]=1 ;;
-    cambrian/directory/*|cambrian/tests/*directory*) required[$directory]=1 ;;
+    browser/base/content/labDirectory*|cambrian/directory/*|cambrian/tests/*directory*) required[$directory]=1 ;;
     netwerk/*|security/manager/ssl/*|modules/libpref/*|browser/*[Hh]ostOverride*|\
     browser/base/content/*menubar*|browser/base/content/navigator-toolbox.inc.xhtml|\
     browser/base/content/global-scripts.js|browser/base/jar.mn|browser/themes/shared/urlbar.css|\

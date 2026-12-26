@@ -1,9 +1,24 @@
 #!/bin/bash
-# OpenSSH invokes argv[0] through PATH for ProxyJump. Apply the same policy on each hop.
+# ProxyJump invokes argv[0] through PATH. Resolve each hop in its own process.
 set -eu
 bin=$(cd "$(dirname "$0")" && pwd)
 export LD_LIBRARY_PATH="$bin/lib"
-exec -a ssh "$bin/ssh.bin" -S none -o BatchMode=yes -o StrictHostKeyChecking=yes \
-  -o UpdateHostKeys=no -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no \
-  -o ExitOnForwardFailure=yes -o ConnectTimeout=12 -o ServerAliveInterval=10 \
-  -o ServerAliveCountMax=2 -o ForkAfterAuthentication=no "$@"
+policy=(-S none -o StrictHostKeyChecking=yes -o UpdateHostKeys=no
+  -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no
+  -o ExitOnForwardFailure=yes -o ConnectTimeout=12 -o ServerAliveInterval=10
+  -o ServerAliveCountMax=2 -o ForkAfterAuthentication=no
+  -o NumberOfPasswordPrompts=1 -o KbdInteractiveAuthentication=no)
+if [[ -n ${CAMBRIAN_PROMPT_SOCKET:-} ]]; then
+  export CAMBRIAN_SSH_ROLE=${CAMBRIAN_NEXT_ROLE:-endpoint}
+  export CAMBRIAN_NEXT_ROLE=relay
+  options=$("$bin/ssh.bin" -G "${policy[@]}" "$@" </dev/null)
+  while read -r option value; do
+    case "$option" in
+      user) export CAMBRIAN_SSH_USER="$value";;
+      hostname) export CAMBRIAN_SSH_HOST="$value";;
+      port) export CAMBRIAN_SSH_PORT="$value";;
+    esac
+  done <<< "$options"
+  export SSH_ASKPASS="$bin/askpass" SSH_ASKPASS_REQUIRE=force
+fi
+exec -a ssh "$bin/ssh.bin" "${policy[@]}" "$@"

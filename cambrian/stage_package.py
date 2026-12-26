@@ -48,7 +48,7 @@ def merge_policy(app: Path) -> None:
 
 def stage_ssh(bundle: Path, source: Path) -> dict:
     dest = bundle / "directory"
-    for name in ("tunnel.py", "ssh"):
+    for name in ("tunnel.py", "ssh", "askpass"):
         shutil.copy2(source / name, dest / name)
     libs = dest / "lib"
     libs.mkdir()

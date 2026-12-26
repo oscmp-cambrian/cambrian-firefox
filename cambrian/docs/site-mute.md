@@ -16,10 +16,23 @@ The browser uses the initiating browsing context. It does not give the page
 access to its opener. This controls output only. Playback, volume, microphone
 access and autoplay permissions retain their existing behavior.
 
+**Mute Tab** also passes a separate manual mute to new children. Right-click
+a link and choose **Open Link in New Tab** or **Open Link in New Window**,
+middle-click or follow a link that opens its own tab. These children pass
+their mute on again. A new, independent tab does not copy the selected tab's
+manual mute. When a parent unmutes, already muted children keep their choice.
+
+Use **Unmute Tab** or the tab audio button once to clear the manual mute
+and exempt this tab from its currently applicable site rules. It works even
+when both are active. A new child inherits the active rules without the
+exception. Other tabs stay as they were. Moving, reloading or restoring
+the same tab preserves its exception while the rule applies. Releasing the
+site rule and adding it again starts a new rule. A multi-selection changes
+only the explicitly selected tabs.
+
 Choose **Unmute Site** on the original host or **Muted by Site** on an inherited
 tab to release that host everywhere in scope. Hover over the tab for remaining
-sources. **Mute Tab** and **Unmute Tab** change only your manual choice, including
-in a multi-selection. Release each independent reason to hear the tab again.
+sources. Releasing a site first leaves independent manual mutes intact.
 
 Normal rules are stored locally in the profile preference `cambrian.mutedSites`.
 Session restore records inherited host and rule IDs separately from manual mutes.

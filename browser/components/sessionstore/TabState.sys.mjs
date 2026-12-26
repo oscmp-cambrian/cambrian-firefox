@@ -184,6 +184,9 @@ class _TabState {
     // sets, rather than browser.audioMuted, which is a live read of the media
     // controller and so also covers internal mutes, such as the one a closing
     // tab gets, that must not outlive the tab.
+    if (tab.siteMuteExcept) {
+      tabData.siteMuteExcept = tab.siteMuteExcept;
+    }
     if (tab.siteMuteParents) {
       tabData.siteMuteParents = tab.siteMuteParents;
     }

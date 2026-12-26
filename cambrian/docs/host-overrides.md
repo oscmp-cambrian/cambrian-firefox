@@ -77,3 +77,8 @@ IPv4 addresses. The original URL still controls TLS, HTTP identity and site
 mute matching. The managed Directory route additionally requires an advertised
 HTTPS hostname. Verify ordinary names and mapped names at both final hosts
 using the extracted SSH test.
+
+The proxy editor’s optional destination probe runs through an isolated SSH
+tunnel outside Firefox DNS handling. Use the advertised VM IP and port to
+test a lab route. The [menu picker](lab-directory.md) checks that address
+and still applies hostname mapping only to its temporary application profile.

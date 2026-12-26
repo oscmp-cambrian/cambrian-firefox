@@ -1,0 +1,19 @@
+#!/usr/bin/python3 -I
+"""Request only an OpenSSH password, over this tunnel's private socket."""
+import json
+import os
+import socket
+import sys
+
+if len(sys.argv) != 2 or not sys.argv[1].rstrip().endswith("'s password:"):
+    sys.exit(1)
+
+hop = {key: os.environ["CAMBRIAN_SSH_" + key.upper()] for key in ("role", "host", "user", "port")}
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(120)
+    client.connect(os.environ["CAMBRIAN_PROMPT_SOCKET"])
+    client.sendall(json.dumps(hop).encode() + b"\n")
+    password = json.loads(client.makefile("rb").readline(65536))
+    if not password:
+        sys.exit(1)
+    sys.stdout.buffer.write(password.encode() + b"\n")

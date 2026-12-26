@@ -48,6 +48,14 @@ add_task(async function site_audio_and_openers() {
   let a1 = await open(page);
   let a2 = await open(page);
   a2.toggleMuteAudio();
+  let inherited = await open(cross, a2);
+  await playing(inherited, true);
+  let deep = await open(page, inherited);
+  await playing(deep, true);
+  inherited.toggleMuteAudio();
+  await playing(inherited, false);
+  await playing(deep, true);
+  await playing(a2, true);
   let b0 = await open(cross);
   gBrowser.siteMute.toggle(a1);
   await playing(a1, true);
@@ -72,4 +80,15 @@ add_task(async function site_audio_and_openers() {
   await playing(a1, false);
   await playing(a2, true);
   await playing(c1, false);
+
+  gBrowser.siteMute.toggle(a1);
+  a2.toggleMuteAudio();
+  await playing(a2, false);
+  await playing(a1, true);
+  await playing(deep, true);
+  let outside = await open(cross, a2);
+  await playing(outside, true);
+  gBrowser.siteMute.toggle(a1);
+  await playing(outside, false);
+  await playing(deep, true);
 });

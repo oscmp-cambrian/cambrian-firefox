@@ -242,3 +242,12 @@ per-user daemon with only a native Unix socket and a null sink named firefox.
 The sink accepts decoded audio with real playback timing inside the container.
 A missing sink fails before the expensive compile. Without it, headless Linux
 can report OpenCubeb initialization failure and time out waiting for audio.
+
+## Password, picker and mute regressions
+
+Reuse the verified SSH-enabled image digest when its toolchain inputs match.
+The consumer verifies the actual menu picker and SSH draft using local
+fixtures. Keep the native Sync filter in the compiled image under review.
+Run any password-only server tests on isolated loopback accounts outside the
+normal agent home. See the [test guide](../tests/README.md#connection-and-tab-regressions).
+Keep prebuilt tools and builder caches for subsequent runs.

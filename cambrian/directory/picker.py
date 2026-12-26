@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import signal
@@ -124,6 +125,7 @@ class Session:
         self.binary, self.origin, self.proxy, self.refused_port = binary, origin, proxy, refused_port
         self.ca_file = ca_file
         self.selected = None
+        self.ask = None
         self.tunnel = None
         self.context = ssl.create_default_context()
         if ca_file:
@@ -220,7 +222,8 @@ class Session:
                 path = Path(self.profile.name)
                 try:
                     if self.selected:
-                        self.tunnel = tunnel.ManagedTunnel(self.selected)
+                        self.tunnel = tunnel.ManagedTunnel(
+                            self.selected, self.ask, lab["address"] + ":443")
                         self.refresh()
                         current = self.labs.get(lab["id"])
                         if (not current or current["status"] != "current" or current["address"] != lab["address"]
@@ -233,10 +236,11 @@ class Session:
                         subprocess.run(["certutil", "-N", "--empty-password", "-d", db], check=True)
                         subprocess.run(["certutil", "-A", "-d", db, "-n", "Cambrian lab", "-t", "C,,",
                                         "-i", self.ca_file], check=True)
-                    self.child = subprocess.Popen([self.binary, "--no-remote", "--profile", str(path),
-                                                   "https://" + host + "/"], start_new_session=True)
+                    self.child = subprocess.Popen(
+                        [self.binary, "--no-remote", "--profile", str(path), "https://" + host + "/"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
                     self.active = (lab["id"], lab["address"], set(lab["apps"]))
-                except (tunnel.TunnelError, PickerError) as error:
+                except (tunnel.TunnelError, PickerError, TimeoutError) as error:
                     self.stop()
                     raise PickerError(str(error))
                 except (OSError, subprocess.CalledProcessError):
@@ -259,6 +263,37 @@ class Session:
                 if time.monotonic() >= next_update:
                     self.refresh()
                     next_update = time.monotonic() + 30
+
+
+class InteractiveOpen:
+    """Let the standalone picker answer one prompt at a time during an open."""
+
+    def __init__(self, session, data):
+        self.responses = queue.Queue()
+        self.answers = queue.Queue()
+        self.session = session
+        self.data = data
+        self.challenge = None
+
+    def ask(self, request):
+        self.challenge = secrets.token_urlsafe(32)
+        self.responses.put(dict(request, challenge=self.challenge))
+        try:
+            return self.answers.get(timeout=110)
+        except queue.Empty:
+            return None
+
+    def run(self):
+        self.session.ask = self.ask
+        try:
+            result = self.session.action(self.data)
+        except PickerError as error:
+            result = dict(error=str(error))
+        except (OSError, ValueError, TypeError):
+            result = dict(error="Unable to open this app. Refresh the Directory and retry.")
+        finally:
+            self.session.ask = None
+        self.responses.put(result)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -294,12 +329,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, "text/plain", b"")
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 2048 or self.headers.get("Content-Type") != "application/json":
+            if not 0 < length <= 8192 or self.headers.get("Content-Type") != "application/json":
                 raise ValueError
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError
-            out = self.server.session.action(data)
+            if data.get("action") in ("open", "password"):
+                with self.server.control:
+                    task = self.server.opening
+                    if data["action"] == "open":
+                        if task:
+                            raise PickerError("An application is already opening.")
+                        task = self.server.opening = InteractiveOpen(self.server.session, data)
+                        threading.Thread(target=task.run, daemon=True).start()
+                    elif task and task.challenge and data.get("challenge") == task.challenge:
+                        task.challenge = None
+                        task.answers.put(data.get("password"))
+                    else:
+                        raise PickerError("Password request expired. Open the app again.")
+                    out = task.responses.get()
+                    if "prompt" not in out:
+                        self.server.opening = None
+            else:
+                out = self.server.session.action(data)
         except PickerError as err:
             return self.send(400, "application/json", json.dumps({"error": str(err)}).encode())
         except (TypeError, ValueError):
@@ -307,11 +359,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, "application/json", json.dumps(out).encode())
 
 
+def prompt(request):
+    tunnel.reply(**request)
+    return json.loads(sys.stdin.readline() or "{}").get("password")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--directory-origin", default="https://lab-directory.oscmp.com")
     parser.add_argument("--socks5", default="127.0.0.1:1080", metavar="HOST:PORT")
     parser.add_argument("--lab-ca", type=Path, help="Additional public PEM CA for this temporary lab session (requires certutil)")
+    parser.add_argument("--stdio", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     origin = urlsplit(args.directory_origin)
     proxy = urlsplit("//" + args.socks5)
@@ -321,8 +379,29 @@ def main():
         parser.error("Supply a SOCKS5 host and port")
     binary = ASSETS.parent / "app/firefox"
     os.umask(0o077)
+    if args.stdio:
+        with socket.socket() as refused:
+            refused.bind(("127.0.0.1", 0))
+            session = Session(binary, origin, args.socks5, refused.getsockname()[1], args.lab_ca)
+            session.ask = prompt
+            done = threading.Event()
+            worker = threading.Thread(target=session.monitor, args=(done,), daemon=True)
+            worker.start()
+            try:
+                for line in sys.stdin:
+                    try:
+                        tunnel.reply(**session.action(json.loads(line)))
+                    except PickerError as error:
+                        tunnel.reply(error=str(error))
+            finally:
+                done.set()
+                worker.join()
+                session.stop()
+        return
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, socket.socket() as refused, tempfile.TemporaryDirectory(prefix="cambrian-picker-") as tmp:
         refused.bind(("127.0.0.1", 0))
+        server.control = threading.Lock()
+        server.opening = None
         server.authority = f"127.0.0.1:{server.server_port}"
         server.capability = secrets.token_urlsafe(32)
         server.session = Session(binary, origin, args.socks5, refused.getsockname()[1], args.lab_ca)
@@ -339,6 +418,8 @@ def main():
             return subprocess.call([binary, "--no-remote", "--profile", str(profile), start.as_uri()])
         finally:
             done.set()
+            if server.opening:
+                server.opening.answers.put(None)
             server.shutdown()
             worker.join()
             with server.session.lock:

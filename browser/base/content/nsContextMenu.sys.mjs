@@ -1507,6 +1507,7 @@ export class nsContextMenu {
 
   _openLinkInParameters(extra) {
     let params = {
+      tabAudioBrowser: this.browser,
       charset: this.contentData.charSet,
       originPrincipal: this.principal,
       originStoragePrincipal: this.storagePrincipal,
