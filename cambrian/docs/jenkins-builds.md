@@ -173,6 +173,36 @@ must preserve available logs and remove only the task's compiler container and
 temporary Git metadata. GUI use on a desktop is optional; production Harbor
 publication is an owner action after review, not a prerequisite for lab acceptance.
 
+## Private GitHub releases
+
+After the required checks pass for a new portable browser package, the agent
+handles publication and the owner notification. Jenkins retains its normal
+artifacts. A builder image, documentation check or failed job does not trigger
+a browser release.
+
+1. Check the archive against its checksum and confirm the exact browser
+   revision from the build manifest. Check the destination with
+   `gh repo view oscmp-cambrian/cambrian-firefox-builds --json nameWithOwner,visibility`.
+   Proceed only if the full name matches and visibility is `PRIVATE`. Use that
+   explicit repository for every release command.
+2. Use the next unused `cambrian-<version>-ubuntu-<number>` tag in the builds
+   repository. Preserve previous releases. On retry, reuse a matching release
+   after checking its source revision and archive digest. Never overwrite
+   different assets. Keep the version index and release metadata in sync.
+3. Publish a GitHub Release with the changes, exact source revision, platform
+   and archive SHA-256 in the notes. Attach only the portable `.tar.xz` and
+   matching `.tar.xz.sha256` as release assets. Keep both files out of Git.
+   Leave lab credentials, logs and profiles out of the release.
+4. Confirm the release is published and download both assets by tag into
+   an empty directory. Compare the checksum file with the original, run
+   `sha256sum -c -- *.tar.xz.sha256` there and compare the archive digest with
+   the original build. A draft or a successful upload alone is insufficient.
+5. In the final reply, tell the owner the build is on the private GitHub
+   Releases page. Link the specific tag to its release URL, name the archive,
+   give its SHA-256 and point to **Assets**. If any step fails, keep the local
+   files, report their paths and describe the actual publication and
+   verification status. Never switch to a public destination.
+
 ## Validation records
 
 The [Firefox 162 history](firefox-162-validation.md) records the integrated

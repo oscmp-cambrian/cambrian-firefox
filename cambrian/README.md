@@ -124,6 +124,11 @@ mozconfig in `manifest.json`.
 
 ## Verification handoff
 
+For each new verified portable build, follow the
+[private GitHub release procedure](docs/jenkins-builds.md#private-github-releases).
+The agent publishes the archive and checksum, checks the downloads and sends
+the owner a direct link to that release in the final reply.
+
 Automated wrapper tests can run without compiling Firefox:
 `python3 cambrian/tests/test_launcher.py`. To manually verify a build, extract
 the archive and run `./cambrian-firefox/firefox --headless about:blank`; record
