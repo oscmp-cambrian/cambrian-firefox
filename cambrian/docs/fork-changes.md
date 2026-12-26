@@ -8,8 +8,9 @@ Firefox 157.0, tag `FIREFOX_157_0_RELEASE`, upstream commit
 
 The first working host-override build is tagged
 `cambrian-157.0-host-overrides-1`, at commit
-`a18103a7e7d32b84f97d3afc36fe618e3e5245e6`. The fork's master at `de55ad293f07fbe29cdbb789b2a3f5460c28ef97`
-includes host overrides and the Node tooling refresh. The next stable base is
+`a18103a7e7d32b84f97d3afc36fe618e3e5245e6`.
+The fork's master at `de55ad293f07fbe29cdbb789b2a3f5460c28ef97`
+includes host overrides and the Node tooling refresh. The current stable base is
 `FIREFOX_162_0_1_RELEASE` (`ce6adfe35a9021167733ceda961c17a59df8928b`).
 The original milestone evidence below applies only to 157.
 
@@ -19,15 +20,38 @@ Try the new binary with a fresh XDG_STATE_HOME first. To roll back, use the
 old archive with its untouched profile backup. Never open a newer profile
 with an older binary or bypass Firefox's downgrade protection.
 
-## Firefox 162 integrations
+## Current fork and verification
+
+The [upgrade checklist](upgrading.md) maps every customization to the
+behavior and evidence to preserve on the next port. The [162 validation record](firefox-162-validation.md) separates the port from the integrated
+package. Use the [test guide](../tests/README.md) to reproduce the checks.
+
+| Change | Source and verification |
+| --- | --- |
+| [PR #14](https://github.com/oscmp-cambrian/cambrian-firefox/pull/14) | Port to 162, shared parser, manager and cache/reload regression. Tested at `2d955ebc4aed`. |
+| [PR #15](https://github.com/oscmp-cambrian/cambrian-firefox/pull/15) | SOCKS routing, Directory picker, Jenkins builder and packaged matrix. Tested at `febf70e797ec`, merged at `85eeea31c44d`. |
+
+### Firefox 162 integrations
 
 - `nsSOCKSIOLayer` captures the mapped IPv4 address for SOCKS4/5.
   `nsHttpChannel` preserves the network-state partition used by HSTS.
   See [routing details](host-overrides.md).
 - The [Directory picker](lab-directory.md) uses a separate profile per launch.
   The manager treats its temporary mapping list as read-only.
+  `cambrian/firefox` starts `cambrian/directory/picker.py`. The picker owns
+  inventory refresh, local controls, trust and process lifetime. The sibling
+  HTML, CSS and JS implement lab and application selection. Exercise
+  `test_directory_picker.py` and the packaged `directory_browser.py` fixture.
 - [Jenkins builds](jenkins-builds.md) reuse a pinned toolchain image.
   The package includes the fixtures used in its verification.
+  Both Jenkinsfiles load `cambrian/ci/pipeline.groovy`. The producer uses
+  `Dockerfile` and `install-toolchains.sh`. The consumer runs
+  `run-container.sh`, `build-firefox.sh` and `verify-package.py`.
+- `cambrian/ci/check-docs.sh` checks documentation in the staged change or
+  Jenkins branch comparison, including changes outside the sparse checkout.
+  Local build and packaging also check the source snapshot. See
+  [documentation checks](../tests/README.md#documentation-checks) for
+  failure handling and scope. The check does not alter browser behavior.
 
 ## What the user gets
 
@@ -135,19 +159,19 @@ where a previously cached response originated. The Tools menu opens
 `hostOverrides.xhtml`. Its draft uses `nsIDNSService.normalizeHostOverrides`
 to validate rows and the final list through the same native parser as DNS.
 
-## Commits that introduced the changes
+## Original Firefox 157 commits
 
 The following commits are in application order. Links point to the fork's
 commit diffs; the short IDs also work with `git show` in a local checkout.
 
 | Commit | Intent and principal changes |
 | --- | --- |
-| [6b8dbe7a43fe](https://github.com/rileymat-codex/cambrian-firefox/commit/6b8dbe7a43fe6be071827f3ceac38d7e385dd661) | Portable Ubuntu baseline: `cambrian/` bootstrap/build/package scripts, isolated launcher, build configuration, provenance manifest, and launcher tests. |
-| [542802c3090c](https://github.com/rileymat-codex/cambrian-firefox/commit/542802c3090c811311af1c28e84d2ab682e5fb08) | Core mapping: preference/parser, synthetic DNS, routing restrictions, connection keys and invalidation, DNS tests, and source investigation note. |
-| [92a300321dfd](https://github.com/rileymat-codex/cambrian-firefox/commit/92a300321dfd5e84da8643b9ee88caa8ca986a66) | Scoped insecure TLS: immutable socket context, actual-peer checks, verification IPC, separate session identities, and security GTests. |
-| [68e3e3ba98e8](https://github.com/rileymat-codex/cambrian-firefox/commit/68e3e3ba98e83c07be0ad4b60157088e39d69c2e) | Visible browser feedback: DNS-service getter, URL-bar mapping and TLS warning, and configuration documentation. |
-| [8a15187f4291](https://github.com/rileymat-codex/cambrian-firefox/commit/8a15187f4291609b6670cd1e021ee9672669addd) | Reproducible acceptance fixture: local HTTP/HTTPS/H2/WS servers and real-browser checks for destination, identity, TLS, and configuration changes. |
-| [a18103a7e7d3](https://github.com/rileymat-codex/cambrian-firefox/commit/a18103a7e7d32b84f97d3afc36fe618e3e5245e6) | Working milestone: bundled docs and fixture, test-enabled mozconfig, validation record, and visible-indicator assertions. |
+| [6b8dbe7a43fe](https://github.com/oscmp-cambrian/cambrian-firefox/commit/6b8dbe7a43fe6be071827f3ceac38d7e385dd661) | Portable Ubuntu baseline: `cambrian/` bootstrap/build/package scripts, isolated launcher, build configuration, provenance manifest, and launcher tests. |
+| [542802c3090c](https://github.com/oscmp-cambrian/cambrian-firefox/commit/542802c3090c811311af1c28e84d2ab682e5fb08) | Core mapping: preference/parser, synthetic DNS, routing restrictions, connection keys and invalidation, DNS tests, and source investigation note. |
+| [92a300321dfd](https://github.com/oscmp-cambrian/cambrian-firefox/commit/92a300321dfd5e84da8643b9ee88caa8ca986a66) | Scoped insecure TLS: immutable socket context, actual-peer checks, verification IPC, separate session identities, and security GTests. |
+| [68e3e3ba98e8](https://github.com/oscmp-cambrian/cambrian-firefox/commit/68e3e3ba98e83c07be0ad4b60157088e39d69c2e) | Visible browser feedback: DNS-service getter, URL-bar mapping and TLS warning, and configuration documentation. |
+| [8a15187f4291](https://github.com/oscmp-cambrian/cambrian-firefox/commit/8a15187f4291609b6670cd1e021ee9672669addd) | Reproducible acceptance fixture: local HTTP/HTTPS/H2/WS servers and real-browser checks for destination, identity, TLS, and configuration changes. |
+| [a18103a7e7d3](https://github.com/oscmp-cambrian/cambrian-firefox/commit/a18103a7e7d32b84f97d3afc36fe618e3e5245e6) | Working milestone: bundled docs and fixture, test-enabled mozconfig, validation record, and visible-indicator assertions. |
 
 To review the host-override feature as one diff, excluding the earlier packaging
 baseline:
@@ -156,7 +180,10 @@ baseline:
 git diff 6b8dbe7a43fe..a18103a7e7d3
 ```
 
-## Evidence and boundaries
+## Historical Firefox 157 evidence and boundaries
+
+This section describes the original prototype. Firefox 162 adds SOCKS and
+the manager described [above](#firefox-162-integrations).
 
 The [validation record](host-overrides-validation.md) lists completed native,
 xpcshell, GTest, and browser checks. The browser fixture exercises HTTP/1.1,

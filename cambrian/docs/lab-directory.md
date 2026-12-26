@@ -13,7 +13,10 @@ The picker reads only `GET /api/v1/labs` at the configured origin. The session h
 
 Each launch creates a fresh, separate Firefox process and profile. The selected Directory UUID, VM address and advertised hostnames determine its routes. Opening another app or changing labs closes the previous application window and discards its cookies, storage and cache. A changed address, changed set of hosts, expired inventory or removed lab also retires the window. Ordinary portable Firefox continues to use its own existing profile and proxy settings.
 
-The managed profile uses the fork's exact `network.host_overrides` entries with normal certificate verification and a local PAC that selects the configured SOCKS5 proxy for advertised HTTPS names. Other names are refused. There is no direct route in the PAC. The native SOCKS5 implementation sends the advertised numeric IPv4 address while retaining the application hostname for TLS and HTTP. The default secure mapping contains no certificate exception. An optional private CA is added only to the temporary lab trust configuration. This desktop launcher supports the packaged Linux fork and a SOCKS5 endpoint that accepts unauthenticated client connections, such as a local SSH dynamic forward.
+The managed profile uses the fork's exact `network.host_overrides` entries with normal certificate verification and a local PAC that selects the configured SOCKS5 proxy for advertised HTTPS names. Other names are refused. There is no direct route in the PAC. The native SOCKS5 implementation sends the advertised numeric IPv4 address while retaining the application hostname for TLS and HTTP. The default secure mapping contains no certificate exception. The optional `--lab-ca` file adds trust to both the picker’s HTTPS client
+for the Directory and the temporary app profile’s NSS database. Supply only
+a public CA certificate you trust for both. The launcher leaves system trust
+and the ordinary portable profile unchanged. This desktop launcher supports the packaged Linux fork and a SOCKS5 endpoint that accepts unauthenticated client connections, such as a local SSH dynamic forward.
 
 In these temporary profiles Tools → Host Overrides shows the current routes
 and prevents changes. Disconnect in the picker before returning to your

@@ -1,12 +1,45 @@
 # Cambrian fork maintenance
 
-For every fork change, update `cambrian/README.md` and the relevant documents in
-`cambrian/docs/` alongside the implementation and tests. Describe resulting
-behavior, configuration, supported and unsupported paths, and reproducible
-validation. Keep `cambrian/tests/README.md` current when tests change. Preserve
-historical validation records, and distinguish completed checks from pending
-checks; never present old build evidence as proof of a new change. Include this
-documentation review before considering any change ready for integration.
+These requirements apply to every Cambrian change, including upstream imports,
+conflict resolution, build tooling, tests and packaging. Keep this section at
+the top when refreshing Mozilla's instructions. Follow the applicable Mozilla
+and directory instructions below as well.
+
+1. **Before editing**, read `cambrian/README.md`, `cambrian/docs/fork-changes.md`,
+   the affected guides and `cambrian/tests/README.md`. Identify the current fork
+   base, affected behavior and tests. Searchfox describes upstream code.
+   Verify Cambrian changes in the fork diff.
+2. **Preserve the fork.** Follow `cambrian/docs/upgrading.md` before any Mozilla
+   import or rebase. Account for every previous customization and changed path,
+   including tests, build inputs and these rules. Do not drop a feature, weaken
+   a trust check, broaden a certificate exception, remove a regression test or
+   waive a required check to resolve a conflict. Stop and report any unresolved
+   behavior or change of scope before integration.
+3. **Document the same change.** Update `cambrian/README.md` and
+   `cambrian/docs/fork-changes.md` in every implementation, policy, build or
+   test change. Update each affected topic guide. For a new feature, add a
+   guide or section, link it from the map, and extend the upgrade inventory
+   and documentation check with its paths. Explain intent, observable behavior,
+   defaults, configuration, unsupported paths, failure modes, privacy and
+   security implications, implementation locations and how to verify and undo
+   the change. For internal changes, explain the maintenance impact.
+   Update `cambrian/tests/README.md` when tests or fixtures change. Pure prose
+   corrections may stay in the affected pages. No placeholder edits.
+4. **Verify.** Stage the intended files, inspect the complete diff and run
+   `bash cambrian/ci/check-docs.sh --base <fork-base-commit>` and
+   `python3 cambrian/tests/test_docs.py`. Use the actual branch point against
+   the fork, never the Mozilla release or just the previous feature commit.
+   Run the applicable checks in the test and Jenkins guides. A documentation
+   pass alone says nothing about runtime behavior. Use disposable profiles,
+   synthetic data and lab destinations. Keep credentials out of evidence.
+5. **Before handoff**, review documentation against the implementation and
+   shipped files. List affected features, supporting docs, commands, expected
+   and observed results, exact revisions, artifacts and outstanding checks.
+   Keep historical records. Append dated corrections and new release evidence
+   separately. Never attribute an earlier build to a later commit. Record final
+   build identifiers in the PR or a follow-up documentation commit so the
+   tested revision stays unambiguous. Leave the change unready if a required
+   check, documentation update or upgrade decision remains unresolved.
 
 # Global instructions
 Limit the amount of comments you put in the code to a strict minimum. You should almost never add comments, except sometimes on non-trivial code, function definitions if the arguments aren't self-explanatory, and class definitions and their members.

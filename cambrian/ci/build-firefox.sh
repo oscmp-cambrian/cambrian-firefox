@@ -6,6 +6,7 @@ cd /build/source
 python3 cambrian/ci/toolchain-manifest.py check
 python3 cambrian/tests/test_launcher.py
 python3 cambrian/tests/test_ci.py
+python3 cambrian/tests/test_docs.py
 python3 cambrian/tests/test_directory_picker.py
 ./cambrian/build.sh -j"${BUILD_JOBS:-4}"
 ./mach xpcshell-test netwerk/test/unit/test_host_overrides_pref.js

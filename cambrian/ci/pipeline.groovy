@@ -16,6 +16,8 @@ def run(String kind) {
       description: 'Parallel compiler jobs (1..64). Reduce for smaller workers.')
   ]
   definitions += [
+    booleanParam(name: 'CHECK_DOCUMENTATION_ONLY', defaultValue: false,
+      description: 'Check fork documentation, then stop before registry access, build or publication.'),
     string(name: 'CONTAINER_REGISTRY', defaultValue: env.CONTAINER_REGISTRY ?: 'harbor-proxy.oscmp.com',
       description: 'Harbor hostname, optionally with port; no URL scheme.'),
     string(name: 'CONTAINER_REPOSITORY', defaultValue: env.CONTAINER_REPOSITORY ?: 'cambrian/cambrian-firefox-builder',
@@ -25,6 +27,8 @@ def run(String kind) {
         (env.REGISTRY_PULL_CREDENTIALS_ID ?: 'oscmp-harbor-deployer'),
       description: 'Existing Harbor username/password credential; lab jobs must override this.')
   ]
+  def registered = params.containsKey('CHECK_DOCUMENTATION_ONLY') &&
+    params.containsKey(imageJob ? 'BUILD_IMAGE_ENABLED' : 'BUILDER_IMAGE_DIGEST')
   properties([
     parameters(definitions), disableConcurrentBuilds(),
     buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '3'))
@@ -37,8 +41,17 @@ def run(String kind) {
     echo 'Parameters registered. Start this expensive native build manually with the reviewed settings.'
     return
   }
-  if (env.BUILD_NUMBER == '1' || !params.containsKey(imageJob ? 'BUILD_IMAGE_ENABLED' : 'BUILDER_IMAGE_DIGEST')) {
+  if (env.BUILD_NUMBER == '1' || !registered) {
     echo 'Parameters registered. Use Build with Parameters to select the reviewed settings.'
+    return
+  }
+  stage('Check fork documentation') {
+    timeout(time: 10, unit: 'MINUTES') {
+      sh 'bash cambrian/ci/check-docs.sh --jenkins'
+    }
+  }
+  if (params.CHECK_DOCUMENTATION_ONLY == true) {
+    echo 'Documentation-only check complete. No registry access, build or publication.'
     return
   }
   def registry = value('CONTAINER_REGISTRY', 'harbor-proxy.oscmp.com')

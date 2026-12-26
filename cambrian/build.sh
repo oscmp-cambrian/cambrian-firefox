@@ -8,4 +8,8 @@ export PATH="$mozbuild_root/cargo/bin:$PATH"
 export RUSTUP_HOME="${RUSTUP_HOME:-$mozbuild_root/rustup-home}"
 export CARGO_HOME="${CARGO_HOME:-$mozbuild_root/cargo}"
 cd "$source_root"
+bash cambrian/ci/check-docs.sh --snapshot
+if [[ -n ${CAMBRIAN_DOCS_BASE:-} ]]; then
+  bash cambrian/ci/check-docs.sh --base "$CAMBRIAN_DOCS_BASE"
+fi
 exec ./mach build "$@"

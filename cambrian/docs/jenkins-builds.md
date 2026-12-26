@@ -11,7 +11,7 @@ the browser. Configure Git shallow clone depth 1 and a 60-minute clone timeout:
 Firefox is a large repository. Use the existing GitHub read credential, not a
 new credential invented by this project. Pipeline scripts remain sandboxed.
 
-The existing `docker-build-agent` needs Bash, Git, Docker CLI and its configured
+The existing `docker-build-agent` needs Bash 4.4+, Git 2.30+, Docker CLI and its configured
 Docker daemon. The controller performs no native builds. Docker must support
 Linux amd64 containers and have verified HTTPS access to Harbor. No daemon socket
 is mounted into the compiler container. A shallow, credential-free Git copy and artifacts travel through `docker cp`,
@@ -55,9 +55,10 @@ IDs are required.** Parameters use the Cambrian registry defaults:
 | `CONTAINER_REPOSITORY` | `cambrian/cambrian-firefox-builder` (the build environment, not a runnable browser image) |
 | `REGISTRY_PUSH_CREDENTIALS_ID` | Producer: `oscmp-harbor-publisher` |
 | `REGISTRY_PULL_CREDENTIALS_ID` | Browser: `oscmp-harbor-deployer` |
+| `CHECK_DOCUMENTATION_ONLY` | Both jobs, false. Select to check the reviewed change and stop before registry access, compilation or publication. |
 | `BUILD_IMAGE_ENABLED` | Producer: true; false skips both building and publishing |
 | `PUBLISH_IMAGE_ENABLED` | Producer: true; false only tests Docker image construction |
-| `BUILDER_IMAGE_DIGEST` | Browser: **required**, blank initially; paste `sha256:...` from the producer's `builder-image.txt` |
+| `BUILDER_IMAGE_DIGEST` | Browser compilation: **required**, blank initially, paste `sha256:...` from the producer's `builder-image.txt` |
 | `BUILD_JOBS` | Browser: 4, accepted range 1..64 |
 
 Registry/repository, credential selectors and the digest can also have explicit
@@ -77,6 +78,36 @@ For lab validation, preconfigure/pass `CONTAINER_REGISTRY=registry.cambrian.test
 before any publish. Never alias the production hostname to the lab. Registry
 trust belongs to the Docker daemon; bootstrap downloads use normal verified TLS.
 No production credentials or private lab CA are baked into the builder image.
+
+## Documentation before registry access
+
+After the parameter and trigger guards, both manual pipelines run
+`bash cambrian/ci/check-docs.sh --jenkins`. The initial registration run
+performs no check. After upgrading an existing job, use a registration-only
+run before relying on the new checkbox. For a quick review, choose **Build with Parameters**,
+confirm the lab settings, select **CHECK_DOCUMENTATION_ONLY** and start
+the job. No builder digest is needed in that mode. Confirm the console
+names both revisions, reports a successful documentation check and stops
+without a registry login, image operation or compilation. A failed check
+must stop both modes. The checkbox resets to false. A green documentation
+run supplies no native or artifact evidence. Always identify the actual
+build number when retrieving packages.
+
+The worker must have Git read access to the configured fork `origin`
+outside Jenkins' checkout step. The public fork uses HTTPS. The gate
+fetches up to 32 generations of candidate and master history, with a
+blob filter in a temporary bare repository. It reads changed documentation
+as needed and removes the temporary repository on exit. The regular depth-one
+checkout, sparse paths (`/Jenkinsfile*`, `/cambrian/`) and compiler copy can
+stay unchanged. No Harbor credential participates in this comparison.
+
+For a feature branch the base is its common ancestor with master. For the
+current master tip it is the first parent, covering the full merged change.
+A missing base, stale ancestor, inaccessible remote or incomplete docs fails
+the job. Check the selected branch and refresh it against master if needed.
+Run the [local comparison](../tests/README.md#documentation-checks) before
+pushing. A master build alone cannot review a sequence of separate direct
+commits. Run the branch check before integration.
 
 ## Publish once, build repeatedly
 
@@ -142,6 +173,9 @@ temporary Git metadata. GUI use on a desktop is optional; production Harbor
 publication is an owner action after review, not a prerequisite for lab acceptance.
 
 ## Validation records
+
+The [Firefox 162 history](firefox-162-validation.md) records the integrated
+builder and browser jobs before the documentation gate was introduced.
 
 [PR #7](https://github.com/oscmp-cambrian/cambrian-firefox/pull/7) describes
 the historical Firefox 157 pipeline. Record the new source, Jenkins builds,
