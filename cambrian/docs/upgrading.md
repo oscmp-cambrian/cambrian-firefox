@@ -94,3 +94,16 @@ ssh and picker assets. Check that the new platform can still open Unix SOCKS
 targets and that default-branch sockets cannot survive restart. Rebuild the
 SSH image layer for security updates, verify dependencies and notices in the
 archive and run the isolated SSH and Directory checks before switching builds.
+
+### Password and descendant checks
+
+Preserve both local-only SSH filters in services/sync/modules/engines/passwords.sys.mjs
+and third_party/application-services/components/logins/src/sync/engine.rs.
+Check outgoing records with a disposable login store before trusting a new
+storage engine. Keep the askpass executable, prompt transport, editor and
+More tools picker together. Exercise both picker entry points, SSH relay and
+destination authentication, cancellation, reachability and the Firefox Passwords UI.
+
+Check the browser link context menu, URI loading window options, drag origin,
+manual mute copies and per-tab rule exceptions in SessionStore. Repeat the
+cross-site right-click and dual mute cases before release.

@@ -4,3 +4,9 @@ input, button, select { font: inherit; padding: .4rem .65rem; max-width: 100%; }
 label { display: block; margin-bottom: .4rem; font-weight: 600; }
 li { margin: .5rem 0; }
 ul { list-style: none; padding: 0; }
+:root { background: Canvas; color: CanvasText; }
+button, input, select { border-radius: 5px; }
+button { cursor: pointer; }
+#message { min-height: 1.5em; }
+#inventory select { display: block; width: 100%; margin-bottom: .75rem; }
+#apps button { text-align: left; width: 100%; overflow-wrap: anywhere; }

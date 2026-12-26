@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<!-- This Source Code Form is subject to the terms of the Mozilla Public
+   - License, v. 2.0. If a copy of the MPL was not distributed with this
+   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" windowtype="cambrian:labDirectory">
+<head>
+<title>Cambrian Lab Directory</title>
+<link rel="stylesheet" href="chrome://browser/content/labDirectory.css"/>
+</head>
+<body>
+<main>
+<h1>Lab Directory</h1>
+<p id="endpoint"></p>
+<p id="message" role="status"></p>
+<form id="login">
+<label for="token">Directory reader token</label>
+<input id="token" type="password" required="required" autocomplete="off" spellcheck="false" aria-describedby="help"/>
+<button>Connect</button>
+<p id="help">Generate a read-only token on your Directory Account page.</p>
+</form>
+<section id="inventory" hidden="hidden">
+<label for="proxies">SOCKS Proxy</label> <select id="proxies"></select>
+<label for="labs">Lab</label> <select id="labs"></select>
+<button id="refresh">Refresh</button> <button id="disconnect">Disconnect</button>
+<h2>Applications</h2>
+<p id="summary"></p>
+<ul id="apps"></ul>
+</section>
+</main>
+<script src="chrome://browser/content/labDirectory.js"></script>
+</body>
+</html>

@@ -145,6 +145,9 @@ impl LoginsSyncEngine {
             for incoming in records.into_iter() {
                 let id = incoming.envelope.id.clone();
                 match SyncLoginData::from_bso(incoming, encdec.as_ref()) {
+                    Ok(v) if v.inbound.as_ref().is_some_and(|item| {
+                        item.login.fields.origin.starts_with("cambrian-ssh://")
+                    }) => continue,
                     Ok(v) => sync_data.push(v),
                     Err(e) => {
                         match e {
@@ -253,7 +256,8 @@ impl LoginsSyncEngine {
              FROM loginsL L LEFT JOIN loginsM M ON L.guid = M.guid
              WHERE sync_status IS NOT {synced}
                -- Never sync Desktop's FxA session-credentials pseudo-login.
-               AND L.origin IS NOT :fxa_origin",
+               AND L.origin IS NOT :fxa_origin
+               AND COALESCE(L.origin, '') NOT LIKE 'cambrian-ssh://%'",
             synced = SyncStatus::Synced as u8
         ))?;
         let bsos = stmt.query_and_then(
@@ -900,6 +904,16 @@ mod tests {
                 http_realm: Some("Firefox Accounts credentials".to_string()),
                 username: "uid".to_string(),
                 password: "sync-token".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        store
+            .add(LoginEntry {
+                origin: "cambrian-ssh://test.invalid:22".to_string(),
+                http_realm: Some("SSH endpoint".to_string()),
+                username: "operator".to_string(),
+                password: "local-only".to_string(),
                 ..Default::default()
             })
             .unwrap();

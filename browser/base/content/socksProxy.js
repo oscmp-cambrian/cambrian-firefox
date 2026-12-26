@@ -9,7 +9,65 @@ const { SocksProxy } = ChromeUtils.importESModule(
 );
 const el = id => document.getElementById(id);
 const list = el("connections");
-const inputs = document.querySelectorAll("input");
+const inputs = ["name", "host", "user", "port", "identity"].map(el);
+const edits = new Map();
+let testing;
+
+function draft() {
+  let id = rows[list.selectedIndex].id;
+  if (!edits.has(id)) {
+    edits.set(id, {});
+  }
+  return edits.get(id);
+}
+
+function status(text, success = false) {
+  el("message").textContent = text;
+  el("message").toggleAttribute("data-success", success);
+}
+
+for (let field of ["password", "remember", "forget", "target"]) {
+  let input = el(field);
+  input.oninput = () => {
+    draft()[field] = input.type === "checkbox" ? input.checked : input.value;
+    status("");
+  };
+}
+
+el("test").onclick = async () => {
+  if (testing) {
+    testing.abort();
+    return;
+  }
+  testing = new AbortController();
+  let target = el("target").value.trim();
+  for (let id of ["connections", "add", "remove", "save", "fields"]) {
+    el(id).disabled = true;
+  }
+  el("test").textContent = "Stop test";
+  status("Testing SSH and SOCKS5…", true);
+  try {
+    await SocksProxy.test(rows[list.selectedIndex], window, draft(), target, testing.signal);
+    status(target ? "SSH and SOCKS5 connected to " + target :
+      "SSH and SOCKS5 handshake passed. No destination tested.", true);
+  } catch (error) {
+    status(error.message);
+  } finally {
+    if (testing.signal.aborted) {
+      status("Test cancelled.");
+    }
+    testing = null;
+    el("test").textContent = "Test";
+    for (let id of ["connections", "add", "remove", "save", "fields"]) {
+      el(id).disabled = false;
+    }
+  }
+};
+
+window.addEventListener("unload", () => {
+  testing?.abort();
+  edits.clear();
+});
 let rows;
 let previous;
 
@@ -19,7 +77,13 @@ function select(index) {
     list.add(new Option(row.name || "New connection", row.id));
   }
   list.selectedIndex = index;
-  el("fields").disabled = el("remove").disabled = index < 0;
+  el("test").disabled = el("fields").disabled = el("remove").disabled = index < 0;
+  let edit = edits.get(rows[index]?.id);
+  el("password").value = edit?.password || "";
+  el("target").value = edit?.target || "";
+  el("remember").checked = !!edit?.remember;
+  el("forget").checked = !!edit?.forget;
+  status("");
   for (let input of inputs) {
     input.value = rows[index]?.[input.id] ?? "";
   }
@@ -28,6 +92,11 @@ function select(index) {
 for (let input of inputs) {
   input.addEventListener("input", () => {
     let index = list.selectedIndex;
+    status("");
+    if (["host", "user", "port"].includes(input.id) && draft().password) {
+      el("password").value = draft().password = "";
+      status("Re-enter the password for the changed endpoint.");
+    }
     rows[index][input.id] = input.value.trim();
     list.options[index].text = rows[index].name || "New connection";
   });
@@ -56,7 +125,7 @@ el("remove").onclick = () => {
 el("save").onclick = async () => {
   el("save").disabled = true;
   try {
-    if (await SocksProxy.save(window, rows, previous)) {
+    if (await SocksProxy.save(window, rows, previous, edits)) {
       window.close();
     }
   } catch (error) {

@@ -1,7 +1,38 @@
 "use strict";
-const key = location.hash.slice(1) || sessionStorage.getItem("picker");
-if (key) sessionStorage.setItem("picker", key);
-history.replaceState(null, "", "/");
+let exchange;
+if (location.protocol === "chrome:") {
+  const { SocksProxy } = ChromeUtils.importESModule(
+    "moz-src:///browser/components/customizableui/SocksProxy.sys.mjs"
+  );
+  let session = SocksProxy.directorySession(window);
+  exchange = async data => (await session)(data);
+} else {
+  const key = location.hash.slice(1) || sessionStorage.getItem("picker");
+  if (key) sessionStorage.setItem("picker", key);
+  history.replaceState(null, "", "/");
+  exchange = async data => {
+    const response = await fetch("/session", {
+      method: "POST", cache: "no-store", redirect: "error",
+      headers: {Authorization: key, "Content-Type": "application/json"},
+      body: JSON.stringify(data),
+    });
+    if (response.status === 403) throw Error("Reopen the picker from the launcher to reconnect.");
+    const result = await response.json();
+    if (result.error) throw Error(result.error);
+    if (result.prompt) {
+      const hop = result.prompt;
+      el("question").textContent = "Password for " + hop.role + " " + hop.user + "@" + hop.host + ":" + hop.port;
+      const dialog = el("challenge");
+      dialog.returnValue = "";
+      dialog.showModal();
+      await new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+      const password = dialog.returnValue === "connect" ? el("password").value : null;
+      el("password").value = "";
+      return exchange({ action: "password", challenge: result.challenge, password });
+    }
+    return result;
+  };
+}
 const el = id => document.getElementById(id);
 let labs = [];
 let selected = "";
@@ -43,14 +74,7 @@ async function run(action, fields = {}) {
   panel.inert = true;
   el("login").inert = true;
   try {
-    const response = await fetch("/session", {
-      method: "POST", cache: "no-store", redirect: "error",
-      headers: {Authorization: key, "Content-Type": "application/json"},
-      body: JSON.stringify({action, ...fields})
-    });
-    if (response.status === 403) throw Error("Reopen the picker from the launcher to reconnect.");
-    const result = await response.json();
-    if (!response.ok) throw Error(result.error || "Request failed.");
+    const result = await exchange({action, ...fields});
     el("endpoint").textContent = result.origin + " · SOCKS5 " + result.proxy;
     const proxies = el("proxies");
     proxies.replaceChildren(new Option("External · " + result.external, ""));
@@ -71,7 +95,9 @@ async function run(action, fields = {}) {
       select.add(new Option(lab.name + " · " + (lab.address || "awaiting sync") + " · " + lab.id, lab.id));
     }
     select.value = selected;
-    el("message").textContent = result.message || (action === "open" ? "Opened in an isolated Firefox window." : "");
+    if (result.message || action !== "status") {
+      el("message").textContent = result.message || (action === "open" ? "Opened in an isolated Firefox window." : "");
+    }
     showApplications();
   } catch (error) {
     el("message").textContent = error.message;

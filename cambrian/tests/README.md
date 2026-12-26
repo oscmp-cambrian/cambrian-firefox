@@ -218,3 +218,22 @@ On a headless worker use the private PulseAudio setup from the start of
 `cambrian/ci/build-firefox.sh` in the same shell as the media tests.
 `pactl get-default-sink` must report firefox. Keep the daemon running until
 the tests finish. No audio hardware or host sound socket is required.
+
+## Connection and tab regressions
+
+The extracted SSH test uses a throwaway test login to exercise Test before
+Save, Firefox Passwords persistence and Forget. The Directory test launches
+from More tools twice, checks reuse, and switches from external SOCKS to a
+named tunnel and a second synthetic lab. The mute fixture right-clicks a real
+link, opens it in a tab and a window, and checks a local exception under a
+manual plus site mute. The native audio test checks actual media output.
+
+For password-only acceptance use a separate disposable SSH-enabled builder
+with no external network. Create synthetic relay and endpoint accounts on
+two loopback sshd ports with distinct generated passwords and known keys.
+Test incorrect input at each hop, then a positive SOCKS connection to a
+fixture listener. Exercise a one-time password and a remembered password
+across restart, removal, and a refusal. Check that connection definitions,
+logs and reports contain no secret. Verify local-only login filtering in a
+fresh profile with offline Sync test data. Discard the test accounts with
+the container. Never reset credentials on the lab or on a shared worker.

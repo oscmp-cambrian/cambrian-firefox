@@ -4060,6 +4060,11 @@ class _SessionStore {
     // Collect state before flushing.
     let tabState = lazy.TabState.collect(aTab, TAB_CUSTOM_VALUES.get(aTab));
 
+    delete tabState.siteMuteExcept;
+    if (aTab.siteMuteReasons?.length) {
+      tabState.siteMuteParents = aTab.siteMuteReasons;
+    }
+
     // Flush to get the latest tab state to duplicate.
     let browser = aTab.linkedBrowser;
     lazy.TabStateFlusher.flush(browser).then(() => {
@@ -6949,14 +6954,9 @@ class _SessionStore {
         muteURI = Services.io.newURI(muteURL);
       } catch {}
     }
-    tabbrowser.siteMute.sync(tab, muteURI);
-    // Compare against browser.audioMuted even though the collected state comes
-    // from tab.muted, because toggleMuteAudio picks its direction from
-    // browser.audioMuted and would otherwise mute the wrong way.
-    let manual = tab.siteMuteReasons?.length ? tab.manualMuted : browser.audioMuted;
-    if (!!tabData.muted != manual) {
-      tab.toggleMuteAudio(tabData.muteReason);
-    }
+    tab.siteMuteExcept = Array.isArray(tabData.siteMuteExcept) ? tabData.siteMuteExcept : null;
+    tab.muteReason = tabData.muteReason;
+    tabbrowser.siteMute.sync(tab, muteURI, false, !!tabData.muted);
 
     if (tab.hasAttribute("customizemode")) {
       window.gCustomizeMode.setTab(tab);

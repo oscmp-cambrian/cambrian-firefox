@@ -136,13 +136,36 @@ def run(binary):
                   el(key).dispatchEvent(new win.Event("input",{bubbles:true}));
                 }
               }
+              prefs.setBoolPref("signon.rememberSignons", true);
+              let sample = " " + Services.uuid.generateUUID() + " ";
+              for (let [key,value] of [["target","127.0.0.1:" + arguments[0]],["password",sample]]) {
+                el(key).value = value;
+                el(key).dispatchEvent(new win.Event("input", { bubbles: true }));
+              }
+              el("remember").click();
+              el("test").click();
+              await wait(() => !el("save").disabled);
+              if (!el("message").hasAttribute("data-success")) return el("message").textContent;
+              if ((await s.list()).length || (await Services.logins.getAllLogins()).length ||
+                  s.status !== "Off") return "draft test changed saved settings";
               el("save").click();
-              await sleep(900);
-              return (await s.list()).length === 2 && s.status === "Off";
-            """)
+              await wait(() => win.closed);
+              let rows = await s.list();
+              let logins = await Services.logins.getAllLogins();
+              if (logins.length !== 1 || logins[0].password !== sample ||
+                  !logins[0].origin.startsWith("cambrian-ssh://") ||
+                  !logins[0].httpRealm.includes(rows[1].id)) return "login isolation";
+              return rows.length === 2 && !JSON.stringify(rows).includes(sample) && s.status === "Off";
+            """, port)
         with launch() as c:
             check(c, MODULE + """
               let rows = await s.list();
+              const { LoginHelper } = ChromeUtils.importESModule("resource://gre/modules/LoginHelper.sys.mjs");
+              let logins = await LoginHelper.getAllUserFacingLogins();
+              if (logins.length !== 1 || !logins[0].displayOrigin.includes("SSH endpoint")) return "Passwords entry";
+              const forget = new Map([[rows[1].id, {forget: true}]]);
+              await s.save(window, rows, rows, forget);
+              if ((await Services.logins.getAllLogins()).length) return "forget password";
               prefs.setIntPref("network.proxy.type", 0);
               prefs.setStringPref("network.proxy.socks", "previous.invalid");
               prefs.setStringPref("network.host_overrides","dev-test.invalid=127.0.0.1");
@@ -237,7 +260,7 @@ def run(binary):
                 prefs.getStringPref("network.proxy.socks") === "previous.invalid";
             """, port)
         assert not any(path == "/leak" for path, _ in received)
-        print("Passed editor, restart, two exits, key rejection, auth failure, Off and cleanup.")
+        print("Passed unsaved draft test, Firefox Passwords, forget, restart, two exits, key rejection, auth failure, Off and cleanup.")
 
 
 if __name__ == "__main__":

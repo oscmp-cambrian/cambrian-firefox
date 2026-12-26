@@ -19,3 +19,9 @@ option { padding: 5px; }
 footer { text-align: end; }
 #save { background: AccentColor; color: AccentColorText; border: 1px solid transparent; }
 #message { color: light-dark(#a4000f, #ff9696); min-height: 1.5em; }
+
+.check { font-weight: normal; margin-bottom: 8px; }
+.check input { display: inline; width: auto; margin: 0 6px 0 0; }
+#probe { margin-top: 14px; }
+#message[data-success] { color: light-dark(#006442, #80ebbe); }
+#test { float: inline-start; }

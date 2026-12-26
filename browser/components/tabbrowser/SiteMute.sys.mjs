@@ -52,18 +52,32 @@ export const SiteMute = {
     }
   },
 
-  created(tab, uri, info, opener) {
-    let browser = info?.parent?.top?.embedderElement ?? opener;
-    let source = browser?.ownerDocument.defaultView?.gBrowser?.getTabForBrowser(browser);
-    if (source?.siteMuteReasons?.length && rulesFor(source) === rulesFor(tab)) {
-      tab.siteMuteParents = source.siteMuteReasons;
+  capture(browser) {
+    let tab = browser?.ownerDocument?.defaultView?.gBrowser?.getTabForBrowser(browser);
+    if (!tab || (!tab.manualMuted && !tab.siteMuteReasons?.length)) {
+      return null;
     }
-    this.sync(tab, uri);
+    return {
+      private: rulesFor(tab) === privateRules,
+      manual: tab.manualMuted,
+      parents: tab.siteMuteReasons,
+    };
   },
 
-  sync(tab, uri = tab.linkedBrowser.currentURI, starting = false) {
+  created(tab, uri, info, opener, inherited) {
+    let source = inherited || this.capture(info?.parent?.top?.embedderElement ?? opener);
+    if (source && source.private === (rulesFor(tab) === privateRules)) {
+      // Each child owns its manual mute. A site exception belongs only to its tab.
+      tab.siteMuteParents = source.parents;
+      this.sync(tab, uri, false, source.manual);
+    } else {
+      this.sync(tab, uri);
+    }
+  },
+
+  sync(tab, uri = tab.linkedBrowser.currentURI, starting = false, choice) {
     let rules = rulesFor(tab);
-    if (!rules.size && !tab.siteMuteReasons?.length && !tab.siteMuteParents) {
+    if (choice === undefined && !rules.size && !tab.siteMuteReasons?.length && !tab.siteMuteParents) {
       return;
     }
     let host = hostname(uri);
@@ -80,12 +94,13 @@ export const SiteMute = {
     if (rules.has(host)) {
       reasons.set(host, rules.get(host));
     }
-    let manual = tab.manualMuted;
-    let changed = !!tab.siteMuteReasons?.length !== !!reasons.size;
+    let manual = choice ?? tab.manualMuted;
+    let except = tab.siteMuteExcept?.filter(id => [...reasons.values()].includes(id));
+    tab.siteMuteExcept = except?.length ? except : null;
     tab.siteMuteReasons = [...reasons];
     tab.manualMuteChoice = manual;
-    if (changed) {
-      let muted = manual || !!reasons.size;
+    let muted = manual || reasons.size > (except?.length || 0);
+    if (tab.muted !== muted || (tab.linkedPanel && tab.linkedBrowser.audioMuted !== muted)) {
       tab.toggleAttribute("muted", muted);
       if (tab.linkedPanel) {
         let controller = tab.linkedBrowser.browsingContext?.mediaController;
@@ -107,7 +122,7 @@ export const SiteMute = {
     if (tab.manualMuted) {
       reasons.unshift("tab");
     }
-    return "Muted · " + reasons.join(", ");
+    return (tab.muted ? "Muted · " : "Unmuted in this tab · ") + reasons.join(", ");
   },
 
   updateMenu(tab) {

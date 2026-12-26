@@ -58,15 +58,18 @@ mapped numeric IPv4 destination. HTTP headers and TLS retain the hostname.
 
 ## Site audio and SSH
 
-Right-click a tab and choose [Mute Site](docs/site-mute.md) to silence the
-hostname and descendants, or release the source from a child's menu.
+**Mute Tab** follows new child tabs and windows across sites. **Unmute Tab**
+lets only that tab play, even when [Mute Site](docs/site-mute.md) also applies.
+Use **Unmute Site** to release the group.
 Use **☰ → More tools → SOCKS Proxy → Edit…** to save [SSH endpoints](docs/ssh-proxy.md).
-Pick a name to start the bundled client. Off restores Firefox settings.
+Enter an optional password, use **Test** before saving and opt into local
+Firefox Passwords storage if desired. Pick a name to start the bundled client. Off restores Firefox settings.
 After restart, retry the selected route or turn it off before browsing.
 
 ## Lab Directory
 
-Run `./cambrian-firefox/firefox --lab-directory` with a Directory reader token
+Choose **☰ → More tools → Lab Directory** in an ordinary browser window or
+run `./cambrian-firefox/firefox --lab-directory`. Enter a Directory reader token
 and choose a saved name or a running external SOCKS5 endpoint. An optional `--lab-ca` applies to both
 the Directory request and the temporary app profile. Choose a lab and
 an application. The launcher keeps these sessions separate from your normal portable profile. See the

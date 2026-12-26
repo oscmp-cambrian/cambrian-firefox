@@ -253,3 +253,17 @@ See [builder preparation](jenkins-builds.md#ssh-runtime-and-test-server).
 The SSH image layer also supplies PulseAudio for native media verification.
 build-firefox.sh creates a local null sink and verifies it before compiling.
 The test server and utilities stay in the builder.
+
+## Follow-up to the second Ubuntu package
+
+- [SSH password and Test](ssh-proxy.md) use the proxy editor, SocksProxy.sys.mjs,
+  the packaged SSH wrapper, askpass and tunnel.py. Secrets stay outside the
+  shared definitions. Check the exclusions in both the Sync passwords engine
+  and application-services logins sync engine before importing upstream.
+- [Lab Directory](lab-directory.md) opens from panelUI.js and the More tools
+  view. The privileged labDirectory.xhtml dialog reuses picker.js and the
+  Python session over pipes. The CLI still uses a separate loopback picker.
+- [Tab audio](site-mute.md) carries browser-owned creation data from
+  nsContextMenu, URILoadingHelper and drag-and-drop into Tabbrowser. SiteMute
+  keeps manual choices separate from per-rule tab exceptions. SessionStore
+  restores them. Duplication copies the active causes without exceptions.

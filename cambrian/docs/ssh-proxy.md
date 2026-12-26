@@ -3,13 +3,51 @@
 Open **☰ → More tools → SOCKS Proxy → Edit…** in the extracted Linux browser.
 Choose Add, enter a unique name and the **final** SSH hostname or alias, and
 save. Leave username, port and identity file blank for OpenSSH defaults. Use a
-trusted key path or an unlocked SSH agent. Cancel discards the entire edit.
+trusted key path, an unlocked SSH agent or the masked endpoint password
+field. A blank field keeps the existing password. Cancel discards edits.
 Choose the saved name from the submenu to connect. A connection is marked
 connected only after authentication, binding and a SOCKS5 handshake. Switching
 closes active connections. An active edit or deletion asks for confirmation
 before disconnecting. Off restores previous Firefox proxy and networking
 settings including an existing PAC. Reload a page to test the new route.
 Cached pages can still be visible after a switch.
+
+## Test and sign in
+
+**Test** runs the current draft in a temporary tunnel. It checks authentication,
+the private socket and a SOCKS5 handshake. For an actual connection check,
+enter the lab VM IPv4 address followed by `:443` or an authorized `host:port`.
+The test opens a TCP connection through the final host. It sends no web
+request and makes no assertion about TLS or the application response. With
+no destination it contacts no external test site. **Stop test** cancels.
+Neither testing nor a failed draft changes the active route.
+
+OpenSSH tries the methods permitted by your SSH configuration. When it
+requests a password, check the relay or endpoint identity in the prompt.
+Each hop authenticates independently. Password-only servers must support
+the SSH password method. Keyboard-interactive challenges and key passphrase
+entry are outside this dialog. Unlock encrypted keys in your SSH agent.
+Unknown or changed host keys require independent verification before retry.
+Check the named hop for authentication errors, forwarding permission for
+denials and lab reachability from the final host for connection refusals.
+
+On Save, an entered password is held for one use in this browser process
+unless **Save in Firefox Passwords on this computer** is selected. Relay
+credentials can be remembered at connection time. Test never stores a
+password. Manage local SSH entries under **Passwords** (`about:logins`).
+Each uses a dedicated scheme, SSH role and connection ID, scoped to the
+resolved host, user and port. A display-name change retains the credential.
+A destination edit, deletion or explicit **Forget** clears that connection's
+saved credentials. Leave unrelated logins untouched. Private windows use
+prompt-only access. Primary Password and saving policy still apply.
+
+The JS and Rust Sync engines exclude `cambrian-ssh://` entries. A manual
+password export may contain them. Protect exports and the browser profile.
+Before a downgrade, forget SSH passwords using this build and restore an
+untouched older profile. Never share this profile with a browser lacking
+the Sync exclusions. Passwords travel through private pipes and a per-tunnel
+Unix socket to the packaged askpass helper. Never put one in a URL, SSH
+configuration command, identity field or Directory token field.
 
 ## Example with a relay
 
@@ -37,7 +75,7 @@ Host workshop
 Keep these aliases dedicated to forwarding. Avoid extra forwards, commands,
 multiplexing or overrides of security settings. Use SSH aliases for IPv6.
 The editor accepts simple hostnames, aliases and IPv4, with a separate optional
-numeric port. It never asks for passwords or private key contents. Existing SSH
+numeric port. Keep private key contents out of the editor. Existing SSH
 configuration, proxy commands and your desktop account must be trusted.
 The last host needs TCP forwarding permission and network access to the target.
 DNS for SSH setup and the relay connection uses the host’s usual networking.

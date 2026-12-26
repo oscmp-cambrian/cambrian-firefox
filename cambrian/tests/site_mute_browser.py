@@ -70,7 +70,81 @@ class Page(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
         self.end_headers()
-        self.wfile.write(b"<!doctype html><title>Audio fixture</title>")
+        self.wfile.write((
+            '<!doctype html><title>Audio fixture</title>'
+            f'<a style="position:fixed;inset:0" rel="noreferrer" '
+            f'href="http://127.0.0.2:{self.server.server_port}/child">Link</a>'
+        ).encode())
+
+
+def link_menu(c, action):
+    c.command("Marionette:SetContext", {"value": "content"})
+    c.command("WebDriver:PerformActions", {"actions": [{
+        "id": "mouse", "type": "pointer", "parameters": {"pointerType": "mouse"},
+        "actions": [{"type": "pointerMove", "x": 48, "y": 48},
+                    {"type": "pointerDown", "button": 2},
+                    {"type": "pointerUp", "button": 2}],
+    }]})
+    c.command("Marionette:SetContext", {"value": "chrome"})
+    check(c, """
+      const menu = window.document.getElementById("contentAreaContextMenu");
+      await wait(() => menu.state === "open");
+      const item = window.document.getElementById(arguments[0]);
+      if (!item || item.hidden) return "missing link action";
+      item.doCommand();
+      menu.hidePopup();
+      return true;
+    """, action)
+
+
+def descendants(binary, root, urls):
+    with browser(binary, root) as c:
+        c.command("Marionette:SetContext", {"value": "content"})
+        c.command("WebDriver:Navigate", {"url": urls[0]})
+        c.command("Marionette:SetContext", {"value": "chrome"})
+        check(c, """
+          g.selectedTab.toggleMuteAudio();
+          return g.selectedBrowser.audioMuted;
+        """)
+        link_menu(c, "context-openlinkintab")
+        check(c, """
+          await wait(() => g.tabs[1]?.linkedBrowser.contentTitle === "Audio fixture");
+          if (!g.tabs[1].linkedBrowser.audioMuted) return "Open Link in New Tab lost manual mute";
+          g.selectedTab = g.tabs[0];
+          return true;
+        """)
+        link_menu(c, "context-openlink")
+        check(c, """
+          const win = () => Array.from(Services.wm.getEnumerator("navigator:browser"))
+            .find(w => w !== window && w.gBrowserInit?.delayedStartupFinished);
+          await wait(win);
+          const other = win();
+          await wait(() => other.gBrowser.selectedBrowser.contentTitle === "Audio fixture");
+          if (!other.gBrowser.selectedBrowser.audioMuted) return "New Window lost manual mute";
+          other.close();
+          const a = g.tabs[0];
+          await wait(() => g.tabs[1]?.linkedBrowser.contentTitle === "Audio fixture");
+          const b = g.tabs[1];
+          const child = parent => g.addTrustedTab(arguments[0], {openerBrowser:parent.linkedBrowser});
+          const c = child(b), d = child(c);
+          b.toggleMuteAudio();
+          if (b.muted || !a.muted || !c.muted || !d.muted) return "local unmute";
+          g.siteMute.toggle(a);
+          const sibling = g.addTrustedTab(a.linkedBrowser.currentURI.spec);
+          a.toggleMuteAudio();
+          if (a.muted || a.linkedBrowser.audioMuted || !sibling.muted) return "dual unmute";
+          a.linkedBrowser.reload();
+          await wait(() => !a.linkedBrowser.webProgress.isLoadingDocument);
+          if (a.muted) return "exception lost on reload";
+          const e = child(a);
+          if (!e.muted || !d.muted) return "exception leaked";
+          g.siteMute.toggle(a);
+          if (e.muted || sibling.muted || !d.muted) return "explicit site release";
+          g.siteMute.toggle(a);
+          if (!a.muted) return "old exception survived new rule";
+          g.siteMute.toggle(a);
+          return !a.muted;
+        """, urls[2])
 
 
 def run(binary):
@@ -83,6 +157,8 @@ def run(binary):
             threading.Thread(target=server.serve_forever, daemon=True).start()
             stack.callback(server.shutdown)
             urls.append(f"http://{host}:{port}/")
+        with tempfile.TemporaryDirectory() as isolated:
+            descendants(binary, Path(isolated), urls)
         with browser(binary, Path(temp)) as c:
             c.command("Marionette:SetContext", {"value": "content"})
             c.command("WebDriver:Navigate", {"url": urls[0]})
@@ -171,7 +247,7 @@ def run(binary):
               g.siteMute.toggle(tab);
               return !tab.muted;
             """, *urls)
-    print("Passed site mute, pinned/manual, two noopener generations, redirect, release and restart.")
+    print("Passed link menu tab/window, dual unmute, site mute, pinned/manual, two noopener generations, redirect, release and restart.")
 
 
 if __name__ == "__main__":

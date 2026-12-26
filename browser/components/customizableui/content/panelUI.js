@@ -269,6 +269,14 @@ const PanelUI = {
     let button = tools.querySelector("#appmenu-socks-button");
     button.hidden = Services.prefs.getBoolPref("cambrian.directory.managed", false) ||
       Services.prefs.getBoolPref("cambrian.directory.picker", false);
+    let directory = tools.querySelector("#appmenu-lab-directory");
+    directory.hidden = button.hidden || PrivateBrowsingUtils.isWindowPrivate(window);
+    directory.addEventListener("command", () => {
+      let { SocksProxy } = ChromeUtils.importESModule(
+        "moz-src:///browser/components/customizableui/SocksProxy.sys.mjs"
+      );
+      SocksProxy.openDirectory(window);
+    });
     button.addEventListener("command", () => {
       let { SocksProxy } = ChromeUtils.importESModule(
         "moz-src:///browser/components/customizableui/SocksProxy.sys.mjs"

@@ -614,6 +614,10 @@ export class TabDragAndDrop {
       let replace = isTab(targetTab);
       let newIndex = this._getDropIndex(event);
       let urls = links.map(link => link.url);
+      let tabAudioSource = gBrowser.siteMute.capture(
+        event.dataTransfer.mozSourceNode?.ownerGlobal?.browsingContext?.top?.embedderElement ??
+        event.dataTransfer.sourceTopWindowContext?.browsingContext?.embedderElement
+      );
       let policyContainer =
         Services.droppedLinkHandler.getPolicyContainer(event);
       let triggeringPrincipal =
@@ -647,6 +651,7 @@ export class TabDragAndDrop {
         let nextItem = this._tabbrowserTabs.dragAndDropElements[newIndex];
         let tabGroup = isTab(nextItem) && nextItem.group;
         gBrowser.loadTabs(urls, {
+          tabAudioSource,
           inBackground,
           replace,
           allowThirdPartyFixup: true,

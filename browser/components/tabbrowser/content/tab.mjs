@@ -887,9 +887,10 @@ export class MozTabbrowserTab extends MozElements.MozTab {
 
   toggleMuteAudio(aMuteReason) {
     if (this.siteMuteReasons?.length) {
-      this.manualMuteChoice = !this.manualMuteChoice;
+      let mute = !this.muted;
+      this.siteMuteExcept = mute ? null : this.siteMuteReasons.map(([, id]) => id);
       this.muteReason = aMuteReason || null;
-      gBrowser._tabAttrModified(this, ["muted"]);
+      gBrowser.siteMute.sync(this, undefined, false, mute);
       return;
     }
     let browser = this.linkedBrowser;
