@@ -146,3 +146,6 @@ the offline Node package snapshot from its matching pnpm lock. See the
 The [image job](docs/jenkins-builds.md#ssh-runtime-and-test-server) supplies
 OpenSSH for packaging and isolated testing. Local package builders need the
 Ubuntu openssh-client package and its runtime libraries and license files.
+
+Headless Jenkins media checks use a private PulseAudio output in the disposable
+builder. The desktop package uses the normal audio device on your system.

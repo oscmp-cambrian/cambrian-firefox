@@ -213,3 +213,8 @@ Select each exit and lab, verify distinct numeric targets at the final sshd,
 Host/SNI and cookie isolation, then revoke the reader and check window closure.
 Keep credentials out of reports. See the [site](../docs/site-mute.md) and
 [SSH](../docs/ssh-proxy.md) guides for expected behavior and recovery.
+
+On a headless worker use the private PulseAudio setup from the start of
+`cambrian/ci/build-firefox.sh` in the same shell as the media tests.
+`pactl get-default-sink` must report firefox. Keep the daemon running until
+the tests finish. No audio hardware or host sound socket is required.

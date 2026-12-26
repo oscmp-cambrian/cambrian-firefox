@@ -243,3 +243,7 @@ See [builder preparation](jenkins-builds.md#ssh-runtime-and-test-server).
   are part of this change.
 - The previous verified Linux archive is tagged `cambrian-162.0.1-ubuntu-1`
   at `febf70e797ec3693cd9760c423702796c0727c9d` (firefox-162-native build 3).
+
+The SSH image layer also supplies PulseAudio for native media verification.
+build-firefox.sh creates a local null sink and verifies it before compiling.
+The test server and utilities stay in the builder.

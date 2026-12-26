@@ -4,6 +4,15 @@ set -euo pipefail
 [[ ${BUILDER_IMAGE:-} =~ @sha256:[0-9a-f]{64}$ ]] || { echo 'BUILDER_IMAGE must use a digest.' >&2; exit 2; }
 cd /build/source
 python3 cambrian/ci/toolchain-manifest.py check
+# A private sink lets headless tests exercise real decoding and audio output.
+XDG_RUNTIME_DIR=$(mktemp -d)
+export XDG_RUNTIME_DIR
+export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+pulseaudio --daemonize --exit-idle-time=-1 --log-target=stderr -n \
+  --load="module-native-protocol-unix" --load="module-null-sink sink_name=firefox"
+trap 'pactl exit || true' EXIT
+[[ $(pactl get-default-sink) == firefox ]]
+pactl list short sinks
 python3 cambrian/tests/test_launcher.py
 python3 cambrian/tests/test_ci.py
 python3 cambrian/tests/test_docs.py

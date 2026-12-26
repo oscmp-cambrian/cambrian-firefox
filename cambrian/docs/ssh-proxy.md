@@ -71,3 +71,7 @@ The original settings are kept in `cambrian.socks.saved` until Off. Select Off
 before rolling back to the preceding release. Remove entries with Edit and
 Delete. The [Directory guide](lab-directory.md) covers independent app sessions.
 See [tests](../tests/README.md) for isolated verification.
+
+The shared build image also contains a test-only PulseAudio daemon for the
+media suite. The client inventory and license directory cover only shipped
+SSH components. No audio daemon or SSH server is distributed in the bundle.

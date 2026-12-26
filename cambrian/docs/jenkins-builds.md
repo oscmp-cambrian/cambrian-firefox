@@ -206,3 +206,9 @@ account and loopback access for three ephemeral sshd processes. Servers
 are test fixtures only. The archive contains the client and library notices.
 Rebuild the SSH layer on Ubuntu security updates. Check the extracted
 site mute and SSH reports in the build log as well as the existing cases.
+
+The final builder layer includes PulseAudio. Every native job starts its own
+per-user daemon with only a native Unix socket and a null sink named firefox.
+The sink accepts decoded audio with real playback timing inside the container.
+A missing sink fails before the expensive compile. Without it, headless Linux
+can report OpenCubeb initialization failure and time out waiting for audio.
