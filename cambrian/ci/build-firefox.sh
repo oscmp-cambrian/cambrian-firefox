@@ -14,6 +14,8 @@ python3 cambrian/tests/test_directory_picker.py
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_session_resumption.js
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_ssl_session_cache_pbm_exit.js
 ./mach mochitest --headless browser/base/content/test/browser-menubar/browser_hostOverrides.js
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabMediaIndicator/
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabs/browser_multiselect_tabs_mute_unmute.js
 revision=$(git rev-parse HEAD)
 export CAMBRIAN_PACKAGE_OUTPUT="/build/artifacts/CambrianFirefox-162.0.1-${revision:0:12}-linux-x86_64.tar.xz"
 ./cambrian/package.sh

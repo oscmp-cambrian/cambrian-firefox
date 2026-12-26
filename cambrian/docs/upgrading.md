@@ -79,3 +79,18 @@ guarantees. If upstream supplies equivalent behavior, show it with a test.
   rollback, close the candidate and restore the verified prior archive with a
   copy of its untouched profile backup. Do not run an older browser on the
   upgraded profile or disable downgrade protection.
+
+## Additional inventory after the first 162 package
+
+Review the [site audio](site-mute.md) hooks in tabbrowser, both tab context
+menu layouts and the main popup set, sessionstore fields, native media
+controller and tests. Recheck noopener and initial-window ownership and
+private-window cleanup after any window-opening or session change.
+
+Preserve [named proxy](ssh-proxy.md) panel and editor packaging, the
+customizableui and base manifests, nsProtocolProxyService resolution and
+direct-path guards, private socket handling, Host Overrides, directory/tunnel.py,
+ssh and picker assets. Check that the new platform can still open Unix SOCKS
+targets and that default-branch sockets cannot survive restart. Rebuild the
+SSH image layer for security updates, verify dependencies and notices in the
+archive and run the isolated SSH and Directory checks before switching builds.

@@ -6939,10 +6939,22 @@ class _SessionStore {
       tabbrowser.showTab(tab);
     }
 
+    tab.siteMuteParents = Array.isArray(tabData.siteMuteParents)
+      ? tabData.siteMuteParents
+      : null;
+    let muteURL = tabData.entries?.[(tabData.index || 1) - 1]?.url;
+    let muteURI;
+    if (muteURL) {
+      try {
+        muteURI = Services.io.newURI(muteURL);
+      } catch {}
+    }
+    tabbrowser.siteMute.sync(tab, muteURI);
     // Compare against browser.audioMuted even though the collected state comes
     // from tab.muted, because toggleMuteAudio picks its direction from
     // browser.audioMuted and would otherwise mute the wrong way.
-    if (!!tabData.muted != browser.audioMuted) {
+    let manual = tab.siteMuteReasons?.length ? tab.manualMuted : browser.audioMuted;
+    if (!!tabData.muted != manual) {
       tab.toggleMuteAudio(tabData.muteReason);
     }
 

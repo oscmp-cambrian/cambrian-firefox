@@ -94,6 +94,14 @@ class Gate(unittest.TestCase):
         self.edit(README)
         self.check()
 
+    def test_site_and_ssh_guides(self):
+        self.edit("browser/components/tabbrowser/SiteMute.sys.mjs",
+                  "cambrian/directory/tunnel.py", README, MAP, PICKER)
+        guides = ["cambrian/docs/site-mute.md", "cambrian/docs/ssh-proxy.md"]
+        self.check(*guides)
+        self.edit(*guides)
+        self.check()
+
     def test_deletion_and_multiple_topics(self):
         self.git("rm", "-q", "netwerk/example.cpp")
         self.edit("cambrian/directory/picker.js", "Jenkinsfile", "browser/config/version.txt", README, MAP)

@@ -1,0 +1,34 @@
+# Mute Site
+
+Open a tab’s context menu with a right click or Shift+F10. Choose **Mute Site**
+next to the ordinary tab action. The name shown is the normalized HTTP or HTTPS
+hostname, including its subdomain. Paths and ports share a rule. A sibling name
+or a different name mapped to the same IP stays independent. Other schemes have
+no site action.
+
+Existing tabs in this profile, including pinned and background tabs, and future
+visits to that host become silent. The rule follows the current top-level site
+until navigation away. A new tab or window opened by an affected page also
+inherits every current source, even if the child navigates elsewhere, uses
+noopener or opens another window. A tab opened independently at a child’s
+address is unaffected. Closing or moving a tab does not cancel any rules.
+The browser uses the initiating browsing context. It does not give the page
+access to its opener. This controls output only. Playback, volume, microphone
+access and autoplay permissions retain their existing behavior.
+
+Choose **Unmute Site** on the original host or **Muted by Site** on an inherited
+tab to release that host everywhere in scope. Hover over the tab for remaining
+sources. **Mute Tab** and **Unmute Tab** change only your manual choice, including
+in a multi-selection. Release each independent reason to hear the tab again.
+
+Normal rules are stored locally in the profile preference `cambrian.mutedSites`.
+Session restore records inherited host and rule IDs separately from manual mutes.
+Re-adding a rule cannot revive stale relationships. Treat the profile as browsing
+history. Private windows share an independent in-memory list until the last one
+closes. Temporary Directory profiles are separate. To recover from malformed
+settings reset the preference in about:config and restart. To remove the feature,
+release the rules before returning to the archive tagged
+`cambrian-162.0.1-ubuntu-1`, using a backup of its profile.
+
+See the [test guide](../tests/README.md) for content-level media tests and the
+packaged popup and restart sequence.

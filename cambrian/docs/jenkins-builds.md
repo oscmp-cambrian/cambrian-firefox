@@ -199,3 +199,10 @@ compiler source. Record the new producer revision and final image digest
 separately. Use the final digest for browser builds. Test host keys are
 generated per fixture. No server, host keys or test identities ship in the
 desktop package. Rebuild without Docker cache when refreshing OS packages.
+
+The native job also runs the tab media and multi-selection suites. Package
+verification requires the SSH-enabled builder, a clean disposable builder
+account and loopback access for three ephemeral sshd processes. Servers
+are test fixtures only. The archive contains the client and library notices.
+Rebuild the SSH layer on Ubuntu security updates. Check the extracted
+site mute and SSH reports in the build log as well as the existing cases.

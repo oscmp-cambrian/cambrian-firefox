@@ -52,7 +52,9 @@ tests=cambrian/tests/README.md
 hosts=cambrian/docs/host-overrides.md
 directory=cambrian/docs/lab-directory.md
 jenkins=cambrian/docs/jenkins-builds.md
-for doc in AGENTS.md "$guide" "$map" "$upgrade" "$tests" "$hosts" "$directory" "$jenkins" \
+mute=cambrian/docs/site-mute.md
+ssh=cambrian/docs/ssh-proxy.md
+for doc in "$mute" "$ssh" AGENTS.md "$guide" "$map" "$upgrade" "$tests" "$hosts" "$directory" "$jenkins" \
     cambrian/docs/host-overrides-{investigation,validation}.md cambrian/docs/firefox-162-validation.md; do
   content=$(read_doc "$doc") || fail "Missing $doc"
   [[ $content =~ [[:alnum:]] ]] || fail "Empty $doc"
@@ -71,6 +73,12 @@ declare -A required=()
 while IFS= read -r -d '' path; do
   case "$path" in
     "$guide"|"$tests"|cambrian/docs/*.md|README.md) continue ;;
+  esac
+  case "$path" in
+    browser/components/tabbrowser/*|browser/components/sessionstore/*|browser/base/content/main-popupset*|cambrian/tests/site_mute*)
+      required[$mute]=1 ;;
+    browser/components/customizableui/*|browser/base/content/appmenu-viewcache.inc.xhtml|browser/base/content/socksProxy*|netwerk/base/nsProtocolProxyService.cpp|cambrian/directory/ssh|cambrian/directory/tunnel.py|cambrian/tests/ssh_*|cambrian/ci/Dockerfile.ssh)
+      required[$ssh]=1 ;;
   esac
   required[$guide]=1
   required[$map]=1

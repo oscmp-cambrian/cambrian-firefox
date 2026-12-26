@@ -25,6 +25,7 @@ MOZ_SRC_FILES += [
     "DragPositionManager.sys.mjs",
     "PanelMultiView.sys.mjs",
     "SearchWidgetTracker.sys.mjs",
+    "SocksProxy.sys.mjs",
     "ToolbarContextMenu.sys.mjs",
     "ToolbarDropHandler.sys.mjs",
 ]

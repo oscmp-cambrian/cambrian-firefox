@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<!-- This Source Code Form is subject to the terms of the Mozilla Public
+   - License, v. 2.0. If a copy of the MPL was not distributed with this
+   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+  <head>
+    <title>SOCKS Proxy</title>
+    <link rel="stylesheet" href="chrome://browser/content/socksProxy.css"/>
+  </head>
+  <body>
+    <h1>SOCKS Proxy</h1>
+    <p>Choose the final SSH endpoint. Configure any jump host separately in ~/.ssh/config.
+      Verify both host keys in known_hosts before connecting.</p>
+    <main>
+      <section>
+        <label for="connections">Saved connections</label>
+        <select id="connections" size="8"></select>
+        <div><button id="add">Add</button> <button id="remove">Delete</button></div>
+      </section>
+      <fieldset id="fields" disabled="disabled">
+        <label>Name<input id="name" placeholder="Office" maxlength="64"/></label>
+        <label>SSH hostname or alias<input id="host" placeholder="office.example.org"/></label>
+        <div id="account">
+          <label>Username<input id="user" placeholder="Default"/></label>
+          <label>Port<input id="port" inputmode="numeric" placeholder="Default"/></label>
+        </div>
+        <label>Identity file (optional)<input id="identity" placeholder="~/.ssh/id_ed25519"/></label>
+        <small>Use an SSH agent or a key file path. Never enter a password or private key here.</small>
+      </fieldset>
+    </main>
+    <p id="message" role="alert"></p>
+    <footer><button id="cancel">Cancel</button> <button id="save" disabled="disabled">Save</button></footer>
+    <script src="chrome://browser/content/socksProxy.js"></script>
+  </body>
+</html>

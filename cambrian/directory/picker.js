@@ -52,6 +52,15 @@ async function run(action, fields = {}) {
     const result = await response.json();
     if (!response.ok) throw Error(result.error || "Request failed.");
     el("endpoint").textContent = result.origin + " · SOCKS5 " + result.proxy;
+    const proxies = el("proxies");
+    proxies.replaceChildren(new Option("External · " + result.external, ""));
+    for (const item of result.choices) {
+      proxies.add(new Option(item.name, item.id));
+    }
+    proxies.value = result.selected;
+    if (proxies.selectedIndex < 0) {
+      proxies.add(new Option("Unavailable", result.selected, true, true));
+    }
     labs = result.labs;
     panel.hidden = !result.connected;
     el("login").hidden = result.connected;
@@ -79,6 +88,7 @@ el("login").onsubmit = event => {
   el("token").value = "";
   run("connect", {token});
 };
+el("proxies").onchange = event => run("proxy", {id: event.target.value});
 el("labs").onchange = event => {
   selected = event.target.value;
   run("select");

@@ -180,3 +180,36 @@ shallow sparse workers. It needs Bash, Python 3 and Git. It never contacts
 GitHub or launches a browser. Preserve the base and candidate IDs, comparison
 output and test summary. These checks cannot assess prose accuracy, missing
 feature requirements or runtime behavior.
+
+## Site audio and bundled SSH
+
+Run both native audio checks on a test-enabled build. The site test asserts
+HTML media output with playback continuing and Web Audio indicator recovery.
+
+```sh
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabMediaIndicator/
+./mach mochitest --headless browser/components/tabbrowser/test/browser/tabs/browser_multiselect_tabs_mute_unmute.js
+```
+
+Use a fresh SSH-enabled Jenkins builder container as builder, with loopback
+available. Never use a personal SSH account. From the extracted package run
+
+```sh
+python3 tests/site_mute_browser.py --firefox "$PWD/app/firefox"
+python3 tests/ssh_browser.py --firefox "$PWD/app/firefox"
+python3 tests/directory_browser.py --firefox "$PWD/app/firefox"
+```
+
+The first check drives two noopener generations, a redirect, a pinned tab,
+independent mutes, source release, moves, private isolation and restart. The
+SSH test requires a clean /home/builder/.ssh/config slot. It uses synthetic
+client and server keys, three unprivileged loopback sshd instances and the
+real editor, then checks final-host logs for a remote hostname and a numeric
+mapping, rejects changed keys and invalid identities, verifies blocked restart,
+restores settings and checks socket cleanup. The final test covers the
+external Directory route. For the named route, run the picker against an
+isolated Directory with synthetic current inventories sharing an app name.
+Select each exit and lab, verify distinct numeric targets at the final sshd,
+Host/SNI and cookie isolation, then revoke the reader and check window closure.
+Keep credentials out of reports. See the [site](../docs/site-mute.md) and
+[SSH](../docs/ssh-proxy.md) guides for expected behavior and recovery.

@@ -56,10 +56,18 @@ Read [configuration and limitations](docs/host-overrides.md), the
 SOCKS4 and SOCKS5 work with local or proxy DNS. The proxy receives the
 mapped numeric IPv4 destination. HTTP headers and TLS retain the hostname.
 
+## Site audio and SSH
+
+Right-click a tab and choose [Mute Site](docs/site-mute.md) to silence the
+hostname and descendants, or release the source from a child's menu.
+Use **☰ → More tools → SOCKS Proxy → Edit…** to save [SSH endpoints](docs/ssh-proxy.md).
+Pick a name to start the bundled client. Off restores Firefox settings.
+After restart, retry the selected route or turn it off before browsing.
+
 ## Lab Directory
 
 Run `./cambrian-firefox/firefox --lab-directory` with a Directory reader token
-and a running SOCKS5 endpoint. An optional `--lab-ca` applies to both
+and choose a saved name or a running external SOCKS5 endpoint. An optional `--lab-ca` applies to both
 the Directory request and the temporary app profile. Choose a lab and
 an application. The launcher keeps these sessions separate from your normal portable profile. See the
 [Directory guide](docs/lab-directory.md) for proxy and CA settings.

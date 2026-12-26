@@ -83,6 +83,9 @@ document.addEventListener(
         case "context_playSelectedTabs":
           gBrowser.resumeDelayedMediaOnMultiSelectedTabs();
           break;
+        case "context_toggleMuteSite":
+          gBrowser.siteMute.toggle(TabContextMenu.contextTab);
+          break;
         case "context_toggleMuteTab":
           TabContextMenu.contextTab.toggleMuteAudio();
           break;

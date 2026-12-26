@@ -881,7 +881,17 @@ export class MozTabbrowserTab extends MozElements.MozTab {
     }
   }
 
+  get manualMuted() {
+    return this.siteMuteReasons?.length ? this.manualMuteChoice : this.muted;
+  }
+
   toggleMuteAudio(aMuteReason) {
+    if (this.siteMuteReasons?.length) {
+      this.manualMuteChoice = !this.manualMuteChoice;
+      this.muteReason = aMuteReason || null;
+      gBrowser._tabAttrModified(this, ["muted"]);
+      return;
+    }
     let browser = this.linkedBrowser;
     if (browser.audioMuted) {
       if (this.linkedPanel) {

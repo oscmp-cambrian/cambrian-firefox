@@ -225,3 +225,21 @@ when refreshing these pins or importing a new upstream lockfile.
 The producer uses `cambrian/ci/prepare-builder.sh` and `Dockerfile.ssh` to
 supply the client for the package and a test server for isolated verification.
 See [builder preparation](jenkins-builds.md#ssh-runtime-and-test-server).
+
+## Site audio and named SSH connections after the first 162 package
+
+- [Mute Site](site-mute.md) adds SiteMute.sys.mjs under browser/components/tabbrowser.
+  Tabbrowser records the initiating tab, applies rules at load and transfers
+  reasons on swaps. tab.mjs keeps manual intent. The main popup set and
+  tab-context-menu.js expose source removal. SessionStore and TabState restore
+  inherited IDs separately from manual state. Preserve moz.build and the media
+  suite registration.
+- [SOCKS Proxy](ssh-proxy.md) adds SocksProxy.sys.mjs in customizableui, panelUI.js
+  and appmenu-viewcache.inc.xhtml, with the socksProxy editor in browser/base
+  and jar.mn. nsProtocolProxyService enforces the selected route before PAC
+  resolution and filters. directory/tunnel.py, the ssh launcher and picker
+  share validated definitions. stage_package.py assembles the client, libraries,
+  licenses, inventory and checks. The SSH builder layer and extracted fixtures
+  are part of this change.
+- The previous verified Linux archive is tagged `cambrian-162.0.1-ubuntu-1`
+  at `febf70e797ec3693cd9760c423702796c0727c9d` (firefox-162-native build 3).
