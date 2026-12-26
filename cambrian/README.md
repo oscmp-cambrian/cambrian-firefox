@@ -149,6 +149,9 @@ When updating Mozilla sources, retain the glob compatibility check and regenerat
 the offline Node package snapshot from its matching pnpm lock. See the
 [dependency update notes](docs/fork-changes.md#node-tooling-dependency-updates).
 
+The SOCKS editor distinguishes a cancelled Test from a connection timeout.
+Both leave your active route in place.
+
 ## SSH packaging prerequisites
 
 The [image job](docs/jenkins-builds.md#ssh-runtime-and-test-server) supplies

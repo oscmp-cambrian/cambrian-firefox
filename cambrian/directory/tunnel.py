@@ -212,6 +212,10 @@ class Tunnel:
                 self.error = "SSH configuration has unsafe ownership or permissions."
             elif b"Could not resolve hostname" in line:
                 self.error = "Unknown SSH endpoint or relay. Check the hostname and network."
+            elif b"timed out" in line.lower() or b"timeout" in line.lower():
+                self.error = "SSH connection timed out. Check the endpoint and relay."
+            elif b"Permission denied (publickey)" in line:
+                self.error = "SSH authentication failed. Check the user and unlock an authorized key in your agent."
             elif b"Permission denied" in line:
                 self.error = f"SSH authentication failed at the {self.role}. Check the username, password or unlocked key."
             elif b"cannot listen" in line or b"Address already in use" in line:

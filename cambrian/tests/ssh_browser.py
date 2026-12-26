@@ -4,6 +4,7 @@ from contextlib import contextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import signal
+import socket
 from pathlib import Path
 import subprocess
 import tempfile
@@ -178,6 +179,25 @@ def run(binary):
               await wait(() => s.status === "Connected" || s.status.startsWith("Failed"));
               return s.status === "Connected" || s.status;
             """)
+            with socket.socket() as silent:
+                silent.bind(("127.0.0.1", 0))
+                silent.listen(2)
+                check(c, MODULE + """
+                  const active = socket();
+                  const draft = {...(await s.list())[0], host:"127.0.0.1", port:arguments[0]};
+                  for (let cancel of [true, false]) {
+                    const stop = new AbortController();
+                    if (cancel) window.setTimeout(() => stop.abort(), 500);
+                    try {
+                      await s.test(draft, window, {}, "", stop.signal);
+                      return "silent server passed";
+                    } catch (error) {
+                      if (!error.message.includes(cancel ? "cancelled" : "timed out")) return error.message;
+                    }
+                    if (s.status !== "Connected" || socket() !== active) return "draft interrupted active tunnel";
+                  }
+                  return true;
+                """, str(silent.getsockname()[1]))
             for index, name in enumerate(("office", "workshop")):
                 check(c, MODULE + """
                   if (arguments[0]) {

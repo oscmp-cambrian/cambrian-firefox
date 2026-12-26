@@ -237,3 +237,7 @@ across restart, removal, and a refusal. Check that connection definitions,
 logs and reports contain no secret. Verify local-only login filtering in a
 fresh profile with offline Sync test data. Discard the test accounts with
 the container. Never reset credentials on the lab or on a shared worker.
+
+The SSH browser fixture also points an unsaved draft at a silent local
+listener. Stopping it must report cancellation. Waiting for OpenSSH to give
+up must report a timeout. Both must preserve the active proxy socket.

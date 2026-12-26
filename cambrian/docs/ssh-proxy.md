@@ -28,6 +28,8 @@ Each hop authenticates independently. Password-only servers must support
 the SSH password method. Keyboard-interactive challenges and key passphrase
 entry are outside this dialog. Unlock encrypted keys in your SSH agent.
 Unknown or changed host keys require independent verification before retry.
+If SSH times out, check connectivity to the relay and endpoint before
+retrying. If only public keys are accepted, unlock a trusted key in your agent.
 Check the named hop for authentication errors, forwarding permission for
 denials and lab reachability from the final host for connection refusals.
 

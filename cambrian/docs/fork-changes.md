@@ -267,3 +267,5 @@ The test server and utilities stay in the builder.
   nsContextMenu, URILoadingHelper and drag-and-drop into Tabbrowser. SiteMute
   keeps manual choices separate from per-rule tab exceptions. SessionStore
   restores them. Duplication copies the active causes without exceptions.
+- The SSH tunnel helper classifies OpenSSH timeouts and public-key-only
+  refusals before falling back to general authentication errors.
