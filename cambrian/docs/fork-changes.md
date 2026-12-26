@@ -219,3 +219,9 @@ The tooling that formerly combined glob 9–13 with minimatch 7–10 now resolve
 a compatible glob 14 and minimatch 11. Older consumers of the callable minimatch
 API stay on their patched major. See the [tooling check](../tests/README.md#node-tooling)
 when refreshing these pins or importing a new upstream lockfile.
+
+## Portable SSH tooling
+
+The producer uses `cambrian/ci/prepare-builder.sh` and `Dockerfile.ssh` to
+supply the client for the package and a test server for isolated verification.
+See [builder preparation](jenkins-builds.md#ssh-runtime-and-test-server).

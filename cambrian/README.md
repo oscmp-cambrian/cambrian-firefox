@@ -132,3 +132,9 @@ The fork tracks the dependency locks used by the Firefox build, lint and test to
 When updating Mozilla sources, retain the glob compatibility check and regenerate
 the offline Node package snapshot from its matching pnpm lock. See the
 [dependency update notes](docs/fork-changes.md#node-tooling-dependency-updates).
+
+## SSH packaging prerequisites
+
+The [image job](docs/jenkins-builds.md#ssh-runtime-and-test-server) supplies
+OpenSSH for packaging and isolated testing. Local package builders need the
+Ubuntu openssh-client package and its runtime libraries and license files.
