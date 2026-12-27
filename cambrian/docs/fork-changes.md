@@ -59,6 +59,50 @@ where to download that build.
   [documentation checks](../tests/README.md#documentation-checks) for
   failure handling and scope. The check does not alter browser behavior.
 
+## Desktop layout and packaging
+
+The fork keeps Mozilla's root `mach`, source directories and build
+registrations in place. Moving these sources under `desktop/` would break paths
+used by `moz.build`, `browser/base/jar.mn` and native test manifests.
+Keep browser integration in `browser/`, routing in `netwerk/` and
+certificate checks in `security/manager/ssl/`. This also keeps each
+customization comparable with its upstream counterpart during an
+[upgrade](upgrading.md). The [source and archive map](../README.md#desktop-source-and-archive-layout)
+covers the portable files outside that tree.
+
+1. From the fork root, `cambrian/build.sh` checks the documentation and
+   runs `./mach build`. Its default `cambrian/mozconfig` disables tests
+   and the updater. For local [native tests](../tests/README.md#native-regression-tests),
+   select `cambrian/mozconfig.host-overrides-tests`. Keep `MOZCONFIG`
+   and `MOZ_OBJDIR` consistent through packaging.
+2. `cambrian/package.sh` repeats the documentation check and runs
+   `./mach package`. It selects the newest matching Firefox archive in
+   `$MOZ_OBJDIR/dist`. Set `CAMBRIAN_NATIVE_ARCHIVE` to select an exact
+   input after Mach runs. Use `CAMBRIAN_PACKAGE_OUTPUT` for the outer
+   archive. Keep an existing verified archive at a separate path.
+3. `cambrian/stage_package.py` requires one native package directory,
+   a `firefox` file and the expected `application.ini` version. It stages
+   the native tree under `app/`, adds portable policies and copies the
+   launchers, guides, selected fixtures and Directory helpers. It also
+   collects the SSH client, libraries and license notices. Check
+   `manifest.json` for the source revision, native archive hash,
+   configuration and SSH inventory.
+4. Move the entire extracted directory together. The launcher resolves
+   `app/firefox` and `directory/picker.py` relative to itself. Ordinary
+   profile state lives outside the bundle. With `--lab-directory` first,
+   the picker starts the native executable with temporary profiles.
+   A switch of labs retires the previous app profile even when both labs
+   advertise the same hostname.
+
+The root `Jenkinsfile` starts the browser build. The separate
+`Jenkinsfile.build-image` supplies its toolchain image. The builder sets
+`cambrian/ci/mozconfig` for native tests. The consumer runs the wrappers
+through `cambrian/ci/build-firefox.sh` and checks the extracted archive
+with `cambrian/ci/verify-package.py` before writing the checksum. See the
+[build guide](jenkins-builds.md) for required evidence. A documentation
+edit can change the bundled guides and recorded source revision while
+leaving executable inputs and paths intact.
+
 ## What the user gets
 
 The portable archive contains a launcher, the native browser, build provenance,

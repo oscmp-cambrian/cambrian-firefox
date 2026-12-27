@@ -75,6 +75,36 @@ the Directory request and the temporary app profile. Choose a lab and
 an application. The launcher keeps these sessions separate from your normal portable profile. See the
 [Directory guide](docs/lab-directory.md) for proxy and CA settings.
 
+## Desktop source and archive layout
+
+Keep this fork in a standalone Firefox checkout. Mozilla's source tree is
+the desktop project. The [current fork layout](https://github.com/oscmp-cambrian/cambrian-firefox/blob/master/cambrian/docs/fork-changes.md#desktop-layout-and-packaging)
+shows where the native changes connect to the portable package.
+
+| From the repository root | In the extracted `cambrian-firefox/` directory |
+| --- | --- |
+| `browser/`, `netwerk/`, `security/manager/ssl/` | Mach builds the browser UI, routing and certificate checks into the native application under `app/`. |
+| `cambrian/firefox` | Run `./firefox` or `./cambrian-firefox` to select the isolated profile and start `app/firefox`. |
+| `cambrian/directory/` | `directory/` contains the [Lab Directory](docs/lab-directory.md) picker and [SSH](docs/ssh-proxy.md) helpers. Keep it beside `app/`. |
+| `cambrian/tests/` | [tests/README.md](tests/README.md) explains which checks run from source. The archive includes the browser fixtures and their helpers. |
+| `cambrian/README.md`, `cambrian/docs/` | `README.md` and `docs/` travel with the package. See the [packaging map](docs/fork-changes.md#desktop-layout-and-packaging) for this revision. |
+
+For a source-only check from the fork root, use Bash, Git, Python 3
+and Node.js. Use an executable temporary directory. The launcher test uses a stand-in
+executable. The picker test switches between two synthetic labs with the
+same hostname. Neither test needs an installed Firefox or a live Directory.
+
+```sh
+bash -n cambrian/build.sh && bash -n cambrian/package.sh
+python3 cambrian/tests/test_launcher.py
+python3 cambrian/tests/test_directory_picker.py
+python3 cambrian/tests/test_ci.py
+python3 cambrian/tests/test_docs.py
+node --check cambrian/directory/picker.js
+node --check cambrian/tests/local_server.js
+node --check cambrian/tests/test_node_tooling.cjs
+```
+
 ## Maintaining the fork
 
 Before editing, review the [implementation map](docs/fork-changes.md).
@@ -93,9 +123,9 @@ the previous tested builds and their limits.
 For a reusable Ubuntu toolchain and verified archive, follow the
 [Jenkins build guide](docs/jenkins-builds.md). Jenkins recreates the checkout-specific Python environments for each build.
 
-Use a full Firefox checkout at this repository revision. The workspace's
-sparse packaging worktree contains only `cambrian/`; it is not a build source
-checkout. A reproducible command sequence is:
+Use a full Firefox checkout at the revision you intend to build. A sparse
+checkout of the fork helpers lacks the Mozilla build inputs. To build the
+current default branch, run the following commands from outside the fork.
 
 ```sh
 git clone --depth 1 --single-branch --branch master https://github.com/oscmp-cambrian/cambrian-firefox.git
