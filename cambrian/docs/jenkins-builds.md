@@ -83,7 +83,7 @@ No production credentials or private lab CA are baked into the builder image.
 ## Documentation before registry access
 
 After the parameter and trigger guards, both manual pipelines run
-`bash cambrian/ci/check-docs.sh --jenkins`. The initial registration run
+`bash cambrian/scripts/validation/check-docs.sh --jenkins`. The initial registration run
 performs no check. After upgrading an existing job, use a registration-only
 run before relying on the new checkbox. For a quick review, choose **Build with Parameters**,
 confirm the lab settings, select **CHECK_DOCUMENTATION_ONLY** and start
@@ -137,6 +137,15 @@ no-system-changes bootstrap alone skips it (issue #3). A configure pass warms
 build dependencies before publishing. The final image excludes the bootstrap
 source checkout and native object tree. It retains toolchain state/virtualenvs.
 
+The root Jenkinsfiles load `cambrian/deploy/jenkins/pipeline.groovy`.
+The producer uses `cambrian/deploy/docker/` and the installer under
+`cambrian/scripts/setup/`. The consumer uses `cambrian/scripts/build/`
+with `cambrian/deploy/jenkins/mozconfig`. The package and verification
+steps live under `cambrian/scripts/release/` and `cambrian/scripts/validation/`.
+After the move, leave the optional base digest blank for the first producer
+run. The old builder fingerprint includes the former paths. Use the new
+verified digest for subsequent builds.
+
 The compatibility manifest hashes bootstrap, Mach/mozbuild, taskcluster,
 configure inputs, Python site/dependency definitions and the CI image definition. Ordinary browser C++/JS edits reuse
 the image. A matching source location `/build/source` preserves warmed Mach
@@ -189,6 +198,8 @@ a browser release.
    repository. Preserve previous releases. On retry, reuse a matching release
    after checking its source revision and archive digest. Never overwrite
    different assets. Keep the version index and release metadata in sync.
+   For new metadata use `deploy/desktop/releases/<tag>.json` in the destination.
+   Leave records in existing tags unchanged.
 3. Publish a GitHub Release with the changes, exact source revision, platform
    and archive SHA-256 in the notes. Attach only the portable `.tar.xz` and
    matching `.tar.xz.sha256` as release assets. Keep both files out of Git.
@@ -205,7 +216,7 @@ a browser release.
 
 ## Validation records
 
-The [Firefox 162 history](firefox-162-validation.md) records the integrated
+The [Firefox 162 history](testing/firefox-162-validation.md) records the integrated
 builder and browser jobs before the documentation gate was introduced.
 
 [PR #7](https://github.com/oscmp-cambrian/cambrian-firefox/pull/7) describes

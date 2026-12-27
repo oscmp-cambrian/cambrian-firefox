@@ -7,10 +7,16 @@ nonprivileged ports. The harness creates and removes a fresh profile and local
 CA; it never changes an existing Firefox profile. Marionette runs with
 `acceptInsecureCerts=false`.
 
+Use `cambrian/desktop/tests/integration/` for native browser fixtures from
+source. In the portable archive run the same files under `tests/`. The archive
+omits `desktop/tests/unit/` and `tests/contracts/`. Its Directory fixture
+finds the adjacent `directory/` helpers. In a source checkout it uses
+`desktop/src/features/lab-directory/`.
+
 Run from a full source checkout, or use the bundled `tests/` directory:
 
 ```sh
-python3 cambrian/tests/host_overrides_browser.py \
+python3 cambrian/desktop/tests/integration/host_overrides_browser.py \
   --firefox /path/to/native/app/firefox \
   --socket-process parent --report /tmp/host-overrides-parent.json
 ```
@@ -55,8 +61,8 @@ local certificates, then start Node:
 
 ```sh
 mkdir -p /tmp/override-fixture
-python3 -c "from cambrian.tests.host_overrides_browser import make_certs; make_certs('/tmp/override-fixture')"
-node cambrian/tests/local_server.js /tmp/override-fixture /tmp/override-server.json
+python3 -c "from cambrian.desktop.tests.integration.host_overrides_browser import make_certs; make_certs('/tmp/override-fixture')"
+node cambrian/desktop/tests/integration/local_server.js /tmp/override-fixture /tmp/override-server.json
 ```
 
 Node prints listener ports. In an isolated Firefox profile, set
@@ -75,16 +81,16 @@ The default packaging mozconfig disables tests. Build with the provided
 verification config instead to compile xpcshell and GTest support:
 
 ```sh
-export MOZCONFIG="$PWD/cambrian/mozconfig.host-overrides-tests"
+export MOZCONFIG="$PWD/cambrian/deploy/desktop/mozconfig.host-overrides-tests"
 export MOZ_OBJDIR="$HOME/builds/host-overrides-tests/objdir"
 export PATH="$HOME/.mozbuild/cargo/bin:$PATH"
 export RUSTUP_HOME="$HOME/.mozbuild/rustup-home"
 export CARGO_HOME="$HOME/.mozbuild/cargo"
-./cambrian/build.sh -j4
+./cambrian/scripts/build/build.sh -j4
 ./mach xpcshell-test netwerk/test/unit/test_host_overrides_pref.js
 ./mach gtest 'HostOverride.*'
 ./mach mochitest --headless browser/base/content/test/browser-menubar/browser_hostOverrides.js
-python3 cambrian/tests/manager_profile.py --firefox "$MOZ_OBJDIR/dist/bin/firefox"
+python3 cambrian/desktop/tests/integration/manager_profile.py --firefox "$MOZ_OBJDIR/dist/bin/firefox"
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_session_resumption.js
 ./mach xpcshell-test security/manager/ssl/tests/unit/test_ssl_session_cache_pbm_exit.js
 ```
@@ -109,23 +115,33 @@ not an integration gate once the automated browser checks pass.
 ## Node tooling
 
 With the repository's supported Node version, run `npm ci` at the repository
-root, then `node cambrian/tests/test_node_tooling.cjs`. The test walks a
+root, then `node cambrian/tests/contracts/test_node_tooling.cjs`. The test walks a
 synthetic directory through every installed modern glob in that lockfile. It
 checks discovery and exclusion after a dependency update. Pass a tooling
 directory as an argument to check its independent install, for example
-`node cambrian/tests/test_node_tooling.cjs browser/components/aboutwelcome` after
+`node cambrian/tests/contracts/test_node_tooling.cjs browser/components/aboutwelcome` after
 running `npm ci` there.
+
+## Portable packaging contract
+
+On an Ubuntu builder with Python 3.12, Git, dpkg, the OpenSSH client and
+library copyright files, run `python3 cambrian/tests/contracts/test_package.py`.
+Use an executable temporary directory. This stages a stand-in browser under
+a path with spaces and checks both launcher names, picker lookup, the
+packaged fixtures, SHA-256 inventory, revision and rejection of a wrong
+version. It deletes its temporary files on exit. The native browser checks
+below are still required.
 
 ## Firefox 162 integration
 
-Run `python3 cambrian/tests/test_ci.py` and
-`python3 cambrian/tests/test_directory_picker.py` before building. The
+Run `python3 cambrian/tests/contracts/test_ci.py` and
+`python3 cambrian/desktop/tests/unit/test_directory_picker.py` before building. The
 [CI guide](../docs/jenkins-builds.md) covers the producer and consumer.
 From the exact source revision used to create a package, extract it and run
 
 ```sh
 export CAMBRIAN_EVIDENCE="$(mktemp -d)"
-python3 cambrian/ci/verify-package.py /path/to/cambrian-firefox
+python3 cambrian/scripts/validation/verify-package.py /path/to/cambrian-firefox
 ```
 
 Use an isolated Linux container where the test user can bind 127.0.0.1:443
@@ -149,8 +165,8 @@ history you can derive it with `git merge-base HEAD cambrian/master` when
 
 ```sh
 git diff --cached --stat "$FORK_BASE"
-bash cambrian/ci/check-docs.sh --base "$FORK_BASE"
-python3 cambrian/tests/test_docs.py
+bash cambrian/scripts/validation/check-docs.sh --base "$FORK_BASE"
+python3 cambrian/tests/contracts/test_docs.py
 ```
 
 The first two commands compare the base with the Git index. This includes
@@ -165,7 +181,7 @@ A missing base is an error. Fetch the recorded ref if necessary.
   fork readmes and fork documentation pages can stand alone.
 - Networking, TLS, host UI and related fixtures require the host guide.
   Picker code and fixtures require the Directory guide. Jenkinsfiles and
-  `cambrian/ci/` require the Jenkins guide. Browser version changes require
+  `cambrian/scripts/` or `cambrian/deploy/` require the Jenkins guide. Browser version changes require
   the upgrade checklist. Test trees and the package verifier require this
   test guide. Reviewers must also identify related paths outside these rules.
 - `--snapshot` checks document presence and the maintenance section in a full
@@ -211,11 +227,11 @@ external Directory route. For the named route, run the picker against an
 isolated Directory with synthetic current inventories sharing an app name.
 Select each exit and lab, verify distinct numeric targets at the final sshd,
 Host/SNI and cookie isolation, then revoke the reader and check window closure.
-Keep credentials out of reports. See the [site](../docs/site-mute.md) and
-[SSH](../docs/ssh-proxy.md) guides for expected behavior and recovery.
+Keep credentials out of reports. See the [site](../docs/features/site-mute.md) and
+[SSH](../docs/features/ssh-proxy.md) guides for expected behavior and recovery.
 
 On a headless worker use the private PulseAudio setup from the start of
-`cambrian/ci/build-firefox.sh` in the same shell as the media tests.
+`cambrian/scripts/build/build-firefox.sh` in the same shell as the media tests.
 `pactl get-default-sink` must report firefox. Keep the daemon running until
 the tests finish. No audio hardware or host sound socket is required.
 
