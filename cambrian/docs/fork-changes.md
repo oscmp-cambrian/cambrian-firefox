@@ -83,6 +83,13 @@ porting changes from an earlier fork checkout.
 | `ci/` | `deploy/docker/` for image definitions, `deploy/jenkins/` for the pipeline and test config, `scripts/` for executable steps |
 | `docs/` | Topic pages now follow the [guide index](README.md). Previous validation records describe their original revisions. |
 
+The browser menu and standalone window share the picker script and styles.
+The two entries in `browser/base/jar.mn` keep the registered names
+`labDirectory.js` and `labDirectory.css` and point at the same files that
+the staging helper copies into `directory/`. Update both consumers if this
+feature moves again. Only a `chrome:` window accesses the privileged
+`ChromeUtils` API. The loopback page continues to use its scoped session.
+
 The two shell shims preserve existing build and package commands. Jenkins
 calls the implementations directly. The old CI toolchain fingerprint cannot
 be reused, because it hashes paths as well as file contents. Build a new

@@ -134,7 +134,9 @@ below are still required.
 
 ## Firefox 162 integration
 
-Run `python3 cambrian/tests/contracts/test_ci.py` and
+Include `browser/base/jar.mn` when running the registration test from a
+sparse checkout. It resolves the menu's script and stylesheet to the portable
+Directory sources. Run `python3 cambrian/tests/contracts/test_ci.py` and
 `python3 cambrian/desktop/tests/unit/test_directory_picker.py` before building. The
 [CI guide](../docs/jenkins-builds.md) covers the producer and consumer.
 From the exact source revision used to create a package, extract it and run

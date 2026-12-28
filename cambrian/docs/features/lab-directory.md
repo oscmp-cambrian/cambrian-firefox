@@ -63,3 +63,8 @@ The portable launcher and picker are maintained under
 `directory/picker.py` beside its assets and SSH helpers. Run
 `python3 cambrian/desktop/tests/unit/test_directory_picker.py` in the
 checkout before testing the [extracted browser](../../tests/README.md).
+
+Both windows serialize inventory requests and disable the controls until a
+response or error arrives. Try an invalid reader and then reconnect to check
+that the form becomes usable again. Rebuild Firefox after changing picker
+assets so the menu uses the same revision as the portable launcher.

@@ -1,12 +1,28 @@
 #!/usr/bin/env python3
 import importlib.util
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location("manifest", Path(__file__).resolve().parents[2] / "scripts/build/toolchain-manifest.py")
 manifest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manifest)
+
+
+class DesktopRegistration(unittest.TestCase):
+    def test_lab_directory_resources(self):
+        source = Path(__file__).resolve().parents[3]
+        jar = source / "browser/base/jar.mn"
+        for suffix in ("js", "css"):
+            with self.subTest(suffix=suffix):
+                resource = f"content/browser/labDirectory.{suffix}"
+                paths = re.findall(rf"^\s*{re.escape(resource)}\s+\(([^)]+)\)",
+                                   jar.read_text(), re.MULTILINE)
+                self.assertEqual(len(paths), 1)
+                expected = source / "cambrian/desktop/src/features/lab-directory" / f"picker.{suffix}"
+                self.assertTrue(expected.is_file())
+                self.assertEqual((jar.parent / paths[0]).resolve(), expected)
 
 
 class BuilderCompatibility(unittest.TestCase):

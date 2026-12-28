@@ -97,7 +97,9 @@ arguments and environment to the relocated wrappers. See the
 [guide index](docs/README.md) for current and historical paths.
 
 For a source-only check from the fork root, use Bash, Git, Python 3
-and Node.js. Use an executable temporary directory. The launcher test uses a stand-in
+and Node.js. Include `browser/base/jar.mn` in a sparse checkout so the
+registration test can resolve the Firefox menu resources. Use an executable
+temporary directory. The launcher test uses a stand-in
 executable. The picker test switches between two synthetic labs with the
 same hostname. Neither test needs an installed Firefox or a live Directory.
 

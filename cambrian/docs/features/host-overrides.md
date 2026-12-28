@@ -86,3 +86,7 @@ and still applies hostname mapping only to its temporary application profile.
 The [network fixture](../../tests/README.md) and its helper servers live
 under `cambrian/desktop/tests/integration/`. From the archive use
 `tests/host_overrides_browser.py` with the native `app/firefox`.
+
+The local server fixture runs as a Node CommonJS script. Its listener
+promise resolves with the bound port. Recheck the direct and proxied reports
+after changing the fixture, including HTTP/2 and the alternate-service trap.
