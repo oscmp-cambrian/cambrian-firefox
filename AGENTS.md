@@ -9,7 +9,7 @@ and directory instructions below as well.
    the affected guides and `cambrian/tests/README.md`. Identify the current fork
    base, affected behavior and tests. Searchfox describes upstream code.
    Verify Cambrian changes in the fork diff.
-2. **Preserve the fork.** Follow `cambrian/docs/upgrading.md` before any Mozilla
+2. **Preserve the fork.** Follow `cambrian/docs/development/upgrading.md` before any Mozilla
    import or rebase. Account for every previous customization and changed path,
    including tests, build inputs and these rules. Do not drop a feature, weaken
    a trust check, broaden a certificate exception, remove a regression test or
@@ -26,8 +26,8 @@ and directory instructions below as well.
    Update `cambrian/tests/README.md` when tests or fixtures change. Pure prose
    corrections may stay in the affected pages. No placeholder edits.
 4. **Verify.** Stage the intended files, inspect the complete diff and run
-   `bash cambrian/ci/check-docs.sh --base <fork-base-commit>` and
-   `python3 cambrian/tests/test_docs.py`. Use the actual branch point against
+   `bash cambrian/scripts/validation/check-docs.sh --base <fork-base-commit>` and
+   `python3 cambrian/tests/contracts/test_docs.py`. Use the actual branch point against
    the fork, never the Mozilla release or just the previous feature commit.
    Run the applicable checks in the test and Jenkins guides. A documentation
    pass alone says nothing about runtime behavior. Use disposable profiles,

@@ -22,8 +22,8 @@ with an older binary or bypass Firefox's downgrade protection.
 
 ## Current fork and verification
 
-The [upgrade checklist](upgrading.md) maps every customization to the
-behavior and evidence to preserve on the next port. The [162 validation record](firefox-162-validation.md) separates the port from the integrated
+The [upgrade checklist](development/upgrading.md) maps every customization to the
+behavior and evidence to preserve on the next port. The [162 validation record](testing/firefox-162-validation.md) separates the port from the integrated
 package. Use the [test guide](../tests/README.md) to reproduce the checks.
 
 Preserve the [agent instructions](../../AGENTS.md#cambrian-fork-maintenance)
@@ -41,23 +41,94 @@ where to download that build.
 
 - `nsSOCKSIOLayer` captures the mapped IPv4 address for SOCKS4/5.
   `nsHttpChannel` preserves the network-state partition used by HSTS.
-  See [routing details](host-overrides.md).
-- The [Directory picker](lab-directory.md) uses a separate profile per launch.
+  See [routing details](features/host-overrides.md).
+- The [Directory picker](features/lab-directory.md) uses a separate profile per launch.
   The manager treats its temporary mapping list as read-only.
-  `cambrian/firefox` starts `cambrian/directory/picker.py`. The picker owns
+  `cambrian/desktop/src/features/launcher/firefox` starts `cambrian/desktop/src/features/lab-directory/picker.py`. The picker owns
   inventory refresh, local controls, trust and process lifetime. The sibling
   HTML, CSS and JS implement lab and application selection. Exercise
   `test_directory_picker.py` and the packaged `directory_browser.py` fixture.
 - [Jenkins builds](jenkins-builds.md) reuse a pinned toolchain image.
   The package includes the fixtures used in its verification.
-  Both Jenkinsfiles load `cambrian/ci/pipeline.groovy`. The producer uses
+  Both Jenkinsfiles load `cambrian/deploy/jenkins/pipeline.groovy`. The producer uses
   `Dockerfile` and `install-toolchains.sh`. The consumer runs
   `run-container.sh`, `build-firefox.sh` and `verify-package.py`.
-- `cambrian/ci/check-docs.sh` checks documentation in the staged change or
+- `cambrian/scripts/validation/check-docs.sh` checks documentation in the staged change or
   Jenkins branch comparison, including changes outside the sparse checkout.
   Local build and packaging also check the source snapshot. See
   [documentation checks](../tests/README.md#documentation-checks) for
   failure handling and scope. The check does not alter browser behavior.
+
+## Desktop layout and packaging
+
+The fork keeps Mozilla's root `mach`, source directories and build
+registrations in place. Moving these sources under `desktop/` would break paths
+used by `moz.build`, `browser/base/jar.mn` and native test manifests.
+Keep browser integration in `browser/`, routing in `netwerk/` and
+certificate checks in `security/manager/ssl/`. This also keeps each
+customization comparable with its upstream counterpart during an
+[upgrade](development/upgrading.md). The [source and archive map](../README.md#desktop-source-and-archive-layout)
+covers the portable files outside that tree.
+
+The source paths below are relative to `cambrian/`. Use them when
+porting changes from an earlier fork checkout.
+
+| Earlier location | Current location |
+| --- | --- |
+| `firefox`, `directory/` | `desktop/src/features/launcher/firefox`, `desktop/src/features/lab-directory/` |
+| `tests/` | `desktop/tests/unit/` and `desktop/tests/integration/` for the browser, `tests/contracts/` for tooling |
+| `bootstrap.sh`, `build.sh` | `scripts/setup/bootstrap.sh`, `scripts/build/build.sh` |
+| `package.sh`, `stage_package.py` | `scripts/release/` |
+| `mozconfig*` | `deploy/desktop/` |
+| `ci/` | `deploy/docker/` for image definitions, `deploy/jenkins/` for the pipeline and test config, `scripts/` for executable steps |
+| `docs/` | Topic pages now follow the [guide index](README.md). Previous validation records describe their original revisions. |
+
+The browser menu and standalone window share the picker script and styles.
+The two entries in `browser/base/jar.mn` keep the registered names
+`labDirectory.js` and `labDirectory.css` and point at the same files that
+the staging helper copies into `directory/`. Update both consumers if this
+feature moves again. Only a `chrome:` window accesses the privileged
+`ChromeUtils` API. The loopback page continues to use its scoped session.
+
+The two shell shims preserve existing build and package commands. Jenkins
+calls the implementations directly. The old CI toolchain fingerprint cannot
+be reused, because it hashes paths as well as file contents. Build a new
+producer image before selecting the consumer digest. For a rollback use
+matching source and builder revisions together. Keep earlier archives and
+their manifests intact.
+
+1. From the fork root, `cambrian/scripts/build/build.sh` checks the documentation and
+   runs `./mach build`. Its default `cambrian/deploy/desktop/mozconfig` disables tests
+   and the updater. For local [native tests](../tests/README.md#native-regression-tests),
+   select `cambrian/deploy/desktop/mozconfig.host-overrides-tests`. Keep `MOZCONFIG`
+   and `MOZ_OBJDIR` consistent through packaging.
+2. `cambrian/scripts/release/package.sh` repeats the documentation check and runs
+   `./mach package`. It selects the newest matching Firefox archive in
+   `$MOZ_OBJDIR/dist`. Set `CAMBRIAN_NATIVE_ARCHIVE` to select an exact
+   input after Mach runs. Use `CAMBRIAN_PACKAGE_OUTPUT` for the outer
+   archive. Keep an existing verified archive at a separate path.
+3. `cambrian/scripts/release/stage_package.py` requires one native package directory,
+   a `firefox` file and the expected `application.ini` version. It stages
+   the native tree under `app/`, adds portable policies and copies the
+   launchers, guides, selected fixtures and Directory helpers. It also
+   collects the SSH client, libraries and license notices. Check
+   `manifest.json` for the source revision, native archive hash,
+   configuration and SSH inventory.
+4. Move the entire extracted directory together. The launcher resolves
+   `app/firefox` and `directory/picker.py` relative to itself. Ordinary
+   profile state lives outside the bundle. With `--lab-directory` first,
+   the picker starts the native executable with temporary profiles.
+   A switch of labs retires the previous app profile even when both labs
+   advertise the same hostname.
+
+The root `Jenkinsfile` starts the browser build. The separate
+`Jenkinsfile.build-image` supplies its toolchain image. The builder sets
+`cambrian/deploy/jenkins/mozconfig` for native tests. The consumer runs the wrappers
+through `cambrian/scripts/build/build-firefox.sh` and checks the extracted archive
+with `cambrian/scripts/validation/verify-package.py` before writing the checksum. See the
+[build guide](jenkins-builds.md) for required evidence. A documentation
+edit can change the bundled guides and recorded source revision while
+leaving executable inputs and paths intact.
 
 ## What the user gets
 
@@ -86,7 +157,7 @@ and a conspicuous red warning when insecure mode is configured.
 
 The intent is to test a particular server using the site's real identity,
 without editing system DNS or hosts files. It is a profile-local development
-tool, not a general routing system. See [configuration and limitations](host-overrides.md)
+tool, not a general routing system. See [configuration and limitations](features/host-overrides.md)
 for syntax, invalid-entry handling, and reload behavior.
 
 ## Where to look in the implementation
@@ -108,7 +179,7 @@ HTTP already passes resolved records into socket transport. In
 path accepts that record without resolving the hostname again. That file did
 not need modification. Retaining the original hostname in connection identity
 also preserves Host and SNI naturally; there is no URL rewrite or manual Host
-header replacement. The [investigation note](host-overrides-investigation.md)
+header replacement. The [investigation note](architecture/host-overrides-investigation.md)
 traces the complete call path and explains the choice of hook.
 
 ### Routing and stale connection state
@@ -191,7 +262,7 @@ git diff 6b8dbe7a43fe..a18103a7e7d3
 This section describes the original prototype. Firefox 162 adds SOCKS and
 the manager described [above](#firefox-162-integrations).
 
-The [validation record](host-overrides-validation.md) lists completed native,
+The [validation record](testing/host-overrides-validation.md) lists completed native,
 xpcshell, GTest, and browser checks. The browser fixture exercises HTTP/1.1,
 HTTPS/1.1, HTTP/2, WS/WSS, redirects, cookies, same-origin behavior, DNS
 suppression, proxy rejection, Alt-Svc avoidance, mapping edits, and TLS
@@ -228,19 +299,19 @@ when refreshing these pins or importing a new upstream lockfile.
 
 ## Portable SSH tooling
 
-The producer uses `cambrian/ci/prepare-builder.sh` and `Dockerfile.ssh` to
+The producer uses `cambrian/scripts/build/prepare-builder.sh` and `Dockerfile.ssh` to
 supply the client for the package and a test server for isolated verification.
 See [builder preparation](jenkins-builds.md#ssh-runtime-and-test-server).
 
 ## Site audio and named SSH connections after the first 162 package
 
-- [Mute Site](site-mute.md) adds SiteMute.sys.mjs under browser/components/tabbrowser.
+- [Mute Site](features/site-mute.md) adds SiteMute.sys.mjs under browser/components/tabbrowser.
   Tabbrowser records the initiating tab, applies rules at load and transfers
   reasons on swaps. tab.mjs keeps manual intent. The main popup set and
   tab-context-menu.js expose source removal. SessionStore and TabState restore
   inherited IDs separately from manual state. Preserve moz.build and the media
   suite registration.
-- [SOCKS Proxy](ssh-proxy.md) adds SocksProxy.sys.mjs in customizableui, panelUI.js
+- [SOCKS Proxy](features/ssh-proxy.md) adds SocksProxy.sys.mjs in customizableui, panelUI.js
   and appmenu-viewcache.inc.xhtml, with the socksProxy editor in browser/base
   and jar.mn. nsProtocolProxyService enforces the selected route before PAC
   resolution and filters. directory/tunnel.py, the ssh launcher and picker
@@ -256,14 +327,14 @@ The test server and utilities stay in the builder.
 
 ## Follow-up to the second Ubuntu package
 
-- [SSH password and Test](ssh-proxy.md) use the proxy editor, SocksProxy.sys.mjs,
+- [SSH password and Test](features/ssh-proxy.md) use the proxy editor, SocksProxy.sys.mjs,
   the packaged SSH wrapper, askpass and tunnel.py. Secrets stay outside the
   shared definitions. Check the exclusions in both the Sync passwords engine
   and application-services logins sync engine before importing upstream.
-- [Lab Directory](lab-directory.md) opens from panelUI.js and the More tools
+- [Lab Directory](features/lab-directory.md) opens from panelUI.js and the More tools
   view. The privileged labDirectory.xhtml dialog reuses picker.js and the
   Python session over pipes. The CLI still uses a separate loopback picker.
-- [Tab audio](site-mute.md) carries browser-owned creation data from
+- [Tab audio](features/site-mute.md) carries browser-owned creation data from
   nsContextMenu, URILoadingHelper and drag-and-drop into Tabbrowser. SiteMute
   keeps manual choices separate from per-rule tab exceptions. SessionStore
   restores them. Duplication copies the active causes without exceptions.

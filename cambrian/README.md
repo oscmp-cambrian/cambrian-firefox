@@ -48,9 +48,9 @@ preference removes overrides. Edits abort pooled connections and clear DNS,
 Alt-Svc and TLS state. Cached HTTP responses can still show the old
 destination. HSTS and pinning restrictions remain enforced. HTTP forward proxies,
 WebTransport, HTTP/3 and alternate routing are unsupported for mapped hosts.
-Read [configuration and limitations](docs/host-overrides.md), the
-[source investigation](docs/host-overrides-investigation.md), and
-[Firefox 162 validation record](docs/firefox-162-validation.md). The bundled
+Read [configuration and limitations](docs/features/host-overrides.md), the
+[source investigation](docs/architecture/host-overrides-investigation.md), and
+[Firefox 162 validation record](docs/testing/firefox-162-validation.md). The bundled
 `tests/` directory contains reproducible loopback browser tests.
 
 SOCKS4 and SOCKS5 work with local or proxy DNS. The proxy receives the
@@ -59,9 +59,9 @@ mapped numeric IPv4 destination. HTTP headers and TLS retain the hostname.
 ## Site audio and SSH
 
 **Mute Tab** follows new child tabs and windows across sites. **Unmute Tab**
-lets only that tab play, even when [Mute Site](docs/site-mute.md) also applies.
+lets only that tab play, even when [Mute Site](docs/features/site-mute.md) also applies.
 Use **Unmute Site** to release the group.
-Use **☰ → More tools → SOCKS Proxy → Edit…** to save [SSH endpoints](docs/ssh-proxy.md).
+Use **☰ → More tools → SOCKS Proxy → Edit…** to save [SSH endpoints](docs/features/ssh-proxy.md).
 Enter an optional password, use **Test** before saving and opt into local
 Firefox Passwords storage if desired. Pick a name to start the bundled client. Off restores Firefox settings.
 After restart, retry the selected route or turn it off before browsing.
@@ -73,19 +73,58 @@ run `./cambrian-firefox/firefox --lab-directory`. Enter a Directory reader token
 and choose a saved name or a running external SOCKS5 endpoint. An optional `--lab-ca` applies to both
 the Directory request and the temporary app profile. Choose a lab and
 an application. The launcher keeps these sessions separate from your normal portable profile. See the
-[Directory guide](docs/lab-directory.md) for proxy and CA settings.
+[Directory guide](docs/features/lab-directory.md) for proxy and CA settings.
+
+## Desktop source and archive layout
+
+Keep this fork in a standalone Firefox checkout. Mozilla keeps its native source
+layout. The portable desktop code lives under `cambrian/desktop/`. The [current fork layout](https://github.com/oscmp-cambrian/cambrian-firefox/blob/master/cambrian/docs/fork-changes.md#desktop-layout-and-packaging)
+shows where the native changes connect to the portable package.
+
+| From the repository root | In the extracted `cambrian-firefox/` directory |
+| --- | --- |
+| `browser/`, `netwerk/`, `security/manager/ssl/` | Mach builds the browser UI, routing and certificate checks into the native application under `app/`. |
+| `cambrian/desktop/src/features/launcher/firefox` | Run `./firefox` or `./cambrian-firefox` to select the isolated profile and start `app/firefox`. |
+| `cambrian/desktop/src/features/lab-directory/` | `directory/` contains the [Lab Directory](docs/features/lab-directory.md) picker and [SSH](docs/features/ssh-proxy.md) helpers. Keep it beside `app/`. |
+| `cambrian/desktop/tests/unit/`, `cambrian/desktop/tests/integration/` | Only the browser fixtures and their helpers ship in `tests/`. Run launcher and picker unit tests from source. |
+| `cambrian/tests/contracts/` | Build and documentation checks run from source. The [test guide](tests/README.md) ships as `tests/README.md`. |
+| `cambrian/scripts/{setup,build,release,validation}/` | Bootstrap, Mach wrappers, archive staging and verification run from source. They do not ship. |
+| `cambrian/deploy/{desktop,docker,jenkins}/` | Local and test mozconfigs, image definitions and pipeline configuration stay outside the package. The manifest records the active mozconfig. |
+| `cambrian/README.md`, `cambrian/docs/` | `README.md` and `docs/` travel with the package. See the [packaging map](docs/fork-changes.md#desktop-layout-and-packaging) for this revision. |
+
+The existing `cambrian/build.sh` and `cambrian/package.sh` commands forward
+arguments and environment to the relocated wrappers. See the
+[guide index](docs/README.md) for current and historical paths.
+
+For a source-only check from the fork root, use Bash, Git, Python 3
+and Node.js. Include `browser/base/jar.mn` in a sparse checkout so the
+registration test can resolve the Firefox menu resources. Use an executable
+temporary directory. The launcher test uses a stand-in
+executable. The picker test switches between two synthetic labs with the
+same hostname. Neither test needs an installed Firefox or a live Directory.
+
+```sh
+bash -n cambrian/scripts/build/build.sh && bash -n cambrian/scripts/release/package.sh
+python3 cambrian/desktop/tests/unit/test_launcher.py
+python3 cambrian/desktop/tests/unit/test_directory_picker.py
+python3 cambrian/tests/contracts/test_ci.py
+python3 cambrian/tests/contracts/test_docs.py
+node --check cambrian/desktop/src/features/lab-directory/picker.js
+node --check cambrian/desktop/tests/integration/local_server.js
+node --check cambrian/tests/contracts/test_node_tooling.cjs
+```
 
 ## Maintaining the fork
 
 Before editing, review the [implementation map](docs/fork-changes.md).
-For a Mozilla update, follow the [upgrade checklist](docs/upgrading.md) and
+For a Mozilla update, follow the [upgrade checklist](docs/development/upgrading.md) and
 record how every customization was preserved. See the
 [test guide](tests/README.md#documentation-checks) for the staged comparison.
 Both Jenkins jobs check documentation before registry access. Select
 `CHECK_DOCUMENTATION_ONLY` on a configured job to run just this check.
 Local build and package wrappers verify the required documents are present.
 Set `CAMBRIAN_DOCS_BASE` to the exact fork branch point to check the staged
-change as well. The [162 evidence](docs/firefox-162-validation.md) identifies
+change as well. The [162 evidence](docs/testing/firefox-162-validation.md) identifies
 the previous tested builds and their limits.
 
 ## Build from source
@@ -93,9 +132,9 @@ the previous tested builds and their limits.
 For a reusable Ubuntu toolchain and verified archive, follow the
 [Jenkins build guide](docs/jenkins-builds.md). Jenkins recreates the checkout-specific Python environments for each build.
 
-Use a full Firefox checkout at this repository revision. The workspace's
-sparse packaging worktree contains only `cambrian/`; it is not a build source
-checkout. A reproducible command sequence is:
+Use a full Firefox checkout at the revision you intend to build. A sparse
+checkout of the fork helpers lacks the Mozilla build inputs. To build the
+current default branch, run the following commands from outside the fork.
 
 ```sh
 git clone --depth 1 --single-branch --branch master https://github.com/oscmp-cambrian/cambrian-firefox.git
@@ -103,9 +142,9 @@ cd cambrian-firefox
 git rev-parse HEAD
 export MOZ_OBJDIR="$HOME/builds/cambrian-firefox-162.0.1/objdir"
 export CAMBRIAN_PACKAGE_OUTPUT="$HOME/CambrianFirefox-162.0.1-ubuntu.tar.xz"
-./cambrian/bootstrap.sh
-./cambrian/build.sh -j4
-./cambrian/package.sh
+./cambrian/scripts/setup/bootstrap.sh
+./cambrian/scripts/build/build.sh -j4
+./cambrian/scripts/release/package.sh
 mkdir -p "$HOME/apps/cambrian-firefox"
 tar -xJf "$CAMBRIAN_PACKAGE_OUTPUT" -C "$HOME/apps/cambrian-firefox"
 "$HOME/apps/cambrian-firefox/cambrian-firefox/firefox" --headless about:blank
@@ -118,7 +157,7 @@ The scripts keep Rust and Cargo under the user-owned `${MOZBUILD_ROOT:-$HOME/.mo
 tree (`cargo/bin`, `cargo`, and `rustup-home`) and prepend the bootstrapped
 Cargo binaries to `PATH`; no host toolchain administration or sudo is used.
 
-The default `cambrian/mozconfig` enables bootstrap and disables debug
+The default `cambrian/deploy/desktop/mozconfig` enables bootstrap and disables debug
 symbols, tests and the updater. Use the [verification config](tests/README.md#native-regression-tests)
 for native tests. Both configurations compile the browser from source.
 Packaging records the exact source revision, native package hash,
@@ -133,7 +172,7 @@ The agent publishes the archive and checksum, checks the downloads and sends
 the owner a direct link to that release in the final reply.
 
 Automated wrapper tests can run without compiling Firefox:
-`python3 cambrian/tests/test_launcher.py`. To manually verify a build, extract
+`python3 cambrian/desktop/tests/unit/test_launcher.py`. To manually verify a build, extract
 the archive and run `./cambrian-firefox/firefox --headless about:blank`; record
 the host platform and archive SHA-256. For an actual package check, use a
 local HTML file and `--headless --screenshot` with a fresh `XDG_STATE_HOME`,
